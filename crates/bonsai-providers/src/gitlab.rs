@@ -1539,30 +1539,56 @@ impl<C: HttpClient> Provider for GitLab<C> {
             let mut url = Some(first.clone());
             // 100 a page, every page up to the most that are read.
             let mut diffs: Vec<MergeRequestDiff> = Vec::new();
+            let mut read = crate::http::PagesRead::default();
+            let mut pages = 0;
+            let mut unread = None;
+            // The host said there was a next page, which wasn't read.
+            let mut cut = false;
             while let Some(this) = url.take() {
-                let response = self.send(Request::get(this), Some(token)).await?;
+                // A page already read isn't again.
+                if !read.asks(&this) {
+                    cut = true;
+                    break;
+                }
+                let response = match self.send(Request::get(this), Some(token)).await {
+                    Ok(response) => response,
+                    // The pages before one that wasn't answered stay.
+                    Err(error) => {
+                        unread = Some(crate::http::later_page_unread(error, pages > 0)?);
+                        break;
+                    }
+                };
+                // Nor is one that answers what an earlier page did.
+                if !read.answers(&response.body) {
+                    cut = true;
+                    break;
+                }
                 let page: Vec<MergeRequestDiff> = self.parse(&response.body)?;
+                pages += 1;
                 // The next page is the `Link` header's, on this
                 // account's API only, so the token never goes to another
                 // host; or, when that names another address than the one
-                // signed in to, the one `X-Next-Page` numbers.
-                url = response
-                    .header("link")
-                    .and_then(next_link)
-                    .filter(|next| next.starts_with(&format!("{}/", self.api)))
-                    .or_else(|| {
-                        response
-                            .header("x-next-page")
-                            .and_then(|page| page.trim().parse::<u32>().ok())
-                            .map(|page| format!("{first}&page={page}"))
-                    })
-                    .filter(|_| !page.is_empty());
+                // signed in to, the one `X-Next-Page` numbers, or the
+                // one after this.
+                let numbered = response
+                    .header("x-next-page")
+                    .and_then(|page| page.trim().parse::<usize>().ok());
+                url = match response.header("link").and_then(next_link) {
+                    Some(next) if next.starts_with(&format!("{}/", self.api)) => Some(next),
+                    Some(_) => Some(crate::http::numbered_page(
+                        &first,
+                        numbered.unwrap_or(pages + 1),
+                    )),
+                    None => numbered.map(|page| crate::http::numbered_page(&first, page)),
+                }
+                .filter(|_| !page.is_empty());
                 diffs.extend(page);
                 if diffs.len() >= crate::MOST_CHANGED_FILES {
                     break;
                 }
             }
-            let more = url.is_some() || diffs.len() > crate::MOST_CHANGED_FILES;
+            let more =
+                cut || unread.is_some() || url.is_some() || diffs.len() > crate::MOST_CHANGED_FILES;
             diffs.truncate(crate::MOST_CHANGED_FILES);
             let files = diffs
                 .into_iter()
@@ -1586,7 +1612,12 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     }
                 })
                 .collect();
-            Ok(ChangedFiles { files, more })
+            Ok(ChangedFiles {
+                files,
+                more,
+                unread,
+                lines_unread: None,
+            })
         })
     }
 

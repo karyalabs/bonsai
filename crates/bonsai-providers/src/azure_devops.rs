@@ -52,7 +52,7 @@ const PER_PAGE: u32 = 50;
 const CHANGES_PAGE: usize = 100;
 /// How many of a pull request's changed files have their lines made, two
 /// blobs read for each: the files after these are listed without lines.
-const MOST_DIFFED_FILES: usize = 300;
+const MOST_DIFFED_FILES: usize = 150;
 /// How many pages of 100 of a pull request's commits are read at most, as
 /// on the other hosts.
 const COMMIT_PAGES: usize = 10;
@@ -784,22 +784,31 @@ impl<C: HttpClient> AzureDevOps<C> {
 
     /// The files iteration `last` of the pull request at `pull` changes,
     /// [`CHANGES_PAGE`] a page, until a page is `enough` or there are
-    /// [`crate::MOST_CHANGED_FILES`] of them; and whether the list goes
-    /// on past what was read.
+    /// [`crate::MOST_CHANGED_FILES`] files among them; whether the list
+    /// goes on past what was read; and the error, when that is for a page
+    /// that wasn't answered (see [`crate::http::later_page_unread`]).
     ///
     /// Azure DevOps answers a page with where the next one starts
     /// (`nextSkip`, and `nextTop` for how many it would hold), both 0 or
     /// left out on the last. A full page that names no next one is
     /// followed all the same, in case a server leaves them out: the page
-    /// after the last is empty.
+    /// after the last is empty. That goes for the page that brings the
+    /// files to the most that are read too: there are more only if the
+    /// server says so, or the page after has some. A page that holds
+    /// what an earlier one did (a server that takes no notice of where
+    /// to start) ends the list.
     async fn iteration_changes(
         &self,
         token: &str,
         pull: &str,
         last: u64,
         enough: impl Fn(&[Change]) -> bool,
-    ) -> Result<(Vec<Change>, bool)> {
+    ) -> Result<(Vec<Change>, bool, Option<Error>)> {
         let mut changes: Vec<Change> = Vec::new();
+        let mut read_pages = crate::http::PagesRead::default();
+        let mut pages = 0;
+        // What is counted to the most are the entries that list as files.
+        let mut files = 0;
         let mut skip = 0;
         loop {
             // The first page is asked for as it always was.
@@ -808,21 +817,45 @@ impl<C: HttpClient> AzureDevOps<C> {
             } else {
                 format!("&$skip={skip}")
             };
-            let page: IterationChanges = self
-                .get(
-                    token,
-                    format!("{pull}/iterations/{last}/changes?$top={CHANGES_PAGE}{from}&{VERSION}"),
-                )
-                .await?;
+            let url =
+                format!("{pull}/iterations/{last}/changes?$top={CHANGES_PAGE}{from}&{VERSION}");
+            let response = match self
+                .send(Request::get(url), token, "application/json")
+                .await
+            {
+                Ok(response) => response,
+                // The pages before one that wasn't answered stay.
+                Err(error) if crate::http::keeps_pages(&error, pages > 0) => {
+                    return Ok((changes, true, Some(error)));
+                }
+                Err(error) => return Err(error),
+            };
+            let page: IterationChanges = self.parse(&response.body)?;
+            if !read_pages.answers(&response.body) {
+                return Ok((changes, page.next_top > 0, None));
+            }
+            pages += 1;
             let read = page.change_entries.len();
             let more = read > 0 && (page.next_top > 0 || read >= CHANGES_PAGE);
             let found = enough(&page.change_entries);
+            files += page
+                .change_entries
+                .iter()
+                .filter(|change| change.is_listed())
+                .count();
             changes.extend(page.change_entries);
             if !more {
-                return Ok((changes, false));
+                return Ok((changes, false, None));
             }
-            if found || changes.len() >= crate::MOST_CHANGED_FILES {
-                return Ok((changes, true));
+            // With as many as are read, a server that says there is a
+            // next page is believed; one that doesn't say is asked for
+            // it, once. Before, a list of exactly that many with a full
+            // last page was taken to go on.
+            if found
+                || files > crate::MOST_CHANGED_FILES
+                || (files == crate::MOST_CHANGED_FILES && page.next_top > 0)
+            {
+                return Ok((changes, true, None));
             }
             skip = if page.next_skip > skip {
                 page.next_skip
@@ -866,7 +899,10 @@ impl<C: HttpClient> AzureDevOps<C> {
             .iteration_changes(token, &pull, last, |page| page.iter().any(is_file))
             .await
         {
-            Ok((changes, _)) => changes,
+            // A page that wasn't answered may be the file's: as when
+            // none was.
+            Ok((changes, _, Some(error))) if !changes.iter().any(&is_file) => return Err(error),
+            Ok((changes, ..)) => changes,
             Err(error) if error.is_no_answer() => return Err(error),
             Err(_) => return Ok(None),
         };
@@ -1557,29 +1593,40 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
                 return Ok(ChangedFiles::default());
             };
             // Every page of them, up to the most that are read.
-            let (mut changes, more) = self
+            let (changes, more, unread) = self
                 .iteration_changes(token, &pull, last, |_| false)
                 .await?;
-            let more = more || changes.len() > crate::MOST_CHANGED_FILES;
-            changes.truncate(crate::MOST_CHANGED_FILES);
             let (mut files, mut sides): (Vec<ChangedFile>, Vec<diff::Sides>) = changes
                 .into_iter()
                 .filter_map(Change::into_changed_file)
                 .unzip();
+            // The most are counted in files, not in the list's entries:
+            // one that names no file isn't shown.
+            let more = more || files.len() > crate::MOST_CHANGED_FILES;
+            files.truncate(crate::MOST_CHANGED_FILES);
+            sides.truncate(crate::MOST_CHANGED_FILES);
             // Each file's lines take reading its two blobs: only the
             // first files' are, and the others show without theirs.
             sides.truncate(MOST_DIFFED_FILES);
             // The list has no hunks: they are made from each file's two
             // blobs, and counted as they are made. They have no file
             // header to tell from a line such as `-- note` taken away.
-            let hunks = self.file_hunks(token, full_name, sides).await?;
+            // A blob that isn't answered ends the reads, and the files
+            // from it on show without their lines, with why. Before, it
+            // failed the whole read, files and all.
+            let (hunks, lines_unread) = self.file_hunks(token, full_name, sides).await?;
             for (file, hunks) in files.iter_mut().zip(hunks) {
                 if let Some(hunks) = hunks {
                     (file.additions, file.deletions) = (hunks.additions, hunks.deletions);
                     file.patch = Some(hunks.text);
                 }
             }
-            Ok(ChangedFiles { files, more })
+            Ok(ChangedFiles {
+                files,
+                more,
+                unread: unread.map(|error| error.to_string()),
+                lines_unread,
+            })
         })
     }
 
@@ -1666,11 +1713,18 @@ impl<C: HttpClient> Provider for AzureDevOps<C> {
             let mut listed: Vec<CommitRef> = Vec::new();
             let mut url = Some(first.clone());
             let mut tokens = std::collections::HashSet::new();
+            let mut read = crate::http::PagesRead::default();
             for _ in 0..COMMIT_PAGES {
                 let Some(this) = url.take() else { break };
                 let response = self
                     .send(Request::get(this), token, "application/json")
                     .await?;
+                // A page that holds what an earlier one did, from a
+                // server that takes no notice of the token, ends the
+                // list.
+                if !read.answers(&response.body) {
+                    break;
+                }
                 let page: List<CommitRef> = self.parse(&response.body)?;
                 // A token already followed isn't again.
                 url = response
@@ -3013,6 +3067,11 @@ struct Change {
 }
 
 impl Change {
+    /// Whether the entry lists as a file: see [`Self::into_changed_file`].
+    fn is_listed(&self) -> bool {
+        self.item.as_ref().is_some_and(|item| item.path.is_some())
+    }
+
     /// The file as it is listed, and the blobs its lines are made from.
     fn into_changed_file(self) -> Option<(ChangedFile, diff::Sides)> {
         let item = self.item?;

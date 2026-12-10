@@ -1139,35 +1139,57 @@ impl<C: HttpClient> Provider for Gitea<C> {
             // read, up to the most files that are.
             let mut files: Vec<PullFile> = Vec::new();
             let mut url = Some(first.clone());
-            let mut page = 1;
+            let mut read = crate::http::PagesRead::default();
+            let mut pages = 0;
+            let mut unread = None;
+            // The host said there was a next page, which wasn't read.
+            let mut cut = false;
             while let Some(this) = url.take() {
-                let response = self.send(Request::get(this), Some(token)).await?;
+                // A page already read isn't again.
+                if !read.asks(&this) {
+                    cut = true;
+                    break;
+                }
+                let response = match self.send(Request::get(this), Some(token)).await {
+                    Ok(response) => response,
+                    // The pages before one that wasn't answered stay.
+                    Err(error) => {
+                        unread = Some(crate::http::later_page_unread(error, pages > 0)?);
+                        break;
+                    }
+                };
+                // Nor is one that answers what an earlier page did: a
+                // server that takes no notice of the page asked for.
+                if !read.answers(&response.body) {
+                    cut = true;
+                    break;
+                }
                 // Gitea answers `null` for an empty list.
                 let listed = self
                     .parse::<Option<Vec<PullFile>>>(&response.body)?
                     .unwrap_or_default();
-                page += 1;
+                pages += 1;
                 // The next page is the `Link` header's, on this
                 // account's API only, so the token never goes to another
-                // host; or the one after this when the server says only
-                // that there is one.
-                url = response
-                    .header("link")
-                    .and_then(next_link)
-                    .filter(|next| next.starts_with(&format!("{}/", self.api)))
-                    .or_else(|| {
-                        response
-                            .header("x-hasmore")
-                            .is_some_and(|more| more.eq_ignore_ascii_case("true"))
-                            .then(|| format!("{first}&page={page}"))
-                    })
-                    .filter(|_| !listed.is_empty());
+                // host; or the one after this when that names another
+                // address than the one signed in to, or the server says
+                // only that there is one.
+                let has_more = response
+                    .header("x-hasmore")
+                    .is_some_and(|more| more.eq_ignore_ascii_case("true"));
+                url = match response.header("link").and_then(next_link) {
+                    Some(next) if next.starts_with(&format!("{}/", self.api)) => Some(next),
+                    Some(_) => Some(crate::http::numbered_page(&first, pages + 1)),
+                    None => has_more.then(|| crate::http::numbered_page(&first, pages + 1)),
+                }
+                .filter(|_| !listed.is_empty());
                 files.extend(listed);
                 if files.len() >= crate::MOST_CHANGED_FILES {
                     break;
                 }
             }
-            let more = url.is_some() || files.len() > crate::MOST_CHANGED_FILES;
+            let more =
+                cut || unread.is_some() || url.is_some() || files.len() > crate::MOST_CHANGED_FILES;
             files.truncate(crate::MOST_CHANGED_FILES);
             // The files list has no hunks; the pull request's diff does.
             // A diff that wasn't answered (the network, a rate limit, a
@@ -1176,6 +1198,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
             // lines, as if that were the answer. Any other refusal, such
             // as a 500 from a diff too large for Gitea to make, is its
             // answer: the files show without their lines.
+            let mut lines_unread = None;
             let diff = match self
                 .send(
                     Request::get(format!("{}/pulls/{number}.diff", self.repo_url(full_name)?)),
@@ -1191,7 +1214,13 @@ impl<C: HttpClient> Provider for Gitea<C> {
                     | Error::Status {
                         status: 502..=504, ..
                     }),
-                ) => return Err(error),
+                ) => {
+                    // A list already cut short by a page that wasn't
+                    // answered shows what was read of it, and says why
+                    // its files have no lines.
+                    lines_unread = Some(crate::http::later_page_unread(error, unread.is_some())?);
+                    String::new()
+                }
                 Err(_) => String::new(),
             };
             let hunks = split_diff(&diff);
@@ -1222,7 +1251,12 @@ impl<C: HttpClient> Provider for Gitea<C> {
                     }
                 })
                 .collect();
-            Ok(ChangedFiles { files, more })
+            Ok(ChangedFiles {
+                files,
+                more,
+                unread,
+                lines_unread,
+            })
         })
     }
 

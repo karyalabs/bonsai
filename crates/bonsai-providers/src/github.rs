@@ -1741,27 +1741,63 @@ impl<C: HttpClient> Provider for GitHub<C> {
         number: u64,
     ) -> BoxFuture<'a, Result<ChangedFiles>> {
         Box::pin(async move {
-            let mut url = Some(format!(
+            let first = format!(
                 "{}/pulls/{number}/files?per_page=100",
                 self.repo_url(full_name)?
-            ));
+            );
+            let mut url = Some(first.clone());
             let mut files: Vec<PullFile> = Vec::new();
+            let mut read = crate::http::PagesRead::default();
+            let mut pages = 0;
+            let mut unread = None;
+            // The host said there was a next page, which wasn't read.
+            let mut cut = false;
             // GitHub lists at most 3,000 files, 100 a page, and doesn't
             // say when a pull request changes more: one with as many as
             // it lists is taken to.
-            for _ in 0..MOST_FILES / 100 {
+            while pages < MOST_FILES / 100 {
                 let Some(this) = url.take() else { break };
-                let response = self.send(Request::get(this), Some(token)).await?;
+                // A page already read isn't again.
+                if !read.asks(&this) {
+                    cut = true;
+                    break;
+                }
+                let response = match self.send(Request::get(this), Some(token)).await {
+                    Ok(response) => response,
+                    // The pages before one that wasn't answered stay.
+                    Err(error) => {
+                        unread = Some(crate::http::later_page_unread(error, pages > 0)?);
+                        break;
+                    }
+                };
+                // Nor is one that answers what an earlier page did.
+                if !read.answers(&response.body) {
+                    cut = true;
+                    break;
+                }
                 let page: Vec<PullFile> = self.parse(&response.body)?;
-                files.extend(page);
-                // Only on this account's API, so the token never goes to
-                // another host.
+                pages += 1;
+                // The next page is the `Link` header's when that is on
+                // this account's API, so the token never goes to another
+                // host. A server whose links name another address than
+                // the one signed in to (a GitHub Enterprise Server behind
+                // another name) is asked for the page after this one
+                // here: before, its list ended at the first page as if
+                // that were all.
                 url = response
                     .header("link")
                     .and_then(next_link)
-                    .filter(|next| next.starts_with(&format!("{}/", self.api)));
+                    .filter(|_| !page.is_empty())
+                    .map(|next| {
+                        if next.starts_with(&format!("{}/", self.api)) {
+                            next
+                        } else {
+                            crate::http::numbered_page(&first, pages + 1)
+                        }
+                    });
+                files.extend(page);
             }
-            let more = url.is_some() || files.len() >= MOST_FILES;
+            let more = cut || unread.is_some() || url.is_some() || files.len() >= MOST_FILES;
             let files = files
                 .into_iter()
                 .map(|file| ChangedFile {
@@ -1778,7 +1814,12 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     patch: file.patch,
                 })
                 .collect();
-            Ok(ChangedFiles { files, more })
+            Ok(ChangedFiles {
+                files,
+                more,
+                unread,
+                lines_unread: None,
+            })
         })
     }
 

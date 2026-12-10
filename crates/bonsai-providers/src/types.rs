@@ -774,8 +774,17 @@ pub struct ChangedFile {
 pub struct ChangedFiles {
     pub files: Vec<ChangedFile>,
     /// Whether the pull request changes more files than these: the host
-    /// lists no more, or Bonsai read up to [`MOST_CHANGED_FILES`].
+    /// lists no more, Bonsai read up to [`MOST_CHANGED_FILES`], or the
+    /// list wasn't read to its end (see [`Self::unread`]).
     pub more: bool,
+    /// Why the files after these weren't read, when a page after the
+    /// first got no answer (the network, a rate limit, the host's own
+    /// trouble): the pages before it are kept, and `more` is set.
+    pub unread: Option<String>,
+    /// Why some of these files are without their lines, where the lines
+    /// are read a file at a time (Azure DevOps) and a read got no
+    /// answer: the files before it have theirs.
+    pub lines_unread: Option<String>,
 }
 
 /// The most changed files read of a pull request on a host that lists

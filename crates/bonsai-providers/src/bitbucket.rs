@@ -400,36 +400,59 @@ impl<C: HttpClient> Bitbucket<C> {
         Ok(comments)
     }
 
-    /// A list from `url`, a page after another by each one's `next` (on
-    /// Bitbucket's API only, so the token never goes to another host)
-    /// until there are `most` of them, and whether the list goes on past
-    /// what was read. A page with nothing on it, or one whose `next` is
-    /// a page already read, is the last.
+    /// A list from `first`, a page after another by each one's `next`
+    /// until there are `most` of them, whether the list goes on past
+    /// what was read, and why when that is for a page that wasn't
+    /// answered (see [`crate::http::later_page_unread`]).
+    ///
+    /// A `next` is followed on Bitbucket's API only, so the token never
+    /// goes to another host: one that names another address is asked for
+    /// here, as the page after this one. A page with nothing on it is
+    /// the last; so is one whose `next` is a page already read, or that
+    /// holds what an earlier page did.
     async fn every_page<T: serde::de::DeserializeOwned>(
         &self,
         token: &str,
-        url: String,
+        first: String,
         most: usize,
-    ) -> Result<(Vec<T>, bool)> {
+    ) -> Result<(Vec<T>, bool, Option<String>)> {
         let mut items = Vec::new();
-        let mut read = std::collections::HashSet::new();
-        let mut url = Some(url);
+        let mut read = crate::http::PagesRead::default();
+        let mut pages = 0;
+        let mut url = Some(first.clone());
         while let Some(this) = url.take() {
-            let response = self.send(Request::get(this.clone()), Some(token)).await?;
-            read.insert(this);
+            if !read.asks(&this) {
+                return Ok((items, true, None));
+            }
+            let response = match self.send(Request::get(this), Some(token)).await {
+                Ok(response) => response,
+                // The pages before one that wasn't answered stay.
+                Err(error) => {
+                    let why = crate::http::later_page_unread(error, pages > 0)?;
+                    return Ok((items, true, Some(why)));
+                }
+            };
+            if !read.answers(&response.body) {
+                return Ok((items, true, None));
+            }
             let page: Values<T> = parse(&response.body)?;
+            pages += 1;
             if page.values.is_empty() {
                 break;
             }
             items.extend(page.values);
-            url = page
-                .next
-                .filter(|next| is_api_url(next) && !read.contains(next));
+            url = page.next.map(|next| {
+                if is_api_url(&next) {
+                    next
+                } else {
+                    crate::http::numbered_page(&first, pages + 1)
+                }
+            });
             if items.len() >= most {
                 break;
             }
         }
-        Ok((items, url.is_some()))
+        Ok((items, url.is_some(), None))
     }
 
     /// The members of the repository's workspace, from at most `pages`
@@ -1272,7 +1295,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 repo_url(full_name)?
             );
             // 100 a page, every page up to the most that are read.
-            let (mut stats, more) = self
+            let (mut stats, more, unread) = self
                 .every_page::<DiffStat>(token, url, crate::MOST_CHANGED_FILES)
                 .await?;
             let more = more || stats.len() > crate::MOST_CHANGED_FILES;
@@ -1283,10 +1306,17 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             // couldn't be reached fails the read, rather than every file
             // showing as one with no changes to read.
             let diff_url = format!("{}/pullrequests/{number}/diff", repo_url(full_name)?);
+            let mut lines_unread = None;
             let mut hunks_by_path = match self.send(Request::get(diff_url), Some(token)).await {
                 Ok(diff) => split_diff(&String::from_utf8_lossy(&diff.body)),
                 Err(Error::Status { status: 555, .. }) => Vec::new(),
-                Err(error) if error.is_no_answer() => return Err(error),
+                // A list already cut short by a page that wasn't
+                // answered shows what was read of it, and says why its
+                // files have no lines.
+                Err(error) if error.is_no_answer() => {
+                    lines_unread = Some(crate::http::later_page_unread(error, unread.is_some())?);
+                    Vec::new()
+                }
                 Err(_) => Vec::new(),
             };
             let files = stats
@@ -1315,7 +1345,12 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                     })
                 })
                 .collect();
-            Ok(ChangedFiles { files, more })
+            Ok(ChangedFiles {
+                files,
+                more,
+                unread,
+                lines_unread,
+            })
         })
     }
 
@@ -1594,7 +1629,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             );
             // Bitbucket lists the newest first, so a pull request with
             // more commits than are read keeps its latest.
-            let (commits, _) = self
+            let (commits, _, _) = self
                 .every_page::<PullRequestCommit>(token, url, MOST_COMMITS)
                 .await?;
             Ok(commits
