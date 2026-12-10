@@ -867,13 +867,13 @@ fn frees_what_only_the_recovery_history_keeps_once_asked(cx: &mut TestAppContext
     run(&["add", "."]);
     run(&["commit", "-q", "-m", "Start"]);
     // A big file that doesn't compress, committed and then reset away.
-    let mut state = 7u64;
+    let mut seed = 7u64;
     let noise: Vec<u8> = (0..200_000)
         .map(|_| {
-            state = state
+            seed = seed
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
-            state.to_be_bytes()[0]
+            seed.to_be_bytes()[0]
         })
         .collect();
     std::fs::write(root.join("big.bin"), noise).unwrap();
