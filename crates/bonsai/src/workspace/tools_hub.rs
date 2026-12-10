@@ -262,6 +262,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::Workflow,
             ),
             tool(
+                "repository.learn-resolutions",
+                "Learn Resolutions from Past Merges",
+                "Have Git remember how past merges resolved conflicts, so they resolve themselves next time.",
+                LucideIcon::GitMergeConflict,
+            ),
+            tool(
                 "repository.stash",
                 "Stash Changes",
                 "Set your changes aside and come back to them later.",

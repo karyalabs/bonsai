@@ -556,6 +556,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.restore-deleted",
         "repository.lost-files",
         "repository.local-history",
+        "repository.learn-resolutions",
         "repository.branch-versions",
         "repository.optimize",
         "repository.check",
@@ -8023,4 +8024,59 @@ fn brings_back_work_a_reset_threw_away_from_local_history(cx: &mut TestAppContex
         std::fs::read_to_string(root.join("notes.md")).unwrap(),
         "first\n"
     );
+}
+
+#[gpui_kit::test]
+fn learns_resolutions_from_past_merges_and_turns_rerere_on(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let git = Git::locate(None).unwrap();
+    let run = |args: &[&str]| {
+        let mut all = vec![
+            "-c",
+            "user.name=Ada",
+            "-c",
+            "user.email=ada@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        all.extend_from_slice(args);
+        let _ = git.run_unchecked(&git.command(all).cwd(&root)).unwrap();
+    };
+    std::fs::write(root.join("notes.md"), "base\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-qm", "Start"]);
+    run(&["switch", "-qc", "topic"]);
+    std::fs::write(root.join("notes.md"), "topic\n").unwrap();
+    run(&["commit", "-qam", "Topic"]);
+    run(&["switch", "-q", "-"]);
+    std::fs::write(root.join("notes.md"), "main\n").unwrap();
+    run(&["commit", "-qam", "Main"]);
+    run(&["merge", "-q", "topic"]);
+    std::fs::write(root.join("notes.md"), "both\n").unwrap();
+    run(&["commit", "-qam", "Merge topic"]);
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::LearnResolutions);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.learn_resolutions_dialog().cloned().unwrap()
+    });
+    dialog.update(cx, super::LearnResolutionsDialog::start);
+    cx.run_until_parked();
+    let learned = dialog.read_with(cx, |dialog, _| dialog.finished().cloned().unwrap());
+    assert_eq!(learned.learned, 1);
+    assert_eq!(learned.conflicted, 1);
+    assert!(
+        super::learn_resolutions::summary(&learned)
+            .starts_with("Git now remembers 1 new resolution from 1 merge.")
+    );
+    let model = workspace.read_with(cx, |workspace, _| {
+        workspace.active_model().cloned().unwrap()
+    });
+    assert!(model.read_with(cx, |model, _| model.repository().rerere_enabled()));
 }
