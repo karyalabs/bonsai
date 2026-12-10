@@ -39,7 +39,7 @@ fn saves_versions_with_a_cover_letter_and_the_changes_since() {
         .plan_series(&[&second, &first], Some("topic"))
         .unwrap();
     assert_eq!(plan.range, Some((base.clone(), second.clone())));
-    assert_eq!(plan.previous, None);
+    assert_eq!(plan.saved, Vec::new());
     let options = SeriesOptions {
         version: 1,
         prefix: "PATCH".into(),
@@ -76,7 +76,7 @@ fn saves_versions_with_a_cover_letter_and_the_changes_since() {
     let plan = repository
         .plan_series(&[&second, &first], Some("topic"))
         .unwrap();
-    let previous = plan.previous.clone().unwrap();
+    let previous = plan.previous(2).cloned().unwrap();
     assert_eq!(previous.version, 1);
     assert_eq!(previous.base, base);
     let options = SeriesOptions {
@@ -99,10 +99,8 @@ fn saves_versions_with_a_cover_letter_and_the_changes_since() {
         repository
             .plan_series(&[&second], Some("topic"))
             .unwrap()
-            .previous
-            .unwrap()
-            .version,
-        2
+            .next_version(),
+        3
     );
 
     // The changes since need a cover letter for more than one patch.
@@ -154,4 +152,51 @@ fn commits_not_in_a_row_have_no_base() {
             .unwrap()
             .contains("[PATCH 1/2] A")
     );
+}
+
+#[test]
+fn keeps_versions_with_the_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("pins");
+    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    commit(&root, "start", "Start");
+    git(&root, &["checkout", "-qb", "team/topic"]);
+    let one = commit(&root, "one", "One");
+    let options = SeriesOptions {
+        version: 1,
+        prefix: "PATCH".into(),
+        ..SeriesOptions::default()
+    };
+    let plan = repository.plan_series(&[&one], Some("team/topic")).unwrap();
+    repository
+        .save_series(&[&one], &dir.path().join("v1"), &options, &plan)
+        .unwrap();
+    assert_eq!(
+        git(
+            &root,
+            &["for-each-ref", "--format=%(refname)", "refs/bonsai/series/"]
+        ),
+        "refs/bonsai/series/team%2Ftopic/v1\nrefs/bonsai/series/team%2Ftopic/v1-base"
+    );
+    // Commits not on the branch get no versions from it.
+    git(&root, &["checkout", "-q", "main"]);
+    let other = commit(&root, "other", "Other");
+    assert_eq!(
+        repository
+            .plan_series(&[&other], Some("team/topic"))
+            .unwrap()
+            .branch,
+        None
+    );
+
+    repository.rename_branch("team/topic", "topic").unwrap();
+    assert_eq!(
+        repository
+            .plan_series(&[&one], Some("topic"))
+            .unwrap()
+            .next_version(),
+        2
+    );
+    repository.delete_branch("topic", true).unwrap();
+    assert_eq!(git(&root, &["for-each-ref", "refs/bonsai/series/"]), "");
 }

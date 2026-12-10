@@ -3,10 +3,14 @@
 //! (`git format-patch -vN --cover-letter --base --range-diff`).
 //!
 //! Each saved version is remembered per branch under
-//! `refs/bonsai/series/<branch>/v<N>` (and `v<N>-base`), so the next one
-//! knows its number and can show the changes since.
+//! `refs/bonsai/series/<branch>/v<N>` (and `v<N>-base`), with `/` in the
+//! branch written `%2F`, so the next one knows its number and can show the
+//! changes since.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+};
 
 use crate::{Error, Repository, Result};
 
@@ -41,8 +45,25 @@ pub struct SeriesPlan {
     pub range: Option<(String, String)>,
     /// The branch its versions are remembered under.
     pub branch: Option<String>,
-    /// The latest version saved from that branch.
-    pub previous: Option<PreviousSeries>,
+    /// The versions saved from that branch, oldest first.
+    pub saved: Vec<PreviousSeries>,
+}
+
+impl SeriesPlan {
+    /// The version a new one compares with: the latest saved below it.
+    #[must_use]
+    pub fn previous(&self, version: u32) -> Option<&PreviousSeries> {
+        self.saved
+            .iter()
+            .rev()
+            .find(|saved| saved.version < version)
+    }
+
+    /// The version to offer next.
+    #[must_use]
+    pub fn next_version(&self) -> u32 {
+        self.saved.last().map_or(1, |saved| saved.version + 1)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,8 +73,16 @@ pub struct PreviousSeries {
     pub tip: String,
 }
 
+/// Where a branch's versions are kept: one level, whatever its slashes.
+fn series_dir(branch: &str) -> String {
+    format!(
+        "refs/bonsai/series/{}/",
+        branch.replace('%', "%25").replace('/', "%2F")
+    )
+}
+
 fn series_ref(branch: &str, version: u32) -> String {
-    format!("refs/bonsai/series/{branch}/v{version}")
+    format!("{}v{version}", series_dir(branch))
 }
 
 impl Repository {
@@ -104,31 +133,48 @@ impl Repository {
             chosen.sort_unstable();
             (listed == chosen).then(|| (base, tip.clone()))
         });
-        let previous = match branch {
-            Some(branch) => self.previous_series(branch)?,
-            None => None,
+        // Versions belong to the branch the commits are on.
+        let branch = branch.filter(|branch| {
+            self.git()
+                .run_unchecked(
+                    &self
+                        .git()
+                        .command([
+                            "merge-base",
+                            "--is-ancestor",
+                            tip,
+                            &format!("refs/heads/{branch}"),
+                        ])
+                        .cwd(self.root()),
+                )
+                .is_ok_and(|output| output.status.success())
+        });
+        let saved = match branch {
+            Some(branch) => self.saved_series(branch)?,
+            None => Vec::new(),
         };
         Ok(SeriesPlan {
             range,
             branch: branch.map(str::to_owned),
-            previous,
+            saved,
         })
     }
 
-    /// The latest version saved from `branch`, with where it started.
-    fn previous_series(&self, branch: &str) -> Result<Option<PreviousSeries>> {
+    /// The versions saved from `branch`, oldest first, with where each
+    /// started.
+    fn saved_series(&self, branch: &str) -> Result<Vec<PreviousSeries>> {
         let output = self.git().run(
             &self
                 .git()
                 .command([
                     "for-each-ref",
                     "--format=%(refname)%09%(objectname)",
-                    &format!("refs/bonsai/series/{branch}/"),
+                    &series_dir(branch),
                 ])
                 .cwd(self.root()),
         )?;
         let text = output.stdout_lossy();
-        let prefix = format!("refs/bonsai/series/{branch}/v");
+        let prefix = format!("{}v", series_dir(branch));
         let mut tips = Vec::new();
         let mut bases = std::collections::HashMap::new();
         for line in text.lines() {
@@ -146,7 +192,7 @@ impl Repository {
                 tips.push((version, oid.to_owned()));
             }
         }
-        Ok(tips
+        let mut saved: Vec<PreviousSeries> = tips
             .into_iter()
             .filter_map(|(version, tip)| {
                 Some(PreviousSeries {
@@ -155,7 +201,63 @@ impl Repository {
                     tip,
                 })
             })
-            .max_by_key(|previous| previous.version))
+            .collect();
+        saved.sort_by_key(|saved| saved.version);
+        Ok(saved)
+    }
+
+    /// The refs remembering `branch`'s versions, or every branch's.
+    fn series_refs(&self, branch: Option<&str>) -> Result<Vec<String>> {
+        let dir = branch.map_or_else(|| "refs/bonsai/series/".to_owned(), series_dir);
+        let output = self.git().run(
+            &self
+                .git()
+                .command(["for-each-ref", "--format=%(refname)", &dir])
+                .cwd(self.root()),
+        )?;
+        Ok(output.stdout_lossy().lines().map(str::to_owned).collect())
+    }
+
+    /// Forgets the versions saved from `branch`, or from every branch.
+    pub(crate) fn forget_series(&self, branch: Option<&str>) -> Result<()> {
+        let refs = self.series_refs(branch)?;
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let input = refs.iter().fold(String::new(), |mut input, name| {
+            let _ = writeln!(input, "delete {name}");
+            input
+        });
+        self.git().run(
+            &self
+                .git()
+                .command(["update-ref", "--stdin"])
+                .cwd(self.root())
+                .stdin(input.into_bytes()),
+        )?;
+        Ok(())
+    }
+
+    /// Carries the versions saved from `old` over to `new` after a rename.
+    pub(crate) fn move_series(&self, old: &str, new: &str) -> Result<()> {
+        let refs = self.series_refs(Some(old))?;
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let (from, to) = (series_dir(old), series_dir(new));
+        let mut input = String::new();
+        for name in &refs {
+            let rest = &name[from.len()..];
+            let _ = writeln!(input, "create {to}{rest} {name}\ndelete {name}");
+        }
+        self.git().run(
+            &self
+                .git()
+                .command(["update-ref", "--stdin"])
+                .cwd(self.root())
+                .stdin(input.into_bytes()),
+        )?;
+        Ok(())
     }
 
     /// Writes `commits` (newest first, as History lists them) into the new
@@ -199,14 +301,26 @@ impl Repository {
         let folder = &self.root().join(folder);
         self.ensure_empty_folder(folder)?;
 
+        // Recipients are only the ones shown, and patches use the
+        // prefixes `git am` expects whatever the diff settings.
         let mut args: Vec<std::ffi::OsString> = vec![
             "format-patch".into(),
             "--no-signature".into(),
+            "--no-to".into(),
+            "--no-cc".into(),
+            "--src-prefix=a/".into(),
+            "--dst-prefix=b/".into(),
+            "--cover-from-description=none".into(),
             format!("--subject-prefix={}", options.prefix.trim()).into(),
         ];
-        if commits.len() > 1 || options.cover.is_some() {
-            args.push("--numbered".into());
-        }
+        args.push(
+            if commits.len() > 1 || options.cover.is_some() {
+                "--numbered"
+            } else {
+                "--no-numbered"
+            }
+            .into(),
+        );
         if options.version > 1 {
             args.push(format!("--reroll-count={}", options.version).into());
         }
@@ -222,10 +336,10 @@ impl Repository {
             (Some((base, _)), true) => args.push(format!("--base={base}").into()),
             _ => args.push("--no-base".into()),
         }
-        if options.since_previous
-            && plan.range.is_some()
-            && let Some(previous) = &plan.previous
-        {
+        let previous = plan
+            .previous(options.version)
+            .filter(|_| options.since_previous && plan.range.is_some());
+        if let Some(previous) = previous {
             if commits.len() > 1 && options.cover.is_none() {
                 return refuse(
                     "The changes since the last version go in the cover letter. Add one, or leave them out.",
@@ -263,18 +377,41 @@ impl Repository {
             .map(|line| self.root().join(line))
             .collect();
 
-        if let Some(cover) = &options.cover
-            && let Some(letter) = files.first()
+        if let Some(first) = files.first()
+            && (options.cover.is_some() || previous.is_some())
         {
             let io = |source| Error::Io {
-                path: letter.clone(),
+                path: first.clone(),
                 source,
             };
-            let text = std::fs::read_to_string(letter).map_err(io)?;
-            let text = text
-                .replacen("*** SUBJECT HERE ***", cover.subject.trim(), 1)
-                .replacen("*** BLURB HERE ***", cover.body.trim_end(), 1);
-            std::fs::write(letter, text).map_err(io)?;
+            let mut text = std::fs::read_to_string(first).map_err(io)?;
+            if let Some(cover) = &options.cover {
+                // The blurb first: it's below the subject, so a subject
+                // that mentions it can't pull the body into the headers.
+                for (marker, value) in [
+                    ("*** BLURB HERE ***", cover.body.trim_end()),
+                    ("*** SUBJECT HERE ***", cover.subject.trim()),
+                ] {
+                    if !text.contains(marker) {
+                        return refuse(
+                            "Git wrote the cover letter in a way Bonsai didn't expect, so it was left as Git wrote it.",
+                        );
+                    }
+                    text = text.replacen(marker, value, 1);
+                }
+            }
+            // Git names the version before this one; the one compared with
+            // can be older.
+            if let Some(previous) = previous
+                && previous.version + 1 != options.version
+            {
+                text = text.replacen(
+                    &format!("Range-diff against v{}:", options.version - 1),
+                    &format!("Range-diff against v{}:", previous.version),
+                    1,
+                );
+            }
+            std::fs::write(first, text).map_err(io)?;
         }
 
         if let (Some(branch), Some((base, tip))) = (&plan.branch, &plan.range) {
@@ -297,8 +434,8 @@ mod tests {
     #[test]
     fn names_versions_under_the_branch() {
         assert_eq!(
-            super::series_ref("topic/x", 2),
-            "refs/bonsai/series/topic/x/v2"
+            super::series_ref("topic/x%y", 2),
+            "refs/bonsai/series/topic%2Fx%25y/v2"
         );
     }
 }

@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    repository::RepositoryModel,
+    repository::{RepositoryEvent, RepositoryModel},
     settings_sheet::SettingsSheet,
     ui::{
         button::{Button, ButtonVariant},
@@ -39,17 +39,35 @@ pub struct SeriesSheet {
     body: Entity<TextareaState>,
     base: bool,
     since_previous: bool,
+    /// The save running, kept open until it's done so a failure keeps
+    /// what was typed.
+    saving: Option<SharedString>,
+    error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<SeriesEvent> for SeriesSheet {}
 
-/// Addresses typed with commas between them.
+/// Addresses typed with commas between them; a comma inside a quoted
+/// name, as in `"Doe, Jane" <j@x.io>`, stays in it.
 fn addresses(text: &str) -> Vec<String> {
-    text.split(',')
-        .map(str::trim)
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for c in text.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                current.push(c);
+            }
+            ',' if !quoted => out.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    out.push(current);
+    out.into_iter()
+        .map(|address| address.trim().to_owned())
         .filter(|address| !address.is_empty())
-        .map(str::to_owned)
         .collect()
 }
 
@@ -75,7 +93,7 @@ impl SeriesSheet {
                 .rows(4)
                 .placeholder("Why, what to look at, and what changed since the last version")
         });
-        let subscriptions = [&version, &prefix, &subject]
+        let mut subscriptions: Vec<Subscription> = [&version, &prefix, &subject, &to, &cc]
             .into_iter()
             .map(|input| {
                 cx.subscribe_in(input, window, |_, _, event, _, cx| {
@@ -85,6 +103,20 @@ impl SeriesSheet {
                 })
             })
             .collect();
+        subscriptions.push(cx.subscribe(&model, |this, _, event, cx| {
+            if let RepositoryEvent::OperationFinished { name, error, .. } = event
+                && this.saving.as_ref() == Some(name)
+            {
+                this.saving = None;
+                match error {
+                    Some(error) => {
+                        this.error = Some(error.clone());
+                        cx.notify();
+                    }
+                    None => this.close(cx),
+                }
+            }
+        }));
         let repository = model.read(cx).repository().clone();
         let branch = match &model.read(cx).snapshot().map(|s| s.head.clone()) {
             Some(bonsai_git::Head::Branch { name, .. }) => Some(name.clone()),
@@ -93,11 +125,40 @@ impl SeriesSheet {
         let oids = commits.clone();
         let read = cx.background_spawn(async move {
             let commits: Vec<&str> = oids.iter().map(Oid::as_str).collect();
-            repository.plan_series(&commits, branch.as_deref())
+            // Recipients from format.to and format.cc, shown so the files
+            // hold only what's on screen.
+            let configured = |key: &str| {
+                let git = repository.git();
+                git.run_unchecked(
+                    &git.command(["config", "--get-all", key])
+                        .cwd(repository.root()),
+                )
+                .map_or_default(|output| {
+                    output
+                        .stdout_lossy()
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+            };
+            (
+                repository.plan_series(&commits, branch.as_deref()),
+                configured("format.to"),
+                configured("format.cc"),
+            )
         });
         cx.spawn_in(window, async move |this, cx| {
-            let plan = read.await;
-            let _ = this.update_in(cx, |this, window, cx| this.planned(plan, window, cx));
+            let (plan, to, cc) = read.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                for (input, value) in [(this.to.clone(), to), (this.cc.clone(), cc)] {
+                    if !value.is_empty() && input.read(cx).value().is_empty() {
+                        input.update(cx, |input, cx| input.set_value(value, window, cx));
+                    }
+                }
+                this.planned(plan, window, cx);
+            });
         })
         .detach();
         Self {
@@ -113,6 +174,8 @@ impl SeriesSheet {
             body,
             base: false,
             since_previous: false,
+            saving: None,
+            error: None,
             _subscriptions: subscriptions,
         }
     }
@@ -124,12 +187,14 @@ impl SeriesSheet {
         cx: &mut Context<Self>,
     ) {
         if let Ok(plan) = &plan {
-            let next = plan.previous.as_ref().map_or(1, |p| p.version + 1);
-            self.version.update(cx, |input, cx| {
-                input.set_value(next.to_string(), window, cx);
-            });
+            // Unless one was typed while Bonsai looked.
+            if self.version.read(cx).value().trim().is_empty() {
+                let next = plan.next_version().to_string();
+                self.version
+                    .update(cx, |input, cx| input.set_value(next, window, cx));
+            }
             self.base = plan.range.is_some();
-            self.since_previous = plan.range.is_some() && plan.previous.is_some();
+            self.since_previous = plan.range.is_some() && !plan.saved.is_empty();
         }
         self.plan = Some(plan.map_err(|e| e.to_string().into()));
         cx.notify();
@@ -142,7 +207,8 @@ impl SeriesSheet {
     /// The version typed, if it's a number from 1 to 99.
     fn version(&self, cx: &gpui_kit::App) -> Option<u32> {
         let text = self.version.read(cx).value();
-        let text = text.trim().trim_start_matches(['v', 'V']);
+        let text = text.trim();
+        let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
         let version = if text.is_empty() {
             Some(1)
         } else {
@@ -161,7 +227,7 @@ impl SeriesSheet {
                 body: self.body.read(cx).value().to_string(),
             }),
             base: self.base,
-            since_previous: self.since_previous,
+            since_previous: self.since_previous_applies(cx),
             to: addresses(&self.to.read(cx).value()),
             cc: addresses(&self.cc.read(cx).value()),
         }
@@ -179,6 +245,14 @@ impl SeriesSheet {
         if options.prefix.is_empty() || options.prefix.contains(['[', ']']) {
             return Some("The prefix can't be empty or have brackets in it.");
         }
+        if !options
+            .to
+            .iter()
+            .chain(&options.cc)
+            .all(|address| address.contains('@'))
+        {
+            return Some("Each address needs an @. Put commas between them.");
+        }
         if options
             .cover
             .as_ref()
@@ -186,10 +260,25 @@ impl SeriesSheet {
         {
             return Some("The cover letter needs a subject.");
         }
-        if self.since_previous && !self.cover && self.commits.len() > 1 {
+        if self.saving.is_some() {
+            return Some("");
+        }
+        if self.since_previous_applies(cx) && !self.cover && self.commits.len() > 1 {
             return Some("The changes since the last version go in the cover letter.");
         }
         None
+    }
+
+    /// The saved version a range-diff would compare with, for the version
+    /// typed.
+    fn compared_with(&self, cx: &gpui_kit::App) -> Option<bonsai_git::PreviousSeries> {
+        let plan = self.plan()?;
+        plan.range.as_ref()?;
+        plan.previous(self.version(cx)?).cloned()
+    }
+
+    fn since_previous_applies(&self, cx: &gpui_kit::App) -> bool {
+        self.since_previous && self.compared_with(cx).is_some()
     }
 
     /// The subject the first file gets, as a preview.
@@ -201,7 +290,9 @@ impl SeriesSheet {
             v => format!(" v{v}"),
         };
         let numbers = if count > 1 || self.cover {
-            format!(" {}/{count}", usize::from(!self.cover))
+            // Git pads the number to the count's width: 01/12.
+            let width = count.to_string().len();
+            format!(" {:0width$}/{count}", usize::from(!self.cover))
         } else {
             String::new()
         };
@@ -240,16 +331,19 @@ impl SeriesSheet {
             v => format!("v{v}-{}-patches-to-{}", self.commits.len(), newest.short()),
         };
         let path = cx.prompt_for_new_path(&root, Some(&name));
-        let model = self.model.downgrade();
         let oids = self.commits.clone();
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(folder))) = path.await else {
                 return;
             };
-            let _ = model.update(cx, |model, cx| {
-                save_series(model, oids, folder, options, plan, cx);
+            let _ = this.update(cx, |this, cx| {
+                this.error = None;
+                let name = this.model.update(cx, |model, cx| {
+                    save_series(model, oids, folder, options, plan, cx)
+                });
+                this.saving = Some(name);
+                cx.notify();
             });
-            let _ = this.update(cx, SeriesSheet::close);
         })
         .detach();
     }
@@ -263,14 +357,16 @@ pub(crate) fn save_series(
     options: SeriesOptions,
     plan: SeriesPlan,
     cx: &mut Context<RepositoryModel>,
-) {
+) -> SharedString {
     let count = oids.len();
     let version = match options.version {
         0 | 1 => String::new(),
         v => format!(" as v{v}"),
     };
+    let name = SharedString::from(format!("Save {count} commits as a patch series{version}"));
+    // It writes files and Bonsai's own refs, nothing to undo.
     model.run_read_only(
-        format!("Save {count} commits as a patch series{version}"),
+        name.clone(),
         move |repository| {
             let commits: Vec<&str> = oids.iter().map(Oid::as_str).collect();
             repository
@@ -279,6 +375,7 @@ pub(crate) fn save_series(
         },
         cx,
     );
+    name
 }
 
 impl Render for SeriesSheet {
@@ -288,7 +385,8 @@ impl Render for SeriesSheet {
         let count = self.commits.len();
         let plan = self.plan().cloned();
         let range = plan.as_ref().is_some_and(|p| p.range.is_some());
-        let previous = plan.as_ref().and_then(|p| p.previous.clone());
+        let previous = self.compared_with(cx);
+        let has_branch = plan.as_ref().is_some_and(|p| p.branch.is_some());
         let field = |label: &str, control: gpui_kit::AnyElement| {
             div()
                 .flex_1()
@@ -360,7 +458,8 @@ impl Render for SeriesSheet {
                 previous.version
             ),
             (Some(_), false) => not_in_a_row.to_owned(),
-            (None, _) => "Bonsai remembers each version saved from a branch. Save one, and the next can show what changed.".to_owned(),
+            (None, _) if !has_branch => "Bonsai remembers versions per branch: check out the branch these commits are on.".to_owned(),
+            (None, _) => "Bonsai remembers each version saved from this branch. Save one, and the next can show what changed.".to_owned(),
         };
         switches.push(SettingsSheet::row(
             match &previous {
@@ -389,8 +488,12 @@ impl Render for SeriesSheet {
             .gap(px(12.))
             .child(dialog_title("series.title", cx).child("Save as Patch Series"))
             .child(dialog_description("series.description", cx).child(format!(
-                "{count} commits as numbered patch files, oldest first, ready for git send-email or a mailing list."
+                "{count} {} as numbered patch files, oldest first, ready for git send-email or a mailing list.",
+                if count == 1 { "commit" } else { "commits" }
             )))
+            .when_some(self.error.clone(), |this, error| {
+                this.child(div().text_sm().text_color(c.destructive).child(error))
+            })
             .when_some(
                 self.plan
                     .as_ref()
@@ -481,7 +584,7 @@ impl Render for SeriesSheet {
                     )
                     .child(
                         Button::new("series.save")
-                            .label("Save…")
+                            .label(if self.saving.is_some() { "Saving…" } else { "Save…" })
                             .disabled(problem.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     ),
@@ -572,6 +675,10 @@ mod tests {
         assert_eq!(
             addresses(" a@x.io, ,Bo <b@x.io>"),
             ["a@x.io", "Bo <b@x.io>"]
+        );
+        assert_eq!(
+            addresses("\"Doe, Jane\" <j@x.io>, k@x.io"),
+            ["\"Doe, Jane\" <j@x.io>", "k@x.io"]
         );
     }
 }
