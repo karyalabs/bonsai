@@ -77,6 +77,269 @@ fn github_names_what_blocks_a_merge() {
     assert!(client.finished());
 }
 
+/// GitHub's answer about a pull request whose base branch wants every
+/// conversation resolved, with one page of its review threads.
+fn github_threads(resolved: &[bool], next: Option<&str>) -> String {
+    let nodes: Vec<String> = resolved
+        .iter()
+        .map(|resolved| format!(r#"{{"isResolved":{resolved}}}"#))
+        .collect();
+    let page = match next {
+        Some(cursor) => format!(r#"{{"hasNextPage":true,"endCursor":"{cursor}"}}"#),
+        None => r#"{"hasNextPage":false,"endCursor":null}"#.to_owned(),
+    };
+    format!(
+        r#"{{"data":{{"repository":{{"pullRequest":{{"isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":null,"isMergeQueueEnabled":false,"isInMergeQueue":false,"mergeQueueEntry":null,"baseRefName":"main","baseRef":{{"refUpdateRule":{{"requiredApprovingReviewCount":null,"requiredStatusCheckContexts":[],"requiresConversationResolution":true}}}},"reviewRequests":{{"nodes":[]}},"latestOpinionatedReviews":{{"nodes":[]}},"reviewThreads":{{"pageInfo":{page},"nodes":[{}]}},"commits":{{"nodes":[{{"commit":{{"statusCheckRollup":null}}}}]}}}}}}}}}}"#,
+        nodes.join(",")
+    )
+}
+
+/// A later page of them, as the query for more answers.
+fn github_more_threads(resolved: &[bool], next: Option<&str>) -> String {
+    let nodes: Vec<String> = resolved
+        .iter()
+        .map(|resolved| format!(r#"{{"isResolved":{resolved}}}"#))
+        .collect();
+    let page = match next {
+        Some(cursor) => format!(r#"{{"hasNextPage":true,"endCursor":"{cursor}"}}"#),
+        None => r#"{"hasNextPage":false,"endCursor":null}"#.to_owned(),
+    };
+    format!(
+        r#"{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"pageInfo":{page},"nodes":[{}]}}}}}}}}}}"#,
+        nodes.join(",")
+    )
+}
+
+const GITHUB_GRAPHQL: &str = "https://api.github.com/graphql";
+const GITHUB_MAIN_RULES: &str =
+    "https://api.github.com/repos/ada/engine/rules/branches/main?per_page=100";
+
+/// GitHub answers with a hundred review threads at once: the unresolved
+/// ones after them hold the merge back as much as any, and are counted.
+#[test]
+fn github_counts_unresolved_threads_past_the_first_hundred() {
+    let mut first = vec![true; 100];
+    first[40] = false;
+    let mut second = vec![true; 100];
+    second[0] = false;
+    second[99] = false;
+    let client = Recorded::new(vec![
+        (
+            Method::Post,
+            GITHUB_GRAPHQL,
+            json(200, &github_threads(&first, Some("c100"))),
+        ),
+        (Method::Get, GITHUB_MAIN_RULES, json(200, "[]")),
+        (
+            Method::Post,
+            GITHUB_GRAPHQL,
+            json(200, &github_more_threads(&second, Some("c200"))),
+        ),
+        (
+            Method::Post,
+            GITHUB_GRAPHQL,
+            json(200, &github_more_threads(&[true, false], None)),
+        ),
+    ]);
+    let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        readiness.blockers,
+        vec![MergeBlocker::UnresolvedConversations(Some(4))]
+    );
+    // Each later page is asked for from where the one before ended.
+    let sent = |i: usize| -> serde_json::Value {
+        serde_json::from_slice(&client.requests()[i].body).unwrap()
+    };
+    assert_eq!(sent(2)["variables"]["after"], "c100");
+    assert_eq!(sent(3)["variables"]["after"], "c200");
+    assert_eq!(sent(3)["variables"]["number"], 7);
+    assert!(client.finished());
+}
+
+/// The only unresolved thread is the 101st: it still blocks the merge.
+#[test]
+fn github_finds_the_one_unresolved_thread_after_a_hundred_resolved() {
+    let client = Recorded::new(vec![
+        (
+            Method::Post,
+            GITHUB_GRAPHQL,
+            json(200, &github_threads(&[true; 100], Some("c100"))),
+        ),
+        (Method::Get, GITHUB_MAIN_RULES, json(200, "[]")),
+        (
+            Method::Post,
+            GITHUB_GRAPHQL,
+            json(200, &github_more_threads(&[false], None)),
+        ),
+    ]);
+    let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        readiness.blockers,
+        vec![MergeBlocker::UnresolvedConversations(Some(1))]
+    );
+    assert!(client.finished());
+}
+
+/// A pull request with more threads than are read: some are unresolved,
+/// and how many isn't known, so no count is given.
+#[test]
+fn github_gives_no_count_of_threads_it_didnt_read_to_the_end() {
+    let mut script = vec![
+        (
+            Method::Post,
+            GITHUB_GRAPHQL,
+            json(200, &github_threads(&[false], Some("c"))),
+        ),
+        (Method::Get, GITHUB_MAIN_RULES, json(200, "[]")),
+    ];
+    // Fifty more pages, each saying there are more.
+    let more = github_more_threads(&[true], Some("c"));
+    script.extend((0..50).map(|_| (Method::Post, GITHUB_GRAPHQL, json(200, &more))));
+    let client = Recorded::new(script);
+    let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        readiness.blockers,
+        vec![MergeBlocker::UnresolvedConversations(None)]
+    );
+    assert!(client.finished());
+}
+
+/// The same when every thread that was read is resolved: the ones past
+/// the last page asked for may not be. Before, the pull request then
+/// read as having nothing unresolved, and nothing held the merge back.
+#[test]
+fn github_says_conversations_may_be_unresolved_past_the_last_page_read() {
+    let mut script = vec![
+        (
+            Method::Post,
+            GITHUB_GRAPHQL,
+            json(200, &github_threads(&[true; 100], Some("c"))),
+        ),
+        (Method::Get, GITHUB_MAIN_RULES, json(200, "[]")),
+    ];
+    let more = github_more_threads(&[true; 100], Some("c"));
+    script.extend((0..50).map(|_| (Method::Post, GITHUB_GRAPHQL, json(200, &more))));
+    let client = Recorded::new(script);
+    let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        readiness.blockers,
+        vec![MergeBlocker::UnresolvedConversations(None)]
+    );
+    assert!(client.finished());
+}
+
+/// GitHub saying there are more threads is what says so, with or without
+/// a cursor to read them from. Before, more with no cursor read as none:
+/// the count was given as if it were of all of them, and with every
+/// thread read resolved nothing held the merge back.
+#[test]
+fn github_takes_more_threads_without_a_cursor_as_unread() {
+    for cursor in ["null", r#""""#] {
+        let no_cursor = |answer: String| {
+            answer.replace(
+                r#"{"hasNextPage":true,"endCursor":"gone"}"#,
+                &format!(r#"{{"hasNextPage":true,"endCursor":{cursor}}}"#),
+            )
+        };
+        // On the first page: one unresolved thread, of how many isn't
+        // known.
+        let client = Recorded::new(vec![
+            (
+                Method::Post,
+                GITHUB_GRAPHQL,
+                json(
+                    200,
+                    &no_cursor(github_threads(&[false, true], Some("gone"))),
+                ),
+            ),
+            (Method::Get, GITHUB_MAIN_RULES, json(200, "[]")),
+        ]);
+        let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            readiness.blockers,
+            vec![MergeBlocker::UnresolvedConversations(None)],
+            "{cursor}"
+        );
+        assert!(client.finished());
+        // On a later page, with every thread read resolved.
+        let client = Recorded::new(vec![
+            (
+                Method::Post,
+                GITHUB_GRAPHQL,
+                json(200, &github_threads(&[true; 100], Some("c100"))),
+            ),
+            (Method::Get, GITHUB_MAIN_RULES, json(200, "[]")),
+            (
+                Method::Post,
+                GITHUB_GRAPHQL,
+                json(200, &no_cursor(github_more_threads(&[true], Some("gone")))),
+            ),
+        ]);
+        let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            readiness.blockers,
+            vec![MergeBlocker::UnresolvedConversations(None)],
+            "{cursor}"
+        );
+        assert!(client.finished());
+    }
+}
+
+/// Where no rule asks for resolved conversations the count isn't shown,
+/// so the threads past the first page aren't read for it.
+#[test]
+fn github_reads_no_more_threads_than_a_rule_needs() {
+    let answer = github_threads(&[false; 100], Some("c100")).replace(
+        r#""requiresConversationResolution":true"#,
+        r#""requiresConversationResolution":false"#,
+    );
+    let client = Recorded::new(vec![
+        (Method::Post, GITHUB_GRAPHQL, json(200, &answer)),
+        (Method::Get, GITHUB_MAIN_RULES, json(200, "[]")),
+    ]);
+    let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+        .unwrap()
+        .unwrap();
+    assert!(
+        !readiness
+            .blockers
+            .iter()
+            .any(|b| matches!(b, MergeBlocker::UnresolvedConversations(_))),
+        "{:?}",
+        readiness.blockers
+    );
+    assert!(client.finished());
+}
+
+/// A later page that wasn't answered hasn't said its threads are
+/// resolved: the read fails, to be made again.
+#[test]
+fn github_fails_the_read_when_a_later_page_of_threads_isnt_answered() {
+    let client = Recorded::new(vec![
+        (
+            Method::Post,
+            GITHUB_GRAPHQL,
+            json(200, &github_threads(&[true; 100], Some("c100"))),
+        ),
+        (Method::Get, GITHUB_MAIN_RULES, json(200, "[]")),
+        (Method::Post, GITHUB_GRAPHQL, recorded::unreachable()),
+    ]);
+    let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7));
+    assert!(readiness.is_err(), "{readiness:?}");
+}
+
 #[test]
 fn github_reports_conflicts_changes_requested_and_a_merge_queue() {
     let client = Recorded::new(vec![

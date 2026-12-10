@@ -28,8 +28,8 @@ pub use gitea::Gitea;
 pub use github::{DeviceCode, DevicePoll, GitHub};
 pub use gitlab::GitLab;
 pub use http::{
-    BoxFuture, FileBody, HttpClient, Method, Request, Response, form_encode, form_file_name,
-    multipart_file, percent_encode,
+    BoxFuture, FileBody, HttpClient, Method, Request, Response, TOO_LARGE, form_encode,
+    form_file_name, multipart_file, percent_encode,
 };
 pub use oauth::{Pkce, Tokens};
 pub use rate_gate::RateGate;

@@ -372,11 +372,16 @@ _Avoid_: Alert, build notification
 
 **Line comment**:
 A review comment on a pull request's diff, under the line it's on. On
-GitHub, GitLab and Azure DevOps one can cover several lines of one hunk
-("lines 12–18"): drag across them, Shift-click the last, or right-click
-them for Comment on Lines; Suggest then starts a suggested change from
-all of them. Gitea, Forgejo and Bitbucket take one line, since their APIs
-don't say how to send more.
+GitHub, GitLab, Bitbucket and Azure DevOps one can cover several lines of
+one hunk ("lines 12–18"): drag across them, Shift-click the last, or
+right-click them for Comment on Lines; Suggest then starts a suggested
+change from all of them. Gitea and Forgejo take one line, since their API
+doesn't say how to send more. Azure DevOps lists a pull request's files
+without their lines, so Bonsai makes each file's diff from its two
+versions (the one at the commit the branches share, and the source
+branch's). Its threads are asked for where they are in the latest push,
+and a new one says which push's diff it was made on, so Azure DevOps
+follows it through later ones.
 _Avoid_: Inline comment, annotation (that's CI's)
 
 **Attachment**:

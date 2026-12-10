@@ -6,11 +6,13 @@
 //! reply, resolving and reopening must do the same thing on each, where
 //! the host can, and show the same after everything is read again.
 
-use bonsai_providers::{LineTarget, ProviderKind};
+use bonsai_providers::{MergeBlocker, ProviderKind};
 use gpui_kit::{TestAppContext, VisualTestContext};
 
 use super::flows::SEND;
-use super::hosts::{ADDED_ROW, FILE, Fake, REMOVED_ROW, World, on_each_host, open_pulls};
+use super::hosts::{
+    ADDED_ROW, FILE, Fake, LAST_ROW, PATCH, REMOVED_ROW, World, on_each_host, open_pulls,
+};
 use super::open_requests::settle;
 use super::parity::{assert_no_error, conversation, seen, shown_as};
 use crate::hosted::{DetailSection, Files, HostedView};
@@ -23,6 +25,10 @@ struct Shown {
     thread: String,
     line: Option<u32>,
     old_line: Option<u32>,
+    /// The first line of a comment on several lines, in the new file or
+    /// (a removed line) the old one.
+    start: Option<u32>,
+    old_start: Option<u32>,
     resolved: bool,
     said: Vec<(String, String)>,
 }
@@ -46,12 +52,19 @@ fn threads(view: &gpui_kit::Entity<HostedView>, cx: &mut VisualTestContext) -> V
                         (comment.line, comment.old_line, comment.resolved),
                         "{comment:?}"
                     );
+                    assert_eq!(
+                        (thread.start, thread.old_start),
+                        (comment.start_line, comment.old_start_line),
+                        "{comment:?}"
+                    );
                     thread.said.push(said);
                 }
                 None => shown.push(Shown {
                     thread: comment.thread.clone(),
                     line: comment.line,
                     old_line: comment.old_line,
+                    start: comment.start_line,
+                    old_start: comment.old_start_line,
                     resolved: comment.resolved,
                     said: vec![said],
                 }),
@@ -72,6 +85,8 @@ fn held(world: &World) -> Vec<Shown> {
             // A line of the new file shows as that, whatever the old
             // file's line beside it is.
             old_line: thread.old_line.filter(|_| thread.new_line.is_none()),
+            start: thread.new_start,
+            old_start: thread.old_start,
             resolved: thread.resolved,
             said: thread
                 .said()
@@ -103,21 +118,19 @@ fn open_files<'a>(
         Some(Files::Loaded(files)) => {
             let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
             assert_eq!(paths, [FILE], "{kind:?}");
+            // With its lines, on every host: also where the host lists
+            // the files without them (Azure DevOps, whose lines are made
+            // from the file before and after).
+            assert_eq!(files[0].patch.as_deref(), Some(PATCH), "{kind:?}");
+            assert_eq!((files[0].additions, files[0].deletions), (1, 1), "{kind:?}");
         }
         other => panic!("{kind:?}: the files aren't in: {other:?}"),
     });
     (view, cx, dir)
 }
 
-/// Whether `kind`'s files come with their lines: Azure DevOps lists the
-/// files alone, so there is no line of a diff to pick there.
-fn has_diff_lines(kind: ProviderKind) -> bool {
-    kind != ProviderKind::AzureDevOps
-}
-
 /// Opens the comment box under row `row` of [`FILE`]'s diff, as picking
-/// the line does, and types `words` into it. Where the host gives no
-/// lines to pick, under the line itself.
+/// the line does, and types `words` into it.
 fn write_on_row(
     view: &gpui_kit::Entity<HostedView>,
     cx: &mut VisualTestContext,
@@ -125,23 +138,20 @@ fn write_on_row(
     row: usize,
     words: &str,
 ) {
-    view.update(cx, |view, cx| view.select_lines(FILE, row, row, cx));
-    if !has_diff_lines(kind) {
-        assert!(!view.read_with(cx, |view, _| view.has_line_box()));
-        let removed = row == REMOVED_ROW;
-        view.update(cx, |view, cx| {
-            view.set_line_target(
-                Some(LineTarget {
-                    path: FILE.to_owned(),
-                    old_path: None,
-                    old_line: removed.then_some(2),
-                    new_line: (!removed).then_some(2),
-                    start: None,
-                }),
-                cx,
-            );
-        });
-    }
+    write_on_rows(view, cx, kind, row, row, words);
+}
+
+/// Opens the comment box under rows `first` to `last` of [`FILE`]'s
+/// diff, as dragging over the lines does, and types `words` into it.
+fn write_on_rows(
+    view: &gpui_kit::Entity<HostedView>,
+    cx: &mut VisualTestContext,
+    kind: ProviderKind,
+    first: usize,
+    last: usize,
+    words: &str,
+) {
+    view.update(cx, |view, cx| view.select_lines(FILE, first, last, cx));
     assert!(
         view.read_with(cx, |view, _| view.has_line_box()),
         "{kind:?}: a box opens under the line"
@@ -150,24 +160,8 @@ fn write_on_row(
 }
 
 /// Sends what is written in the box under a line, with the send key.
-/// Where the host gives no lines the box has nowhere to show (so nothing
-/// can be typed into it by hand yet): there it is filled and sent
-/// directly, which still runs everything from the view to the host.
-fn send_line_comment(
-    view: &gpui_kit::Entity<HostedView>,
-    cx: &mut VisualTestContext,
-    kind: ProviderKind,
-    words: &str,
-) {
-    if has_diff_lines(kind) {
-        cx.simulate_keystrokes(SEND);
-        return;
-    }
-    let composer = view.read_with(cx, |view, _| view.line_composer().cloned().unwrap());
-    cx.update(|window, cx| {
-        composer.update(cx, |input, cx| input.set_value(words, window, cx));
-    });
-    view.update_in(cx, HostedView::send_line_comment);
+fn send_line_comment(cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes(SEND);
 }
 
 /// Types `words` into the box that is open under a line or a thread.
@@ -183,6 +177,45 @@ fn write(view: &gpui_kit::Entity<HostedView>, cx: &mut VisualTestContext, words:
 fn writes(sent: &[String]) -> usize {
     sent.iter().filter(|s| s.starts_with("POST ")).count()
 }
+
+/// A pull request's files are read off the main thread, where what the
+/// host answers is made into what shows: on Azure DevOps each file's
+/// hunks are a diff of its two blobs, up to a megabyte a side. Before,
+/// the read was polled on the main thread, and the window stood still
+/// for as long as the diffs took.
+fn reads_the_files_off_the_main_thread(cx: &mut TestAppContext, kind: ProviderKind) {
+    let fake = Fake::new(kind);
+    let executor = cx.executor();
+    fake.host
+        .tell_main_thread(move || executor.is_main_thread());
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    fake.host.take();
+    view.update(cx, |view, cx| view.show_section(DetailSection::Files, cx));
+    settle(cx);
+    assert_no_error(&view, cx);
+    assert!(matches!(
+        view.read_with(cx, |view, _| view.files(1).cloned()),
+        Some(Files::Loaded(_))
+    ));
+    // What lists the files on each host, and on Azure DevOps the blobs
+    // their lines are made from.
+    let lists = match kind {
+        ProviderKind::GitHub | ProviderKind::Gitea => "/pulls/1/files",
+        ProviderKind::GitLab => "/merge_requests/1/diffs",
+        ProviderKind::Bitbucket => "/pullrequests/1/diff",
+        ProviderKind::AzureDevOps => "/changes?",
+    };
+    let asked = fake.host.take();
+    let files: Vec<_> = asked
+        .iter()
+        .filter(|seen| seen.url().contains(lists) || seen.url().contains("/blobs/"))
+        .collect();
+    assert!(!files.is_empty(), "{kind:?}: {asked:?}");
+    for seen in files {
+        assert!(!seen.on_main(), "{kind:?}: {seen:?}");
+    }
+}
+on_each_host!(reads_the_files_off_the_main_thread);
 
 fn reads_the_threads_on_a_diff(cx: &mut TestAppContext, kind: ProviderKind) {
     let fake = Fake::new(kind);
@@ -240,7 +273,7 @@ fn comments_on_a_line_of_a_diff(cx: &mut TestAppContext, kind: ProviderKind) {
     // On the added line.
     write_on_row(&view, cx, kind, ADDED_ROW, "Why 2?");
     fake.host.take();
-    send_line_comment(&view, cx, kind, "Why 2?");
+    send_line_comment(cx);
     let sent = seen(cx, kind, &fake.host);
     assert_no_error(&view, cx);
     assert_eq!(writes(&sent), 1, "{sent:?}");
@@ -256,7 +289,7 @@ fn comments_on_a_line_of_a_diff(cx: &mut TestAppContext, kind: ProviderKind) {
     // On the removed line: the old file's.
     write_on_row(&view, cx, kind, REMOVED_ROW, "Keep this line");
     fake.host.take();
-    send_line_comment(&view, cx, kind, "Keep this line");
+    send_line_comment(cx);
     let sent = seen(cx, kind, &fake.host);
     assert_no_error(&view, cx);
     assert_eq!(writes(&sent), 1, "{sent:?}");
@@ -281,6 +314,80 @@ fn comments_on_a_line_of_a_diff(cx: &mut TestAppContext, kind: ProviderKind) {
     assert_eq!(conversation(&view, cx).len(), 1);
 }
 on_each_host!(comments_on_a_line_of_a_diff);
+
+/// Lines 2 and 3 of the new file picked together go as one comment on
+/// both, where the host has such a thing: everywhere but Gitea, which
+/// takes the last line alone.
+fn comments_on_several_lines_of_a_diff(cx: &mut TestAppContext, kind: ProviderKind) {
+    let fake = Fake::new(kind);
+    let (view, cx, _dir) = open_files(cx, kind, &fake);
+    let ranges = view.read_with(cx, |view, _| view.can_comment_on_line_ranges());
+    assert_eq!(ranges, kind != ProviderKind::Gitea, "{kind:?}");
+    write_on_rows(&view, cx, kind, ADDED_ROW, LAST_ROW, "Both of these");
+    assert_eq!(
+        view.read_with(cx, |view, _| view.selected_rows(1, FILE)),
+        Some(if ranges {
+            (ADDED_ROW, LAST_ROW)
+        } else {
+            (LAST_ROW, LAST_ROW)
+        }),
+        "{kind:?}"
+    );
+    fake.host.take();
+    send_line_comment(cx);
+    let sent = seen(cx, kind, &fake.host);
+    assert_no_error(&view, cx);
+    // One comment, not one a line.
+    assert_eq!(writes(&sent), 1, "{sent:?}");
+    let world = fake.world();
+    assert_eq!(world.threads.len(), 1, "{sent:?}");
+    assert_eq!(world.threads[0].said(), [("ada", "Both of these")]);
+    assert_eq!(
+        (world.threads[0].new_start, world.threads[0].new_line),
+        (ranges.then_some(2), Some(3)),
+        "{sent:?}"
+    );
+    assert_eq!(world.threads[0].old_start, None, "{sent:?}");
+    // It shows on its lines at once, and after everything is read again.
+    let shown = threads(&view, cx);
+    assert_eq!(shown, held(&world), "{sent:?}");
+    assert_eq!(
+        (shown[0].start, shown[0].line),
+        (ranges.then_some(2), Some(3)),
+        "{kind:?}"
+    );
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert_no_error(&view, cx);
+    assert_eq!(threads(&view, cx), held(&world), "{kind:?}");
+    assert_eq!(conversation(&view, cx).len(), 1);
+}
+on_each_host!(comments_on_several_lines_of_a_diff);
+
+/// A comment made on several lines on the website shows as one on all
+/// of them, on each host that has such a thing.
+fn reads_a_comment_on_several_lines(cx: &mut TestAppContext, kind: ProviderKind) {
+    if kind == ProviderKind::Gitea {
+        // Gitea's comments are each on one line.
+        return;
+    }
+    let fake = Fake::new(kind);
+    let mut first = 0;
+    fake.change(|world| {
+        first = world.start_thread_on_lines("grace", 2, 3, "Both of these");
+        world.reply(first, "grace", "Together");
+        world.start_thread("grace", Some(2), None, "Just this");
+    });
+    let (view, cx, _dir) = open_files(cx, kind, &fake);
+    let shown = threads(&view, cx);
+    assert_eq!(shown, held(&fake.world()), "{kind:?}");
+    // The reply is on the same lines as what it answers; the comment on
+    // one line has no first line apart from it.
+    assert_eq!((shown[0].start, shown[0].line), (Some(2), Some(3)));
+    assert_eq!(shown[0].said.len(), 2);
+    assert_eq!((shown[1].start, shown[1].line), (None, Some(2)));
+}
+on_each_host!(reads_a_comment_on_several_lines);
 
 fn replies_in_a_thread(cx: &mut TestAppContext, kind: ProviderKind) {
     let fake = Fake::new(kind);
@@ -464,3 +571,55 @@ fn a_failed_read_again_keeps_the_threads(cx: &mut TestAppContext, kind: Provider
     );
 }
 on_each_host!(a_failed_read_again_keeps_the_threads);
+
+/// GitHub answers with a hundred review threads at once. One left
+/// unresolved after a hundred resolved ones holds the merge back all the
+/// same, and is counted.
+#[gpui_kit::test]
+fn an_unresolved_thread_past_the_first_hundred_blocks_the_merge_on_github(cx: &mut TestAppContext) {
+    let kind = ProviderKind::GitHub;
+    let fake = Fake::new(kind);
+    let mut last = 0;
+    fake.change(|world| {
+        world.requires_resolved_threads = true;
+        for n in 0..101 {
+            last = world.start_thread("grace", Some(2), None, &format!("Thread {n}"));
+            world.resolve(last, n < 100);
+        }
+    });
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    let blockers = |cx: &mut VisualTestContext| {
+        // The merge is asked about a moment after the list.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        settle(cx);
+        view.read_with(cx, |view, _| {
+            view.merge_readiness(1)
+                .map(|readiness| readiness.blockers.clone())
+        })
+    };
+    assert_eq!(
+        blockers(cx),
+        Some(vec![MergeBlocker::UnresolvedConversations(Some(1))])
+    );
+    // Two more past the first hundred: each is counted.
+    fake.change(|world| {
+        for _ in 0..2 {
+            world.start_thread("grace", Some(3), None, "And this?");
+        }
+    });
+    view.update(cx, HostedView::reload);
+    assert_eq!(
+        blockers(cx),
+        Some(vec![MergeBlocker::UnresolvedConversations(Some(3))])
+    );
+    // All resolved on the website: nothing holds it back.
+    fake.change(|world| {
+        let ids: Vec<u64> = world.threads.iter().map(|thread| thread.id).collect();
+        for id in ids {
+            world.resolve(id, true);
+        }
+    });
+    view.update(cx, HostedView::reload);
+    assert_eq!(blockers(cx), Some(Vec::new()));
+}

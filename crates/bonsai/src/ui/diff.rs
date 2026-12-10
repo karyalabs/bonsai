@@ -467,6 +467,23 @@ fn action_button(
         .on_click(move |_, window, cx| on_click(window, cx))
 }
 
+/// The box a diff is drawn in. Everything in it reads as typed: Kit's
+/// rows take their text style from here, and code with ligatures on
+/// draws `..=` and `->` as other characters than the file has.
+fn frame(theme: &UiTheme) -> gpui_kit::Div {
+    div()
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .overflow_hidden()
+        .relative()
+        .rounded(theme.radius.md)
+        .border_1()
+        .border_color(theme.colors.border)
+        .bg(theme.colors.background)
+        .font_features(crate::ui::plain_features())
+}
+
 impl RenderOnce for DiffView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
@@ -616,16 +633,7 @@ impl RenderOnce for DiffView {
             row
         });
 
-        let mut root = div()
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .relative()
-            .rounded(theme.radius.md)
-            .border_1()
-            .border_color(theme.colors.border)
-            .bg(theme.colors.background)
+        let mut root = frame(&theme)
             .child(diff.size_full())
             // A 2 px ring drawn inside the edge, as a 1 px border recolour
             // is hard to see and an outer ring would be clipped by the panes
@@ -700,6 +708,23 @@ index 1111111..2222222 100644
             Some("Executable".into())
         );
         assert_eq!(label(PATCH), None);
+    }
+
+    /// Code in a diff is drawn as the file has it: Geist Mono's ligatures
+    /// would draw `..=` over the letter before it.
+    #[gpui_kit::test]
+    fn a_diff_draws_code_without_ligatures(cx: &mut TestAppContext) {
+        cx.update(super::super::theme::init);
+        let theme = cx.update(|cx| UiTheme::read(cx).clone());
+        let features = frame(&theme).style().text.font_features.clone();
+        let features = features.expect("the diff sets its font features");
+        for off in ["calt", "liga", "dlig"] {
+            assert!(
+                features.0.iter().any(|(tag, on)| tag == off && *on == 0),
+                "{off} is off: {:?}",
+                features.0
+            );
+        }
     }
 
     #[test]

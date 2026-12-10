@@ -7,6 +7,22 @@ pub mod command;
 // Ejected (2026-12 redesign): picks how hunks are separated.
 pub mod diff;
 
+/// Font features for text that must read as typed, such as command lines
+/// and code in a diff: no ligatures or contextual forms. In Geist Mono
+/// those pull a hyphen over the space before it ("fetch--prune") and draw
+/// `..=` over the letter before it.
+#[must_use]
+pub fn plain_features() -> gpui_kit::FontFeatures {
+    static PLAIN: std::sync::LazyLock<gpui_kit::FontFeatures> = std::sync::LazyLock::new(|| {
+        gpui_kit::FontFeatures(std::sync::Arc::new(vec![
+            ("calt".into(), 0),
+            ("liga".into(), 0),
+            ("dlig".into(), 0),
+        ]))
+    });
+    PLAIN.clone()
+}
+
 /// Styles a primary button that can't act yet, such as Commit with no
 /// summary: a faint primary fill with readable text, no hover change and the
 /// default cursor. gpuicn's disabled look halves the whole button's opacity,

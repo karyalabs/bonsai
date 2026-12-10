@@ -9,6 +9,12 @@ use std::{
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// What a client fails a request with, and nothing else, when it gave up
+/// on an answer longer than the request wanted ([`Request::at_most`]). A
+/// client's errors are otherwise words for a person to read; this one is
+/// told from them by being exactly this ([`crate::Error::is_too_large`]).
+pub const TOO_LARGE: &str = "The response is too large.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -134,7 +140,8 @@ impl Request {
         self
     }
 
-    /// Gives up on an answer whose body is longer than `bytes`.
+    /// Gives up on an answer whose body is longer than `bytes`: the
+    /// client then fails the request with [`TOO_LARGE`].
     #[must_use]
     pub fn at_most(mut self, bytes: u64) -> Self {
         self.max_response = Some(bytes);

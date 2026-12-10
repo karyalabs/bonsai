@@ -761,8 +761,11 @@ pub struct ChangedFile {
     pub change: FileChange,
     pub additions: u32,
     pub deletions: u32,
-    /// The unified diff's hunks, when the provider sends them (not for
-    /// binary or very large files, nor on Bitbucket).
+    /// The unified diff's hunks, without the file's header, when the
+    /// provider has them to show: not for a binary or very large file.
+    /// GitHub, GitLab and Gitea send them with the file, Bitbucket in the
+    /// pull request's diff, and for Azure DevOps, which sends none, they
+    /// are made from the file's two blobs.
     pub patch: Option<String>,
 }
 
@@ -1385,6 +1388,14 @@ impl Error {
         }
     }
 
+    /// Whether the client gave up on an answer longer than the request
+    /// wanted ([`crate::Request::at_most`]): its error is then
+    /// [`crate::TOO_LARGE`] and nothing else.
+    #[must_use]
+    pub fn is_too_large(&self) -> bool {
+        matches!(self, Self::Network { message, .. } if message == crate::TOO_LARGE)
+    }
+
     /// `error`, which stopped a review sent in parts after `sent` of its
     /// line comments had gone: itself when none had.
     #[must_use]
@@ -1682,8 +1693,9 @@ pub trait Provider: Send + Sync {
     }
 
     /// Whether one line comment can cover several lines
-    /// ([`LineTarget::start`]): GitHub, GitLab and Azure DevOps. Elsewhere
-    /// a comment is on one line, and a range's start is left out.
+    /// ([`LineTarget::start`]): GitHub, GitLab, Bitbucket and Azure
+    /// DevOps. On Gitea a comment is on one line, and a range's start is
+    /// left out.
     fn can_comment_on_line_ranges(&self) -> bool {
         false
     }

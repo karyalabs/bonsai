@@ -27,6 +27,19 @@ pub(super) struct Seen {
     method: Method,
     url: String,
     not_modified: bool,
+    /// Whether it was asked for on the main thread, where the host was
+    /// told how to tell ([`Host::tell_main_thread`]).
+    on_main: bool,
+}
+
+impl Seen {
+    pub(super) fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub(super) fn on_main(&self) -> bool {
+        self.on_main
+    }
 }
 
 /// Answers GETs from `routes` (the longest key the URL contains), with an
@@ -48,6 +61,8 @@ pub(super) struct Host {
     /// What the host does about a request that isn't a GET, before it
     /// answers: a host that keeps what it's sent changes its routes here.
     on_write: Mutex<Option<OnWrite>>,
+    /// Says whether what is running now is on the main thread.
+    on_main: Mutex<Option<Box<dyn Fn() -> bool + Send + Sync>>>,
     seen: Mutex<Vec<Seen>>,
 }
 
@@ -85,6 +100,7 @@ impl Host {
         Arc::new(Self {
             empty,
             on_write: Mutex::new(None),
+            on_main: Mutex::new(None),
             routes: Mutex::new(routes),
             writes: Mutex::new(Vec::new()),
             failing: Mutex::new(Vec::new()),
@@ -117,6 +133,12 @@ impl Host {
         on_write: impl Fn(&Host, &Request) -> Option<(u16, String)> + Send + Sync + 'static,
     ) {
         *self.on_write.lock().unwrap() = Some(Box::new(on_write));
+    }
+
+    /// Has each request seen from now on say whether it was asked for on
+    /// the main thread, as `on_main` tells when it is asked.
+    pub(super) fn tell_main_thread(&self, on_main: impl Fn() -> bool + Send + Sync + 'static) {
+        *self.on_main.lock().unwrap() = Some(Box::new(on_main));
     }
 
     /// Answers the next request whose path ends with `path` with an error.
@@ -286,6 +308,7 @@ impl HttpClient for Host {
             method: request.method,
             url: request.url.clone(),
             not_modified,
+            on_main: self.on_main.lock().unwrap().as_ref().is_some_and(|on| on()),
         });
         let response = if let Some((status, headers, body)) = failed {
             if status == 0 {

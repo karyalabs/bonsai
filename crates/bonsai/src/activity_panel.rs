@@ -7,25 +7,15 @@ use std::time::{Duration, SystemTime};
 use bonsai_git::CommandRecord;
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    ClipboardItem, Context, Entity, FontFeatures, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, px,
+    ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     repository::RepositoryModel,
-    ui::{switch::Switch, theme::UiTheme, tooltip::text_tooltip},
+    ui::{plain_features, switch::Switch, theme::UiTheme, tooltip::text_tooltip},
 };
-
-/// Command lines read as typed: no ligatures or contextual forms, which in
-/// Geist Mono pull a hyphen over the space before it ("fetch--prune").
-fn plain_features() -> FontFeatures {
-    FontFeatures(std::sync::Arc::new(vec![
-        ("calt".into(), 0),
-        ("liga".into(), 0),
-        ("dlig".into(), 0),
-    ]))
-}
 
 /// A plain name for what a command did: "Fetch", "Stage", "Commit".
 #[must_use]
