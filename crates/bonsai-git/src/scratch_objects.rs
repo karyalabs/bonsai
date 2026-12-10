@@ -47,6 +47,12 @@ impl ScratchObjects {
         Ok(Self { dir, objects })
     }
 
+    /// `git` with every command it runs using this store.
+    pub(crate) fn on(&self, git: crate::Git) -> crate::Git {
+        git.with_env("GIT_OBJECT_DIRECTORY", self.dir.as_os_str())
+            .with_env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.objects)
+    }
+
     pub(crate) fn apply(&self, command: crate::GitCommand) -> crate::GitCommand {
         command
             .env("GIT_OBJECT_DIRECTORY", self.dir.as_os_str())

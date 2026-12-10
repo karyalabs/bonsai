@@ -29,7 +29,8 @@ impl Repository {
     }
 
     /// Whether rerere is on here, so Git records and replays resolutions.
-    fn rerere_enabled(&self) -> bool {
+    #[must_use]
+    pub fn rerere_enabled(&self) -> bool {
         self.git()
             .run_unchecked(
                 &self

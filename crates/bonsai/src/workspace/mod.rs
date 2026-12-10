@@ -14,6 +14,7 @@ mod clone;
 mod fetch_all;
 mod file_picker;
 mod git_flow;
+pub mod learn_resolutions;
 mod local_history;
 mod lost_files;
 mod new_repo;
@@ -40,6 +41,7 @@ use gpui_kit::{
     PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled,
     StyledImage as _, Subscription, Task, Window, div, img, prelude::FluentBuilder as _, px,
 };
+pub use learn_resolutions::{LearnResolutionsDialog, LearnResolutionsEvent};
 pub use local_history::{LocalHistoryDialog, LocalHistoryEvent};
 pub use lost_files::{LostFilesDialog, LostFilesEvent, matches_lost_filter, suggested_name};
 pub use new_repo::{NewRepoDialog, NewRepoEvent};
@@ -262,6 +264,8 @@ pub struct Workspace {
     restore_deleted: Option<(Entity<RestoreDeletedDialog>, Subscription)>,
     lost_files_handle: DialogHandle,
     lost_files: Option<(Entity<LostFilesDialog>, Subscription)>,
+    learn_resolutions_handle: DialogHandle,
+    learn_resolutions: Option<(Entity<LearnResolutionsDialog>, Subscription)>,
     local_history_handle: DialogHandle,
     local_history: Option<(Entity<LocalHistoryDialog>, Subscription)>,
     only_here_handle: DialogHandle,
@@ -435,6 +439,8 @@ impl Workspace {
             only_here_handle: DialogHandle::new(false),
             only_here: None,
             lost_files: None,
+            learn_resolutions_handle: DialogHandle::new(false),
+            learn_resolutions: None,
             local_history_handle: DialogHandle::new(false),
             local_history: None,
             branch_versions_handle: DialogHandle::new(false),
@@ -2500,6 +2506,76 @@ impl Workspace {
         .on_cancel(move |_, _, cx| {
             let _ = this.update(cx, |workspace, cx| {
                 workspace.local_history = None;
+                cx.notify();
+            });
+            true
+        })
+    }
+
+    /// Opens Learn Resolutions from Past Merges for the active repository.
+    pub fn show_learn_resolutions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| LearnResolutionsDialog::new(model, window, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &LearnResolutionsEvent, window, cx| match event {
+                LearnResolutionsEvent::Done => {
+                    this.learn_resolutions_handle.close(window, cx);
+                    this.learn_resolutions = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.learn_resolutions = Some((dialog, events));
+        self.learn_resolutions_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn learn_resolutions_dialog(&self) -> Option<&Entity<LearnResolutionsDialog>> {
+        self.learn_resolutions.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_learn_resolutions(
+        &mut self,
+        _: &commands::LearnResolutions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_learn_resolutions(window, cx);
+    }
+
+    fn render_learn_resolutions(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup(
+            "workspace.learn-resolutions.popup",
+            "Learn Resolutions from Past Merges",
+            cx,
+        )
+        .max_w(px(560.))
+        .when_some(
+            self.learn_resolutions
+                .as_ref()
+                .map(|(dialog, _)| dialog.clone()),
+            gpui_kit::ParentElement::child,
+        );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.learn-resolutions",
+            &self.learn_resolutions_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.learn_resolutions = None;
                 cx.notify();
             });
             true
@@ -7276,6 +7352,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_restore_deleted))
             .on_action(cx.listener(Self::on_lost_files))
             .on_action(cx.listener(Self::on_local_history))
+            .on_action(cx.listener(Self::on_learn_resolutions))
             .on_action(cx.listener(Self::on_only_here))
             .on_action(cx.listener(Self::on_branch_versions))
             .on_action(cx.listener(Self::on_optimize))
@@ -7365,6 +7442,7 @@ impl Render for Workspace {
             .child(self.render_restore_deleted(window, cx))
             .child(self.render_lost_files(window, cx))
             .child(self.render_local_history(window, cx))
+            .child(self.render_learn_resolutions(window, cx))
             .child(self.render_only_here(window, cx))
             .child(self.render_branch_versions(window, cx))
             .child(self.render_optimize(window, cx))

@@ -68,6 +68,7 @@ mod repo_settings;
 mod repository;
 mod request_pull;
 mod rerere;
+mod rerere_learn;
 mod runner;
 mod scaffold;
 mod scratch_objects;
@@ -189,6 +190,7 @@ pub use remote::RemoteFailure;
 pub use remote_head::{DefaultMoved, defaults_moved};
 pub use repo_settings::{ConfigValue, Hook, RepoSettings, RepoSettingsEdit, SigningChoice};
 pub use repository::Repository;
+pub use rerere_learn::{LEARN_FROM_MERGES, LearnProgress, LearnedResolutions};
 pub use runner::{
     ASKPASS_MODE_ENV, CancelToken, CommandLog, CommandRecord, Git, GitCommand, Output, OutputStream,
 };
