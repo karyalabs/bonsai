@@ -56,6 +56,7 @@ mod redact;
 mod reflog;
 mod release;
 mod remote;
+mod remote_head;
 mod repo_settings;
 mod repository;
 mod rerere;
@@ -159,6 +160,7 @@ pub use recovery::{
 pub use reflog::{LastPull, ReflogAction, ReflogEntry};
 pub use release::ReleaseDraft;
 pub use remote::RemoteFailure;
+pub use remote_head::{DefaultMoved, defaults_moved};
 pub use repo_settings::{ConfigValue, Hook, RepoSettings, RepoSettingsEdit, SigningChoice};
 pub use repository::Repository;
 pub use runner::{

@@ -13,6 +13,8 @@ pub(crate) struct Refs {
     pub branches: Vec<Branch>,
     pub remote_branches: Vec<RemoteBranch>,
     pub tags: Vec<Tag>,
+    /// Each remote's default branch, from `refs/remotes/<remote>/HEAD`.
+    pub remote_heads: std::collections::BTreeMap<String, String>,
 }
 
 pub(crate) fn parse(output: &str) -> Refs {
@@ -68,6 +70,15 @@ pub(crate) fn parse(output: &str) -> Refs {
         } else if let Some(short) = name.strip_prefix("refs/remotes/") {
             // `origin/HEAD` is a pointer, not a branch.
             if !symref.is_empty() {
+                if let Some(remote) = short.strip_suffix("/HEAD")
+                    && let Some(target) = symref
+                        .strip_prefix("refs/remotes/")
+                        .and_then(|t| t.strip_prefix(remote))
+                        .and_then(|t| t.strip_prefix('/'))
+                {
+                    refs.remote_heads
+                        .insert(remote.to_owned(), target.to_owned());
+                }
                 continue;
             }
             let Some((remote, branch)) = short.split_once('/') else {

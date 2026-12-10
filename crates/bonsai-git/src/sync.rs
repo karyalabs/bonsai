@@ -446,7 +446,11 @@ impl Repository {
             }
             None => args.push("--all".into()),
         }
-        self.network(args, progress, cancel)
+        self.network(args, progress, cancel)?;
+        if !bundle {
+            self.refresh_remote_heads(remote);
+        }
+        Ok(())
     }
 
     /// Fetches one branch of a remote into its remote-tracking branch,

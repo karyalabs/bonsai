@@ -74,6 +74,9 @@ pub struct Snapshot {
     /// The remote a push goes to when the branch names none of its own
     /// (`remote.pushDefault`).
     pub push_default: Option<String>,
+    /// Each remote's default branch by remote name, from
+    /// `refs/remotes/<remote>/HEAD`.
+    pub remote_heads: BTreeMap<String, String>,
     /// Branches and tags History's graph leaves out, as full ref names
     /// (`bonsai.hide` in the repository's config).
     pub hidden: Vec<String>,
@@ -475,6 +478,7 @@ impl Repository {
             changes: head.1,
             branches: refs.branches,
             remote_branches: refs.remote_branches,
+            remote_heads: refs.remote_heads,
             tags: refs.tags,
             // `git config` exits 1 when nothing matches.
             remotes: remote_list,
