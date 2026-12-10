@@ -3965,6 +3965,24 @@ impl RefsPanel {
                         });
                     }
                 }),
+            MenuItem::new("refs.remote.update-head", "Update Default Branch")
+                .icon(LucideIcon::GitBranch)
+                .description(format!("Ask {name} which branch is its default"))
+                .on_click(with(&this, {
+                    let name = name.clone();
+                    move |view, _, cx| {
+                        let name = name.clone();
+                        view.model.update(cx, |model, cx| {
+                            model.run_network(
+                                format!("Update {name}'s default branch"),
+                                move |repository, _, cancel| {
+                                    repository.update_remote_head(&name, Some(cancel)).map(drop)
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                })),
             MenuItem::new("refs.remote.fetch-branches", "Choose Branches to Fetch…")
                 .icon(LucideIcon::ListFilter)
                 .description("Fetch only some branches, or all again")
@@ -6616,6 +6634,54 @@ impl Render for RefsPanel {
                             })),
                     ),
             );
+            for (m, moved) in bonsai_git::defaults_moved(snapshot).into_iter().enumerate() {
+                let action = moved.action();
+                list = list.child(
+                    div()
+                        .mx(px(8.))
+                        .mb(px(6.))
+                        .p(px(8.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(c.border)
+                        .bg(c.background)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .text_xs()
+                        .child(format!(
+                            "{} renamed its default branch from {} to {}. {} still tracks {}/{}.",
+                            moved.remote,
+                            moved.old,
+                            moved.new,
+                            moved.branch,
+                            moved.remote,
+                            moved.old
+                        ))
+                        .child(
+                            div().flex().child(
+                                Button::new(("refs.follow-default", m))
+                                    .variant(ButtonVariant::Outline)
+                                    .size(gpuicn::ButtonSize::Sm)
+                                    .label(if moved.renames() {
+                                        format!("Rename to {}", moved.new)
+                                    } else {
+                                        format!("Track {}/{}", moved.remote, moved.new)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let moved = moved.clone();
+                                        this.run(
+                                            action.clone(),
+                                            move |repository| {
+                                                repository.follow_default_branch(&moved)
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                        ),
+                );
+            }
             let shown = !self.collapsed_sections.contains("branches");
             let current = self.current_branch(cx);
             for branch in snapshot.branches.iter().filter(|_| shown) {
@@ -7191,6 +7257,7 @@ mod tests {
             resolved_conflicts: Vec::new(),
             descriptions: std::collections::BTreeMap::new(),
             push_default: None,
+            remote_heads: std::collections::BTreeMap::new(),
             hidden: hidden.iter().map(|r| (*r).to_owned()).collect(),
             skipped: Vec::new(),
         }
@@ -7243,6 +7310,7 @@ mod tests {
                 fetch_url: None,
                 push_url: None,
                 more_push_urls: 0,
+                renamed_default_from: None,
             })
             .to_vec();
         // `origin/team` is a remote only its branch names.

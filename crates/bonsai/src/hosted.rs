@@ -1283,6 +1283,7 @@ mod tests {
                     fetch_url: Some((*url).into()),
                     push_url: None,
                     more_push_urls: 0,
+                    renamed_default_from: None,
                 })
                 .collect(),
             stashes: Vec::new(),
@@ -1292,6 +1293,7 @@ mod tests {
             resolved_conflicts: Vec::new(),
             descriptions: std::collections::BTreeMap::new(),
             push_default: None,
+            remote_heads: std::collections::BTreeMap::new(),
             hidden: Vec::new(),
             skipped: Vec::new(),
         }

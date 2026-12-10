@@ -3711,6 +3711,7 @@ mod tests {
             resolved_conflicts: Vec::new(),
             descriptions: std::collections::BTreeMap::new(),
             push_default: None,
+            remote_heads: std::collections::BTreeMap::new(),
             hidden: Vec::new(),
             skipped: Vec::new(),
         };
@@ -3756,6 +3757,7 @@ mod tests {
             resolved_conflicts: Vec::new(),
             descriptions: std::collections::BTreeMap::new(),
             push_default: None,
+            remote_heads: std::collections::BTreeMap::new(),
             hidden: Vec::new(),
             skipped: Vec::new(),
         }
@@ -3837,6 +3839,7 @@ mod tests {
             resolved_conflicts: Vec::new(),
             descriptions: std::collections::BTreeMap::new(),
             push_default: None,
+            remote_heads: std::collections::BTreeMap::new(),
             hidden: Vec::new(),
             skipped: Vec::new(),
         };

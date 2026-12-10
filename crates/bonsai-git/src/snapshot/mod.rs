@@ -74,6 +74,9 @@ pub struct Snapshot {
     /// The remote a push goes to when the branch names none of its own
     /// (`remote.pushDefault`).
     pub push_default: Option<String>,
+    /// Each remote's default branch by remote name, from
+    /// `refs/remotes/<remote>/HEAD`.
+    pub remote_heads: BTreeMap<String, String>,
     /// Branches and tags History's graph leaves out, as full ref names
     /// (`bonsai.hide` in the repository's config).
     pub hidden: Vec<String>,
@@ -246,6 +249,9 @@ pub struct Remote {
     /// How many push URLs past [`Remote::push_url`] it has; Git pushes
     /// to every one.
     pub more_push_urls: usize,
+    /// The default branch this remote had before Bonsai saw it renamed,
+    /// such as `master` (`remote.<name>.bonsaiRenamedFrom`).
+    pub renamed_default_from: Option<String>,
 }
 
 impl Remote {
@@ -413,7 +419,7 @@ impl Repository {
                             "config",
                             "-z",
                             "--get-regexp",
-                            r"^(remote\..*\.(url|pushurl)|remote\.pushdefault|branch\..*\.description|bonsai\.hide)$",
+                            r"^(remote\..*\.(url|pushurl|bonsairenamedfrom)|remote\.pushdefault|branch\..*\.description|bonsai\.hide)$",
                         ])
                         .cwd(root),
                     )
@@ -475,6 +481,7 @@ impl Repository {
             changes: head.1,
             branches: refs.branches,
             remote_branches: refs.remote_branches,
+            remote_heads: refs.remote_heads,
             tags: refs.tags,
             // `git config` exits 1 when nothing matches.
             remotes: remote_list,
@@ -607,6 +614,7 @@ fn parse_descriptions(bytes: &[u8]) -> BTreeMap<String, String> {
 
 fn parse_remotes(bytes: &[u8]) -> Vec<Remote> {
     let mut remotes: Vec<Remote> = Vec::new();
+    let mut renamed: Vec<(String, String)> = Vec::new();
     for entry in bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         let entry = String::from_utf8_lossy(entry);
         let Some((key, value)) = entry.split_once('\n') else {
@@ -618,6 +626,11 @@ fn parse_remotes(bytes: &[u8]) -> Vec<Remote> {
         let Some((name, field)) = rest.rsplit_once('.') else {
             continue;
         };
+        if field == "bonsairenamedfrom" {
+            // Applied after the loop, and only to a remote that is there.
+            renamed.push((name.to_owned(), value.to_owned()));
+            continue;
+        }
         let index = remotes
             .iter()
             .position(|r| r.name == name)
@@ -627,6 +640,7 @@ fn parse_remotes(bytes: &[u8]) -> Vec<Remote> {
                     fetch_url: None,
                     push_url: None,
                     more_push_urls: 0,
+                    renamed_default_from: None,
                 });
                 remotes.len() - 1
             });
@@ -638,6 +652,11 @@ fn parse_remotes(bytes: &[u8]) -> Vec<Remote> {
             "pushurl" if remote.push_url.is_none() => remote.push_url = Some(value.to_owned()),
             "pushurl" => remote.more_push_urls += 1,
             _ => {}
+        }
+    }
+    for (name, from) in renamed {
+        if let Some(remote) = remotes.iter_mut().find(|r| r.name == name) {
+            remote.renamed_default_from = Some(from);
         }
     }
     remotes
