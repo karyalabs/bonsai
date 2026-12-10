@@ -28,6 +28,14 @@ const BATCH: usize = 50_000;
 /// one more level of folders a treeless clone left on the server.
 const MAX_ROUNDS: usize = 256;
 
+/// `git backfill` downloads missing file versions grouped by path, so the
+/// server can send each file's versions as changes to one another: often
+/// far less than asking for them by name.
+pub const BACKFILL_SINCE: crate::GitVersion = crate::GitVersion::new(2, 49, 0);
+
+/// `git backfill` takes revisions other than `HEAD` (2.55).
+const BACKFILL_REVISIONS_SINCE: crate::GitVersion = crate::GitVersion::new(2, 55, 0);
+
 impl Repository {
     /// The remotes a partial clone downloads missing contents from
     /// (`remote.<name>.promisor`, or the older `extensions.partialClone`),
@@ -238,6 +246,7 @@ impl Repository {
         progress: Option<Progress>,
         cancel: Option<CancelToken>,
     ) -> Result<()> {
+        self.backfill(revisions, progress.clone(), cancel.clone())?;
         let mut last: Option<Vec<Oid>> = None;
         for _ in 0..MAX_ROUNDS {
             let Some(missing) = self.missing_files(revisions, cancel.clone())? else {
@@ -258,6 +267,42 @@ impl Repository {
         Err(Error::Refused(
             "Some files are still missing after many downloads. Try again.".to_owned(),
         ))
+    }
+
+    /// Downloads what `revisions` (everything, when empty) lack with `git
+    /// backfill`, where this Git has it and can cover them, for a clone that
+    /// left only file contents on the server: folders it would fetch one by
+    /// one. Anything it can't do or leaves behind is downloaded by name
+    /// after, so a failure here only costs time.
+    fn backfill(
+        &self,
+        revisions: &[String],
+        progress: Option<Progress>,
+        cancel: Option<CancelToken>,
+    ) -> Result<()> {
+        let version = self.git().version();
+        let head_only = revisions.len() == 1 && revisions[0] == "HEAD";
+        if version < BACKFILL_SINCE || (!head_only && version < BACKFILL_REVISIONS_SINCE) {
+            return Ok(());
+        }
+        let remotes = self.promisor_remotes()?;
+        if remotes.is_empty() || !self.filters_only_files(&remotes)? {
+            return Ok(());
+        }
+        // Every path, also outside a sparse checkout: the counts shown
+        // before downloading are for all of them.
+        let mut args: Vec<OsString> = vec!["backfill".into(), "--no-sparse".into()];
+        if revisions.is_empty() {
+            args.push("--all".into());
+        } else if !head_only {
+            args.extend(revisions.iter().map(OsString::from));
+        }
+        let git = self.git();
+        let command = with_progress(git.command(args).cwd(self.root()), progress, cancel);
+        match git.run(&command) {
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            _ => Ok(()),
+        }
     }
 
     /// Downloads everything a partial clone lacks and makes it a full

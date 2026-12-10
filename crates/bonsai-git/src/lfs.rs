@@ -323,7 +323,7 @@ fn restore_leftovers(media: &Path) -> Result<()> {
     }
 }
 
-fn object_path(media: &Path, oid: &str) -> PathBuf {
+pub(crate) fn object_path(media: &Path, oid: &str) -> PathBuf {
     media.join(&oid[..2]).join(&oid[2..4]).join(oid)
 }
 
@@ -759,7 +759,7 @@ impl Repository {
     }
 
     /// Where Git LFS keeps file contents here; `None` without Git LFS.
-    fn lfs_media_dir(&self) -> Result<Option<PathBuf>> {
+    pub(crate) fn lfs_media_dir(&self) -> Result<Option<PathBuf>> {
         if self.lfs_version().is_none() {
             return Ok(None);
         }

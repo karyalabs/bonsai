@@ -50,6 +50,7 @@ mod mirror;
 mod moved;
 mod nested;
 mod notes_share;
+mod offline;
 mod only_here;
 mod partial;
 mod patch;
@@ -172,8 +173,9 @@ pub use mirror::CopyPlan;
 pub use moved::{MovedLines, moved_lines};
 pub use nested::NestedRepository;
 pub use notes_share::NotesGot;
+pub use offline::{OfflineFiles, OfflinePlan, OfflineReadiness, OfflineScope};
 pub use only_here::{OnlyHere, UnpushedBranch, Upstream, WorktreeWork, is_local_url};
-pub use partial::MissingFiles;
+pub use partial::{BACKFILL_SINCE, MissingFiles};
 pub use patch::{ApplyMode, LinePosition, LineSide, PatchHunks, hunk_changes, partial_patch};
 pub use pick_onto::{PICK_ONTO_SINCE, PickedOnto, RebasedElsewhere};
 pub use purge::{
