@@ -417,6 +417,8 @@ impl Repository {
             n += 1;
         }
 
+        // Left behind by a backup that was cut short.
+        self.delete_stash_backup_refs()?;
         // Stash entries live in a reflog, which bundles skip; give them refs
         // for the length of the bundle.
         for (index, oid) in stashes {
@@ -430,7 +432,7 @@ impl Repository {
         let named = lost.and_then(|lost| {
             let mut input = String::new();
             for (n, oid) in lost.iter().enumerate() {
-                let _ = writeln!(input, "create {LOST_BACKUP}{n} {oid}");
+                let _ = writeln!(input, "update {LOST_BACKUP}{n} {oid}");
             }
             if input.is_empty() {
                 return Ok(());
@@ -473,7 +475,9 @@ impl Repository {
                     "--no-progress",
                     "--connectivity-only",
                 ])
-                .cwd(self.root()),
+                .cwd(self.root())
+                .env("LC_ALL", "C")
+                .env("LANGUAGE", "C"),
         )?;
         if !fsck.status.success() && fsck.stdout.is_empty() {
             return Err(Error::Refused(format!(
@@ -493,13 +497,51 @@ impl Repository {
             .lines()
             .map(str::to_owned)
             .collect();
-        Ok(fsck
+        // A deleted annotated tag leaves the tag dangling, not its commit.
+        let tips: Vec<String> = fsck
             .stdout_lossy()
             .lines()
-            .filter_map(|line| line.strip_prefix("dangling commit "))
+            .filter_map(|line| {
+                line.strip_prefix("dangling commit ")
+                    .or_else(|| line.strip_prefix("dangling tag "))
+            })
             .map(|oid| oid.trim().to_owned())
             .filter(|oid| !listed.contains(oid) && !stashes.iter().any(|(_, s)| s.as_str() == oid))
-            .collect())
+            .collect();
+        // A bundle can't hold history with objects missing, so damaged
+        // loose ends are left out rather than stopping the backup.
+        let complete = |tips: &[String]| -> Result<bool> {
+            let mut input = tips.join("\n");
+            input.push('\n');
+            Ok(self
+                .git()
+                .run_unchecked(
+                    &self
+                        .git()
+                        .command([
+                            "rev-list",
+                            "--objects",
+                            "--quiet",
+                            "--stdin",
+                            "--not",
+                            "--all",
+                        ])
+                        .cwd(self.root())
+                        .stdin(input),
+                )?
+                .status
+                .success())
+        };
+        if tips.is_empty() || complete(&tips)? {
+            return Ok(tips);
+        }
+        let mut whole = Vec::new();
+        for tip in tips {
+            if complete(std::slice::from_ref(&tip))? {
+                whole.push(tip);
+            }
+        }
+        Ok(whole)
     }
 
     fn delete_stash_backup_refs(&self) -> Result<()> {

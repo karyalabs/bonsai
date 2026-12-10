@@ -485,8 +485,11 @@ fn the_backup_keeps_commits_only_a_reflog_knows() {
     write(root, "spike.txt", "spike\n");
     commit(root, "spike");
     let spike = run(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    // An annotated tag on it, deleted too: the tag is what dangles.
+    run(root, &["tag", "-a", "spike-done", "-m", "spike done"]);
     run(root, &["switch", "-q", "main"]);
     run(root, &["branch", "-qD", "spike"]);
+    run(root, &["tag", "-d", "spike-done"]);
     let original = refs(root);
 
     let report = repository

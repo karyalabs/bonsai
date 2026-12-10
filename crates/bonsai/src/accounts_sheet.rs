@@ -330,10 +330,11 @@ impl AccountsSheet {
     /// Only for keys the person was shown.
     pub fn trust_host(&mut self, host: String, cx: &mut Context<Self>) {
         let Some(Some(Err(ssh_keys::ConnectionError::UnknownHost(keys)))) =
-            self.connections.insert(host.clone(), None)
+            self.connections.get(&host).cloned()
         else {
             return;
         };
+        self.connections.insert(host.clone(), None);
         cx.notify();
         let probe = host.clone();
         let task = cx.background_spawn(async move { ssh_keys::trust_host(&probe, &keys) });

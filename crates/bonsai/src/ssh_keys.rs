@@ -136,13 +136,13 @@ impl std::fmt::Display for ConnectionError {
             Self::UnknownHost(keys) => match keys.first() {
                 Some(key) => write!(
                     f,
-                    "New host. Its {} key is {}: check it matches the one the host publishes.",
+                    "New host. Compare its {} fingerprint with the one the host publishes: {}",
                     key.kind, key.fingerprint
                 ),
-                None => f.write_str("SSH doesn't know this host, and it sent no keys."),
+                None => f.write_str("SSH doesn't know this host yet."),
             },
             Self::KeyChanged => f.write_str(
-                "This host's key changed since SSH last saw it. Someone may be in the way: ask the host before connecting.",
+                "This host's key changed since SSH last saw it, so someone may be in the way. Check with the host, then forget the old key with ssh-keygen -R and the host's name.",
             ),
             Self::Failed(text) => f.write_str(text),
         }
@@ -185,29 +185,23 @@ pub fn scanned_keys(text: &str) -> Vec<HostKey> {
     keys
 }
 
-/// Where SSH keeps the hosts it trusts for `host`, and whether it writes
-/// their names hashed, from `ssh -G` output.
+/// The first file SSH keeps trusted hosts in, from `ssh -G` output:
+/// `None` when it names none, `Err` when the path has `%` tokens SSH
+/// didn't expand.
 #[must_use]
-pub fn known_hosts_settings(ssh_g: &str) -> (Option<PathBuf>, bool) {
-    let mut file = None;
-    let mut hashed = false;
-    for line in ssh_g.lines() {
-        let Some((key, value)) = line.trim().split_once(' ') else {
-            continue;
-        };
-        match key {
-            "userknownhostsfile" => {
-                file = value
-                    .split_whitespace()
-                    .next()
-                    .filter(|path| *path != "/dev/null" && *path != "none")
-                    .map(expand_home);
-            }
-            "hashknownhosts" => hashed = value.trim() == "yes",
-            _ => {}
-        }
-    }
-    (file, hashed)
+pub fn known_hosts_setting(ssh_g: &str) -> Option<Result<PathBuf, ()>> {
+    let value = ssh_g
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("userknownhostsfile "))?;
+    let path = value
+        .split_whitespace()
+        .next()
+        .filter(|path| *path != "/dev/null" && *path != "none")?;
+    Some(if path.contains('%') {
+        Err(())
+    } else {
+        Ok(expand_home(path))
+    })
 }
 
 /// The page where a well-known host lists its SSH keys' fingerprints.
@@ -250,51 +244,89 @@ pub fn test_connection(host: &str) -> Result<String, ConnectionError> {
     }
 }
 
-/// The keys `host` offers, hashed the way SSH's settings ask for.
+/// The key `host` offers, as SSH itself sees it: through the person's SSH
+/// settings (host aliases, ports, proxies), written to a scratch file and
+/// not trusted. Nothing is sent to sign in.
 fn scan_host(host: &str) -> Result<Vec<HostKey>, ConnectionError> {
-    let (_, hashed) = ssh_settings(host);
-    let mut command = Command::new("ssh-keyscan");
-    command.args(["-T", "10", "-t", "ed25519,ecdsa,rsa"]);
-    if hashed {
-        command.arg("-H");
-    }
-    let output = command
-        .arg(host)
-        .output()
-        .map_err(|e| ConnectionError::Failed(format!("Couldn't run ssh-keyscan: {e}")))?;
-    let keys = scanned_keys(&String::from_utf8_lossy(&output.stdout));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let file = std::env::temp_dir().join(format!("bonsai-host-key-{}-{nanos}", std::process::id()));
+    let output = Command::new("ssh")
+        .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+        .args(["-o", "StrictHostKeyChecking=accept-new"])
+        .arg("-o")
+        .arg(format!("UserKnownHostsFile=\"{}\"", file.display()))
+        .args([
+            "-o",
+            "GlobalKnownHostsFile=/dev/null",
+            "-o",
+            "UpdateHostKeys=no",
+        ])
+        .args([
+            "-o",
+            "PubkeyAuthentication=no",
+            "-o",
+            "PasswordAuthentication=no",
+        ])
+        .args(["-o", "KbdInteractiveAuthentication=no"])
+        .arg(format!("git@{host}"))
+        .output();
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let _ = std::fs::remove_file(&file);
+    let output = output.map_err(|e| ConnectionError::Failed(format!("Couldn't run ssh: {e}")))?;
+    let keys = scanned_keys(&text);
     if keys.is_empty() {
+        let said = String::from_utf8_lossy(&output.stderr);
         return Err(ConnectionError::Failed(
-            "SSH doesn't know this host, and it sent no keys.".to_owned(),
+            said.lines()
+                .map(str::trim)
+                .rfind(|l| !l.is_empty())
+                .map_or_else(
+                    || "SSH doesn't know this host, and it sent no key.".to_owned(),
+                    str::to_owned,
+                ),
         ));
     }
     Ok(keys)
 }
 
-fn ssh_settings(host: &str) -> (Option<PathBuf>, bool) {
-    Command::new("ssh")
+/// The file SSH keeps trusted hosts in, from `ssh -G`.
+fn known_hosts_file(host: &str) -> Result<PathBuf, ConnectionError> {
+    let settings = Command::new("ssh")
         .arg("-G")
         .arg(format!("git@{host}"))
         .output()
         .ok()
         .filter(|output| output.status.success())
-        .map_or((None, false), |output| {
-            known_hosts_settings(&String::from_utf8_lossy(&output.stdout))
-        })
+        .and_then(|output| known_hosts_setting(&String::from_utf8_lossy(&output.stdout)));
+    match settings {
+        Some(Ok(file)) => Ok(file),
+        Some(Err(())) => Err(ConnectionError::Failed(
+            "Bonsai can't tell which known_hosts file your SSH settings use. Add the host with ssh in Terminal.".to_owned(),
+        )),
+        None => ssh_dir()
+            .map(|dir| dir.join("known_hosts"))
+            .ok_or_else(|| ConnectionError::Failed("Couldn't find the home folder.".to_owned())),
+    }
 }
 
-/// Adds `keys` to the file SSH keeps trusted hosts in, then connects again.
+/// Adds `keys`, the ones the person was shown, to the file SSH keeps
+/// trusted hosts in, then connects again.
 pub fn trust_host(host: &str, keys: &[HostKey]) -> Result<String, ConnectionError> {
-    let file = ssh_settings(host)
-        .0
-        .or_else(|| ssh_dir().map(|dir| dir.join("known_hosts")))
-        .ok_or_else(|| ConnectionError::Failed("Couldn't find the home folder.".to_owned()))?;
+    let file = known_hosts_file(host)?;
     add_known_hosts(&file, keys).map_err(ConnectionError::Failed)?;
-    test_connection(host)
+    match test_connection(host) {
+        Err(ConnectionError::UnknownHost(_)) => Err(ConnectionError::Failed(format!(
+            "Added the key to {}, but SSH still doesn't trust this host. Check UserKnownHostsFile in your SSH settings.",
+            file.display()
+        ))),
+        other => other,
+    }
 }
 
 /// Appends the keys' lines to a `known_hosts` file, making it (private)
-/// when it isn't there yet.
+/// when it isn't there yet. Lines already in it aren't added again.
 pub fn add_known_hosts(file: &Path, keys: &[HostKey]) -> Result<(), String> {
     use std::io::Write as _;
     if let Some(dir) = file.parent()
@@ -308,7 +340,20 @@ pub fn add_known_hosts(file: &Path, keys: &[HostKey]) -> Result<(), String> {
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
     }
-    let existing = std::fs::read(file).unwrap_or_default();
+    let existing = std::fs::read_to_string(file).unwrap_or_default();
+    let mut text = String::new();
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        text.push('\n');
+    }
+    for key in keys {
+        if !existing.lines().any(|line| line.trim() == key.line) {
+            text.push_str(&key.line);
+            text.push('\n');
+        }
+    }
+    if text.trim().is_empty() {
+        return Ok(());
+    }
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -319,14 +364,6 @@ pub fn add_known_hosts(file: &Path, keys: &[HostKey]) -> Result<(), String> {
     let mut out = options
         .open(file)
         .map_err(|e| format!("Couldn't open {}: {e}", file.display()))?;
-    let mut text = String::new();
-    if !existing.is_empty() && !existing.ends_with(b"\n") {
-        text.push('\n');
-    }
-    for key in keys {
-        text.push_str(&key.line);
-        text.push('\n');
-    }
     out.write_all(text.as_bytes())
         .map_err(|e| format!("Couldn't write {}: {e}", file.display()))
 }
@@ -356,11 +393,18 @@ pub fn connection_result(text: &str) -> Result<String, ConnectionError> {
     {
         return Err(ConnectionError::KeyChanged);
     }
-    if lines.iter().any(|line| {
-        line.contains("host key is known for")
-            || line.contains("authenticity of host")
-            || line.contains("Host key verification failed")
-    }) {
+    if lines
+        .iter()
+        .any(|line| line.contains("REVOKED HOST KEY") || line.contains("revoked by file"))
+    {
+        return Err(ConnectionError::Failed(
+            "Your SSH settings mark this host's key as revoked.".to_owned(),
+        ));
+    }
+    if lines
+        .iter()
+        .any(|line| line.contains("host key is known for") || line.contains("authenticity of host"))
+    {
         return Err(ConnectionError::UnknownHost(Vec::new()));
     }
     if lines.iter().any(|line| line.contains("Permission denied")) {
@@ -602,6 +646,19 @@ mod tests {
             ),
             Err(ConnectionError::KeyChanged)
         );
+        assert_eq!(
+            connection_result(
+                "Host key ED25519 SHA256:x revoked by file /etc/ssh/revoked\nHost key verification failed.\n"
+            ),
+            Err(ConnectionError::Failed(
+                "Your SSH settings mark this host's key as revoked.".to_owned()
+            ))
+        );
+        // Without the reason, it isn't taken for a new host.
+        assert!(!matches!(
+            connection_result("Host key verification failed.\n"),
+            Err(ConnectionError::UnknownHost(_))
+        ));
     }
 
     #[test]
@@ -624,7 +681,7 @@ mod tests {
         assert!(
             ConnectionError::UnknownHost(keys)
                 .to_string()
-                .contains("ED25519 key is SHA256:ZkAsl")
+                .contains("ED25519 fingerprint with the one the host publishes: SHA256:ZkAsl")
         );
     }
 
@@ -632,14 +689,19 @@ mod tests {
     fn finds_where_ssh_keeps_trusted_hosts() {
         let home = std::env::var("HOME").unwrap_or_default();
         assert_eq!(
-            known_hosts_settings(
+            known_hosts_setting(
                 "user git\nhashknownhosts yes\nuserknownhostsfile ~/.ssh/known_hosts ~/.ssh/known_hosts2\n"
             ),
-            (Some(PathBuf::from(home).join(".ssh/known_hosts")), true)
+            Some(Ok(PathBuf::from(home).join(".ssh/known_hosts")))
         );
         assert_eq!(
-            known_hosts_settings("userknownhostsfile /dev/null\n"),
-            (None, false)
+            known_hosts_setting("userknownhostsfile /Users/ada/.ssh/known_hosts\n"),
+            Some(Ok(PathBuf::from("/Users/ada/.ssh/known_hosts")))
+        );
+        assert_eq!(known_hosts_setting("userknownhostsfile /dev/null\n"), None);
+        assert_eq!(
+            known_hosts_setting("userknownhostsfile ~/.ssh/known_hosts_%k\n"),
+            Some(Err(()))
         );
     }
 
@@ -655,6 +717,7 @@ mod tests {
         add_known_hosts(&file, &[key("a.example ssh-ed25519 AAAA")]).unwrap();
         std::fs::write(&file, std::fs::read_to_string(&file).unwrap().trim_end()).unwrap();
         add_known_hosts(&file, &[key("b.example ssh-ed25519 BBBB")]).unwrap();
+        add_known_hosts(&file, &[key("a.example ssh-ed25519 AAAA")]).unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "a.example ssh-ed25519 AAAA\nb.example ssh-ed25519 BBBB\n"
