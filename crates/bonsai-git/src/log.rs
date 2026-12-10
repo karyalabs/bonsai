@@ -43,6 +43,10 @@ pub struct LogFilter {
     /// Commits that changed a function of a file, the way `git log
     /// -L:<funcname>:<file>` follows it.
     pub function: Option<FunctionLines>,
+    /// Commits on either side of the merge, rebase, cherry-pick or revert
+    /// in progress that changed this file since the sides split: why it
+    /// conflicts. Each comes with its [`CommitInfo::side`].
+    pub conflict: Option<std::path::PathBuf>,
     /// Follow only each merge's first parent: the branch's own line, with
     /// each merged branch as its one merge commit.
     pub first_parent: bool,
@@ -73,6 +77,7 @@ fn outlines(filter: &LogFilter) -> bool {
         && filter.path.is_none()
         && filter.lines.is_none()
         && filter.function.is_none()
+        && filter.conflict.is_none()
         && filter.object.is_none()
 }
 
@@ -188,6 +193,7 @@ impl LogFilter {
             && self.changed.is_none()
             && self.lines.is_none()
             && self.function.is_none()
+            && self.conflict.is_none()
             && !self.first_parent
             && self.since.is_none()
             && self.until.is_none()
@@ -253,10 +259,15 @@ pub struct CommitInfo {
     /// Seconds since the Unix epoch.
     pub author_time: i64,
     pub summary: String,
+    /// Which side of a conflict it's on, for [`LogFilter::conflict`]: ours
+    /// is HEAD's.
+    pub side: Option<crate::Side>,
 }
 
 const FIELD: char = '\u{1f}';
 const FORMAT: &str = "--format=%H%x1f%P%x1f%aN%x1f%aE%x1f%at%x1f%s";
+/// [`FORMAT`] with `<` or `>` in front of each commit, for `--left-right`.
+const FORMAT_SIDES: &str = "--format=%m%H%x1f%P%x1f%aN%x1f%aE%x1f%at%x1f%s";
 
 fn parse(record: &str) -> Result<CommitInfo> {
     let mut fields = record.splitn(6, FIELD);
@@ -265,7 +276,13 @@ fn parse(record: &str) -> Result<CommitInfo> {
             .next()
             .ok_or_else(|| Error::Parse(format!("git log: {record:?}")))
     };
-    let oid = Oid::new(next()?.trim_start_matches('\n'));
+    let first = next()?.trim_start_matches('\n');
+    let (side, first) = match first.chars().next() {
+        Some('<') => (Some(crate::Side::Ours), &first[1..]),
+        Some('>') => (Some(crate::Side::Theirs), &first[1..]),
+        _ => (None, first),
+    };
+    let oid = Oid::new(first);
     let parents = next()?.split_whitespace().map(Oid::new).collect();
     let author_name = next()?.to_owned();
     let author_email = next()?.to_owned();
@@ -281,6 +298,7 @@ fn parse(record: &str) -> Result<CommitInfo> {
         author_email,
         author_time,
         summary,
+        side,
     })
 }
 
@@ -299,7 +317,8 @@ impl Repository {
         skip: usize,
         limit: usize,
     ) -> Result<Vec<CommitInfo>> {
-        let Some(args) = self.log_args(scope, filter, Some((skip, limit)))? else {
+        let mut incoming = None;
+        let Some(args) = self.log_args(scope, filter, Some((skip, limit)), &mut incoming)? else {
             return Ok(Vec::new());
         };
         let output = self
@@ -312,6 +331,7 @@ impl Repository {
             .filter(|record| !record.trim().is_empty())
             .map(parse)
             .collect::<Result<Vec<_>>>()?;
+        mark_sides(&mut commits, incoming.as_ref());
         if outlines(filter) {
             self.restore_real_parents(&mut commits)?;
         }
@@ -358,7 +378,8 @@ impl Repository {
     /// costs only its own commits. [`Self::log_filtered`] with `--skip`
     /// walks every skipped commit again.
     pub fn log_reader(&self, scope: &LogScope, filter: &LogFilter) -> Result<LogReader> {
-        let stream = match self.log_args(scope, filter, None)? {
+        let mut incoming = None;
+        let stream = match self.log_args(scope, filter, None, &mut incoming)? {
             Some(args) => Some(
                 self.git()
                     .stream(&self.git().command(args).cwd(self.root()))?,
@@ -368,6 +389,7 @@ impl Repository {
         Ok(LogReader {
             stream,
             outline: outlines(filter).then(|| self.clone()),
+            incoming,
         })
     }
 
@@ -428,6 +450,8 @@ impl Repository {
         scope: &LogScope,
         filter: &LogFilter,
         page: Option<(usize, usize)>,
+        // Set to the commit being applied, for `filter.conflict`.
+        incoming: &mut Option<Oid>,
     ) -> Result<Option<Vec<std::ffi::OsString>>> {
         let unborn = matches!(
             scope,
@@ -527,6 +551,34 @@ impl Repository {
         }
         if let Some(until) = &filter.until {
             args.push(format!("--until={until}"));
+        }
+        if let Some(path) = &filter.conflict {
+            let (other, merging) = self.conflict_other_side()?;
+            if merging {
+                // Each side's commits since they split, as `log --merge`.
+                if let Some(format) = args.iter_mut().find(|arg| *arg == FORMAT) {
+                    FORMAT_SIDES.clone_into(format);
+                }
+                args.extend([
+                    "--left-right".to_owned(),
+                    format!("HEAD...{}", other.as_str()),
+                ]);
+            } else {
+                // One commit being applied: its own change against what
+                // HEAD changed since that commit's parents. Sides are
+                // marked as they're read.
+                args.extend([
+                    "HEAD".to_owned(),
+                    other.as_str().to_owned(),
+                    "--not".to_owned(),
+                    format!("{}^@", other.as_str()),
+                ]);
+                *incoming = Some(other);
+            }
+            args.push("--".to_owned());
+            let mut args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+            args.push(path.as_os_str().to_owned());
+            return Ok(Some(args));
         }
         let revisions = [
             filter.function.as_ref().and_then(|f| f.revision.as_deref()),
@@ -635,6 +687,22 @@ pub struct LogReader {
     stream: Option<crate::OutputStream>,
     /// Set when the history skips commits, to read their real parents.
     outline: Option<Repository>,
+    /// The commit being applied, for [`LogFilter::conflict`].
+    incoming: Option<Oid>,
+}
+
+/// Marks the commit being applied as incoming and the rest as HEAD's.
+fn mark_sides(commits: &mut [CommitInfo], incoming: Option<&Oid>) {
+    let Some(incoming) = incoming else {
+        return;
+    };
+    for commit in commits {
+        commit.side = Some(if commit.oid == *incoming {
+            crate::Side::Theirs
+        } else {
+            crate::Side::Ours
+        });
+    }
 }
 
 impl LogReader {
@@ -655,6 +723,7 @@ impl LogReader {
             }
             page.push(parse(&record)?);
         }
+        mark_sides(&mut page, self.incoming.as_ref());
         if let Some(repository) = &self.outline {
             repository.restore_real_parents(&mut page)?;
         }
@@ -757,6 +826,30 @@ impl Repository {
 }
 
 impl Repository {
+    /// The commit the operation in progress brings in: what a merge merges
+    /// (`true`), or the commit a rebase, cherry-pick or revert is applying.
+    fn conflict_other_side(&self) -> Result<(Oid, bool)> {
+        let git = self.git();
+        for name in [
+            "MERGE_HEAD",
+            "REBASE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+        ] {
+            let output = git.run_unchecked(
+                &git.command(["rev-parse", "-q", "--verify", &format!("{name}^{{commit}}")])
+                    .cwd(self.root()),
+            )?;
+            let oid = output.stdout_lossy().trim().to_owned();
+            if output.status.success() && !oid.is_empty() {
+                return Ok((Oid::new(&oid), name == "MERGE_HEAD"));
+            }
+        }
+        Err(crate::Error::Refused(
+            "Nothing is being merged, rebased, cherry-picked or reverted now.".to_owned(),
+        ))
+    }
+
     /// The lines of the function around `line` of `path` at `revision`,
     /// by Git's own rules for where the file's functions start and end
     /// (`git grep --function-context`).

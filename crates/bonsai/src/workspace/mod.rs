@@ -708,6 +708,14 @@ impl Workspace {
                         this.purge_requested = Some(path.clone());
                         cx.notify();
                     }
+                    ChangesEvent::SearchHistory(search) => {
+                        if let Some(history) =
+                            this.tabs.get(this.active).map(|tab| tab.history.clone())
+                        {
+                            history.update(cx, |history, cx| history.search_for(search, cx));
+                            this.set_section(Section::History, cx);
+                        }
+                    }
                     ChangesEvent::EditRemainingSteps(model) => {
                         this.rebase_request = Some((
                             model.clone(),
