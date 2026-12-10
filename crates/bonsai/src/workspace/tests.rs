@@ -564,6 +564,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.request-pull",
         "repository.review-resolution",
         "app.fetch-all",
+        "app.only-here",
         "repository.save-bundle-since",
         "repository.fetch-bundle",
         "repository.split-folder",
@@ -1402,6 +1403,42 @@ fn finds_a_file_a_reset_lost_and_saves_it(cx: &mut TestAppContext) {
         std::fs::read_to_string(&saved).unwrap(),
         "never committed\n"
     );
+}
+
+#[gpui_kit::test]
+fn lists_what_is_only_on_this_mac_across_repositories(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    std::fs::write(root.join("draft.md"), "draft\n").unwrap();
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::OnlyHere);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.only_here_dialog().cloned().unwrap()
+    });
+    dialog.read_with(cx, |dialog, _| {
+        let at_risk = dialog.at_risk();
+        assert_eq!(at_risk.len(), 1);
+        let (path, super::RepositoryCheck::Checked(found)) = at_risk[0] else {
+            panic!("{at_risk:?}");
+        };
+        assert_eq!(path, &root);
+        assert!(!found.has_remote);
+        assert_eq!(found.worktrees[0].untracked, 1);
+    });
+    dialog.update(cx, |_, cx| {
+        cx.emit(super::OnlyHereEvent::Open(root.clone()));
+    });
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, _| {
+        assert!(workspace.only_here_dialog().is_some(), "stays open");
+        assert_eq!(workspace.tabs.len(), 1, "the open tab is reused");
+    });
 }
 
 #[gpui_kit::test]

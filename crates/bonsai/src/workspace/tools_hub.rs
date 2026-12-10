@@ -112,6 +112,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::FileQuestionMark,
             ),
             tool(
+                "app.only-here",
+                "What's Only on This Mac",
+                "Commits, stashes and changes in your repositories that no remote has yet.",
+                LucideIcon::Laptop,
+            ),
+            tool(
                 "repository.bisect",
                 "Find a Bad Commit",
                 "Binary-search history for the commit that broke something.",
