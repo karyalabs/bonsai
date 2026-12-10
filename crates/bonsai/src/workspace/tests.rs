@@ -1281,8 +1281,8 @@ fn stops_tracking_files_the_ignore_rules_match(cx: &mut TestAppContext) {
     dialog.read_with(cx, |dialog, _| {
         assert_eq!(dialog.tracked(), ["keep.log", "secrets.env"]);
     });
-    // Keep the one added on purpose.
-    dialog.update(cx, |dialog, cx| dialog.toggle_untrack("keep.log", cx));
+    // None start ticked: some are tracked on purpose.
+    dialog.update(cx, |dialog, cx| dialog.toggle_untrack("secrets.env", cx));
     dialog.update(
         cx,
         super::remove_ignored::RemoveIgnoredDialog::stop_tracking,

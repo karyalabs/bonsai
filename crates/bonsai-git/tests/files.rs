@@ -290,8 +290,15 @@ fn finds_tracked_files_the_ignore_rules_match() {
         repository.tracked_ignored().unwrap(),
         [".env", "build/out.o", "keep.log"]
     );
+    // Names, not patterns: untracking "*.log" leaves keep.log alone. And a
+    // staged change doesn't stop it.
+    std::fs::write(root.join("*.log"), "odd name\n").unwrap();
+    run(&["add", "-f", "--", ":(literal)*.log"]);
+    std::fs::write(root.join(".env"), "TOKEN=2\n").unwrap();
+    run(&["add", "-f", ".env"]);
+    std::fs::write(root.join(".env"), "TOKEN=3\n").unwrap();
     repository
-        .untrack(&[".env".into(), "build/out.o".into()])
+        .untrack(&[".env".into(), "build/out.o".into(), "*.log".into()])
         .unwrap();
     assert_eq!(repository.tracked_ignored().unwrap(), ["keep.log"]);
     assert!(root.join(".env").exists(), "keeps the file");

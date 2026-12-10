@@ -21,6 +21,10 @@ use crate::{
     },
 };
 
+/// At most this many tracked-but-ignored files are listed; Select All
+/// takes the rest too.
+const TRACKED_SHOWN: usize = 500;
+
 pub enum RemoveIgnoredEvent {
     /// Removing started, or the user dismissed the dialog.
     Done,
@@ -83,7 +87,9 @@ impl RemoveIgnoredDialog {
                 this.status = match result {
                     Ok((entries, sources, tracked)) => {
                         this.sources = sources;
-                        this.untrack = tracked.iter().cloned().collect();
+                        // Some are tracked on purpose, such as an example
+                        // settings file: none start ticked.
+                        this.untrack = BTreeSet::new();
                         this.tracked = tracked;
                         // Folders are usually build output or caches that
                         // tools recreate; single files are often local
@@ -157,6 +163,16 @@ impl RemoveIgnoredDialog {
         cx.notify();
     }
 
+    /// Ticks every tracked-but-ignored file, or none when all are ticked.
+    pub fn toggle_all_untrack(&mut self, cx: &mut Context<Self>) {
+        self.untrack = if self.untrack.len() == self.tracked.len() {
+            BTreeSet::new()
+        } else {
+            self.tracked.iter().cloned().collect()
+        };
+        cx.notify();
+    }
+
     /// Stops tracking the ticked tracked-but-ignored files, keeping them
     /// on disk; the removal is staged for the next commit.
     pub fn stop_tracking(&mut self, cx: &mut Context<Self>) {
@@ -213,7 +229,7 @@ impl Render for RemoveIgnoredDialog {
             Status::Ready(entries) if entries.is_empty() => div()
                 .text_sm()
                 .text_color(c.muted_foreground)
-                .child("Nothing to remove. No files in the working tree are ignored.")
+                .child("Nothing to remove. No untracked files are ignored.")
                 .into_any_element(),
             Status::Ready(entries) => div()
                 .id("remove-ignored.list")
@@ -311,7 +327,7 @@ impl Render for RemoveIgnoredDialog {
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .children(self.tracked.iter().enumerate().map(|(i, path)| {
+                        .children(self.tracked.iter().take(TRACKED_SHOWN).enumerate().map(|(i, path)| {
                             let toggle = path.clone();
                             let rule = self.sources.get(path).map(IgnoreSource::describe);
                             div()
@@ -347,7 +363,20 @@ impl Render for RemoveIgnoredDialog {
                         })),
                 )
                 .child(
-                    div().flex().justify_end().child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .child(
+                            Button::new("remove-ignored.tracked-all")
+                                .variant(ButtonVariant::Ghost)
+                                .label(if untrack == self.tracked.len() {
+                                    "Select None"
+                                } else {
+                                    "Select All"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_all_untrack(cx))),
+                        )
+                        .child(
                         Button::new("remove-ignored.stop-tracking")
                             .variant(ButtonVariant::Outline)
                             .label(match untrack {
@@ -357,7 +386,7 @@ impl Render for RemoveIgnoredDialog {
                             })
                             .disabled(untrack == 0)
                             .on_click(cx.listener(|this, _, _, cx| this.stop_tracking(cx))),
-                    ),
+                        ),
                 )
         });
         let count = self.selected.len();

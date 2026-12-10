@@ -138,19 +138,30 @@ impl Repository {
                 .command([
                     "ls-files",
                     "-z",
+                    "--stage",
+                    "-t",
                     "--cached",
                     "--ignored",
                     "--exclude-standard",
                 ])
                 .cwd(self.root()),
         )?;
-        let mut paths: Vec<String> = output
-            .stdout_lossy()
+        let text = output.stdout_lossy();
+        let mut paths: Vec<String> = text
             .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned)
+            // "<tag> <mode> <oid> <stage>\t<path>"
+            .filter_map(|record| {
+                let (info, path) = record.split_once('\t')?;
+                let mut fields = info.split(' ');
+                let tag = fields.next()?;
+                let mode = fields.next()?;
+                // Not a submodule (untracking one leaves .gitmodules
+                // behind), nor outside a sparse checkout, which `rm`
+                // leaves alone.
+                (mode != "160000" && tag != "S").then(|| path.to_owned())
+            })
             .collect();
-        // A conflicted file is listed once per side.
+        // A conflicted file is listed once per side, together.
         paths.dedup();
         Ok(paths)
     }
