@@ -1207,6 +1207,38 @@ impl ChangesView {
         });
     }
 
+    /// Sets how `path` merges from now on, in `.gitattributes`, and
+    /// merges it again by that rule when it's conflicted. Undo brings back
+    /// both files.
+    pub fn set_merge_rule(
+        &mut self,
+        path: PathBuf,
+        rule: Option<bonsai_git::MergeRule>,
+        cx: &mut Context<Self>,
+    ) {
+        let name = format!(
+            "{} {}",
+            match rule {
+                Some(bonsai_git::MergeRule::Union) => "Keep both sides' lines of",
+                Some(bonsai_git::MergeRule::WholeFile) => "Never merge lines of",
+                None => "Merge lines of",
+            },
+            path.to_string_lossy()
+        );
+        self.model.update(cx, |model, cx| {
+            model.run_with(
+                name,
+                UndoHints {
+                    backup: vec![path.clone(), PathBuf::from(".gitattributes")],
+                    reset: None,
+                    irreversible: false,
+                },
+                move |repository| repository.set_merge_rule(&path, rule),
+                cx,
+            );
+        });
+    }
+
     fn resolve_with(&mut self, paths: Vec<PathBuf>, side: Side, cx: &mut Context<Self>) {
         let name = describe(
             if side == Side::Ours {
@@ -1371,6 +1403,53 @@ impl ChangesView {
         self.model.read(cx).repository().root().join(path)
     }
 
+    /// "Merge This File": how Git merges a conflicted file from now on.
+    /// The current rule is ticked; a driver Bonsai doesn't name ticks nothing.
+    fn merge_rule_menu(&self, path: &Path, cx: &mut Context<Self>) -> MenuItem {
+        use bonsai_git::{MergeRule, MergeSetting};
+        let this = cx.entity().downgrade();
+        let current = self.model.read(cx).repository().merge_rule(path).ok();
+        let choices = [
+            (
+                "changes.merge-rule.union",
+                "Keep Lines from Both Sides",
+                "Settles conflicts by keeping every side's lines. For changelogs and lists",
+                Some(MergeRule::Union),
+            ),
+            (
+                "changes.merge-rule.whole",
+                "Never Merge Its Lines",
+                "You pick one side's whole file. For generated and lock files",
+                Some(MergeRule::WholeFile),
+            ),
+            (
+                "changes.merge-rule.usual",
+                "Merge Lines as Usual",
+                "Git's usual line by line merge",
+                None,
+            ),
+        ];
+        let items: Vec<MenuItem> = choices
+            .into_iter()
+            .map(|(id, label, description, rule)| {
+                let path = path.to_path_buf();
+                let this = this.clone();
+                let ticked = current == Some(rule.map_or(MergeSetting::Usual, MergeSetting::Rule));
+                MenuItem::new(id, label)
+                    .description(description)
+                    .checked(ticked)
+                    .on_click(move |_, _, cx| {
+                        if ticked {
+                            return;
+                        }
+                        let path = path.clone();
+                        let _ = this.update(cx, |view, cx| view.set_merge_rule(path, rule, cx));
+                    })
+            })
+            .collect();
+        MenuItem::submenu("changes.merge-rule", "Merge This File", items).icon(LucideIcon::GitMerge)
+    }
+
     /// Rebuilds the context menu for the current selection.
     fn rebuild_menu(&mut self, cx: &mut Context<Self>) {
         let targets = self.selection();
@@ -1462,6 +1541,9 @@ impl ChangesView {
                         }
                     }),
             );
+            if let [path] = targets.conflicted.as_slice() {
+                items.push(self.merge_rule_menu(path, cx));
+            }
             if let [path] = targets.conflicted.as_slice() {
                 let path = path.clone();
                 items.push(
