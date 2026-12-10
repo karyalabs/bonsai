@@ -2,6 +2,7 @@
 //! introduced a bug (CONTEXT.md: Bisect).
 
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use crate::{Error, InProgress, Oid, Repository, Result};
 
@@ -591,6 +592,86 @@ fn unquote_names(text: &str) -> Vec<String> {
         words.push(word);
     }
     words
+}
+
+/// The file in a worktree's own Git folder that says Bonsai made it to
+/// bisect in, holding the main worktree's path.
+const BISECT_WORKTREE_MARKER: &str = "bonsai-bisect";
+
+impl Repository {
+    /// A free folder next to this worktree for bisecting in: `<name>-bisect`,
+    /// numbered when taken.
+    #[must_use]
+    pub fn bisect_worktree_path(&self) -> PathBuf {
+        let root = self.root();
+        let name = root
+            .file_name()
+            .map_or_else(|| "repository".into(), |name| name.to_string_lossy());
+        let parent = root.parent().unwrap_or(root);
+        (1..=1000)
+            .map(|n| {
+                parent.join(if n == 1 {
+                    format!("{name}-bisect")
+                } else {
+                    format!("{name}-bisect-{n}")
+                })
+            })
+            .find(|path| !path.exists())
+            .unwrap_or_else(|| parent.join(format!("{name}-bisect")))
+    }
+
+    /// Moves the bisect in progress to a new worktree at `path`, so its
+    /// checkouts leave this one, and its uncommitted changes, alone: the
+    /// marks are replayed there, and this worktree goes back to where the
+    /// bisect started.
+    ///
+    /// # Errors
+    /// When no bisect is in progress, or Git can't make the worktree or
+    /// replay the marks; this worktree's bisect is then left as it was.
+    pub fn move_bisect_to_worktree(&self, path: &Path) -> Result<()> {
+        if self.in_progress() != Some(InProgress::Bisect) {
+            return Err(Error::Refused("No bisect is in progress.".to_owned()));
+        }
+        let log = self.bisect_git(["bisect", "log"])?;
+        let git = self.git();
+        git.run(
+            &git.command([
+                OsString::from("worktree"),
+                "add".into(),
+                "--detach".into(),
+                path.as_os_str().to_owned(),
+                "HEAD".into(),
+            ])
+            .cwd(self.root()),
+        )?;
+        let moved = Self::discover(git, path).and_then(|worktree| {
+            std::fs::write(
+                worktree.git_dir().join(BISECT_WORKTREE_MARKER),
+                self.root().to_string_lossy().as_bytes(),
+            )
+            .map_err(|source| Error::Io {
+                path: worktree.git_dir().join(BISECT_WORKTREE_MARKER),
+                source,
+            })?;
+            worktree.bisect_replay(&log)
+        });
+        if let Err(error) = moved {
+            let _ = self.remove_worktree(path, true);
+            return Err(error);
+        }
+        self.bisect_reset()
+    }
+
+    /// For a worktree Bonsai made to bisect in: the worktree it was moved
+    /// from, which removing this one goes through.
+    #[must_use]
+    pub fn bisect_worktree_home(&self) -> Option<PathBuf> {
+        let bytes = std::fs::read(self.git_dir().join(BISECT_WORKTREE_MARKER)).ok()?;
+        // Paths that aren't UTF-8 read as no home: the worktree then
+        // stays, as any other.
+        let home = PathBuf::from(String::from_utf8(bytes).ok()?);
+        home.exists().then_some(home)
+    }
 }
 
 #[cfg(test)]

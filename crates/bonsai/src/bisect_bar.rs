@@ -24,11 +24,21 @@ use crate::{
 pub enum BisectEvent {
     /// Show this commit in History.
     ShowCommit(Oid),
+    /// Open the repository at this path once the named operation succeeds.
+    OpenAfter(SharedString, std::path::PathBuf),
+    /// The bisect in this worktree, which Bonsai made for it, is done:
+    /// close its tab and remove it through the worktree it came from.
+    RemoveWorktree {
+        home: std::path::PathBuf,
+        path: std::path::PathBuf,
+    },
 }
 
 pub struct BisectBar {
     model: Entity<RepositoryModel>,
     state: Option<BisectState>,
+    /// For a worktree Bonsai made to bisect in, the one it came from.
+    home: Option<std::path::PathBuf>,
     /// The command field, once Run Command is chosen.
     command: Option<Entity<InputState>>,
     load: Option<Task<()>>,
@@ -64,6 +74,7 @@ impl BisectBar {
         let mut this = Self {
             model,
             state: None,
+            home: None,
             command: None,
             load: None,
             subscriptions: vec![subscription],
@@ -92,11 +103,14 @@ impl BisectBar {
             return;
         }
         let repository = self.model.read(cx).repository().clone();
-        let read = cx.background_spawn(async move { repository.bisect_state() });
+        let read = cx.background_spawn(async move {
+            (repository.bisect_state(), repository.bisect_worktree_home())
+        });
         self.load = Some(cx.spawn(async move |this, cx| {
-            let state = read.await.ok().flatten();
+            let (state, home) = read.await;
             let _ = this.update(cx, |this, cx| {
-                this.state = state;
+                this.state = state.ok().flatten();
+                this.home = home;
                 cx.notify();
             });
         }));
@@ -162,9 +176,15 @@ impl BisectBar {
         });
     }
 
-    /// Ends the bisect and goes back to where it started.
+    /// Ends the bisect and goes back to where it started; in a worktree
+    /// Bonsai made for it, removes that worktree instead.
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.command = None;
+        if let Some(home) = self.home.clone() {
+            let path = self.model.read(cx).repository().root().to_path_buf();
+            cx.emit(BisectEvent::RemoveWorktree { home, path });
+            return;
+        }
         self.model.update(cx, |model, cx| {
             model.run("Stop Bisect", bonsai_git::Repository::bisect_reset, cx);
         });
@@ -210,6 +230,38 @@ impl BisectBar {
                 cx,
             );
         });
+    }
+
+    /// Moves the bisect to a new worktree next to this one, leaving this
+    /// one's uncommitted changes alone, and opens it.
+    pub fn move_to_worktree(&mut self, cx: &mut Context<Self>) {
+        let path = self.model.read(cx).repository().bisect_worktree_path();
+        let name: SharedString = format!(
+            "Move the bisect to {}",
+            path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned()
+            )
+        )
+        .into();
+        cx.emit(BisectEvent::OpenAfter(name.clone(), path.clone()));
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.move_bisect_to_worktree(&path),
+                cx,
+            );
+        });
+    }
+
+    /// Whether tracked files have changes a bisect's checkouts could run
+    /// into.
+    fn has_changes(&self, cx: &gpui_kit::App) -> bool {
+        self.model.read(cx).snapshot().is_some_and(|s| {
+            s.changes
+                .iter()
+                .any(|change| change.kind != bonsai_git::ChangeKind::Untracked)
+        })
     }
 
     fn busy(&self, cx: &gpui_kit::App) -> bool {
@@ -344,7 +396,23 @@ impl Render for BisectBar {
                 )
                 .tooltip(move |_, cx| text_tooltip(tip.clone(), cx))
         });
+        let offer_move = self.home.is_none() && state.found.is_none() && self.has_changes(cx);
+        let in_worktree = self.home.is_some();
         let mut actions = div().flex().items_center().gap(px(4.)).flex_shrink_0();
+        if offer_move {
+            let tip: SharedString =
+                "You have uncommitted changes. The bisect moves to a new worktree next to this one, and checks out commits there."
+                    .into();
+            actions = actions.child(
+                div()
+                    .id("bisect.move.tip")
+                    .child(
+                        button("bisect.move", "Use Separate Worktree")
+                            .on_click(cx.listener(|this, _, _, cx| this.move_to_worktree(cx))),
+                    )
+                    .tooltip(move |_, cx| text_tooltip(tip.clone(), cx)),
+            );
+        }
         if let Some(found) = &state.found {
             let oid = found.oid.clone();
             actions = actions
@@ -355,7 +423,11 @@ impl Render for BisectBar {
                 .child(
                     Button::new("bisect.finish")
                         .size(ButtonSize::Sm)
-                        .label("Finish")
+                        .label(if in_worktree {
+                            "Finish and Remove Worktree"
+                        } else {
+                            "Finish"
+                        })
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
                 );
@@ -393,7 +465,11 @@ impl Render for BisectBar {
                     Button::new("bisect.stop")
                         .size(ButtonSize::Sm)
                         .variant(ButtonVariant::Ghost)
-                        .label("Stop")
+                        .label(if in_worktree {
+                            "Stop and Remove Worktree"
+                        } else {
+                            "Stop"
+                        })
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
                 );

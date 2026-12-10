@@ -1093,11 +1093,25 @@ impl Workspace {
                 },
             );
             let bisect_history = history.downgrade();
-            let bisect_events = cx.subscribe(&bisect, move |this, _, event: &BisectEvent, cx| {
-                let BisectEvent::ShowCommit(oid) = event;
-                let _ = bisect_history.update(cx, |history, cx| history.reveal(oid, cx));
-                this.set_section(Section::History, cx);
-            });
+            let bisect_model = model.entity_id();
+            let bisect_events =
+                cx.subscribe(
+                    &bisect,
+                    move |this, _, event: &BisectEvent, cx| match event {
+                        BisectEvent::ShowCommit(oid) => {
+                            let _ =
+                                bisect_history.update(cx, |history, cx| history.reveal(oid, cx));
+                            this.set_section(Section::History, cx);
+                        }
+                        BisectEvent::OpenAfter(name, path) => {
+                            this.open_after
+                                .push((bisect_model, name.clone(), path.clone()));
+                        }
+                        BisectEvent::RemoveWorktree { home, path } => {
+                            this.remove_bisect_worktree(home.clone(), path.clone(), cx);
+                        }
+                    },
+                );
             self.tabs.push(RepositoryTab {
                 id: self.next_tab_id,
                 title,
@@ -1590,6 +1604,40 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.show_purge(None, window, cx);
+    }
+
+    /// Closes the tab of a worktree Bonsai made to bisect in, and removes
+    /// it through the worktree it came from, which opens if it's closed.
+    /// A worktree with changes of its own stays, and says so.
+    fn remove_bisect_worktree(&mut self, home: PathBuf, path: PathBuf, cx: &mut Context<Self>) {
+        let Ok(git) = self.git.clone() else { return };
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.model.read(cx).repository().root() == path)
+        {
+            self.close_tab(index, cx);
+        }
+        if let Err(error) = self.open_path(&home, true, cx) {
+            self.message = Some(error);
+        }
+        let task = cx.background_spawn(async move {
+            Repository::discover(&git, &home)
+                .and_then(|repository| repository.remove_worktree(&path, false))
+                .map_err(|error| (error, path))
+        });
+        cx.spawn(async move |this, cx| {
+            let Err((error, path)) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.message = Some(
+                    format!("The bisect worktree at {} stays: {error}", path.display()).into(),
+                );
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Marks the commit checked out as bad and opens History to pick a

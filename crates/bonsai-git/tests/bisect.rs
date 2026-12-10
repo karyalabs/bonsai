@@ -440,3 +440,47 @@ fn a_failed_take_back_keeps_the_bisect() {
 
     assert_eq!(repository.bisect_state().unwrap().unwrap(), before);
 }
+
+#[test]
+fn moves_a_bisect_to_its_own_worktree_leaving_changes_alone() {
+    let (dir, repository, commits) = fixture();
+    let root = dir.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let path = elsewhere.path().join("bisect");
+    // Work in progress that a bisect's checkouts would get in the way of.
+    std::fs::write(root.join("value.txt"), "half-done\n").unwrap();
+    repository
+        .bisect_mark_commit(&commits[15], BisectVerdict::Bad, BisectGoal::Bug)
+        .unwrap();
+
+    repository.move_bisect_to_worktree(&path).unwrap();
+    assert_eq!(repository.bisect_state().unwrap(), None);
+    assert_eq!(run(root, &["symbolic-ref", "--short", "HEAD"]), "main");
+    assert_eq!(
+        std::fs::read_to_string(root.join("value.txt")).unwrap(),
+        "half-done\n"
+    );
+
+    let worktree = Repository::discover(&git(), &path).unwrap();
+    assert_eq!(
+        worktree.bisect_worktree_home().as_deref(),
+        Some(repository.root())
+    );
+    assert_eq!(repository.bisect_worktree_home(), None);
+    let state = worktree
+        .bisect_mark_commit(&commits[0], BisectVerdict::Good, BisectGoal::Bug)
+        .unwrap();
+    assert_eq!(state.candidates, 15);
+    // The checkouts happen there.
+    assert_ne!(run(&path, &["rev-parse", "HEAD"]), commits[15]);
+    assert_eq!(run(root, &["rev-parse", "HEAD"]), commits[15]);
+
+    // Done, it goes through the worktree it came from, bisect and all.
+    repository.remove_worktree(&path, false).unwrap();
+    assert!(!path.exists());
+
+    // Somewhere taken gets a number.
+    let free = repository.bisect_worktree_path();
+    assert!(!free.exists());
+    assert!(free.to_string_lossy().contains("-bisect"));
+}
