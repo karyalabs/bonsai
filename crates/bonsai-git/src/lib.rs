@@ -24,6 +24,7 @@ mod diff;
 mod disk_usage;
 mod dropped;
 mod error;
+mod export_rules;
 mod external_tool;
 mod fetch_scope;
 mod file_mode;
@@ -121,6 +122,9 @@ pub use diff::{
 pub use disk_usage::{BranchUsage, DiskUsage};
 pub use dropped::DroppedStash;
 pub use error::{Error, Result};
+pub use export_rules::{
+    ExportRule, ExportRuleKind, ExportRules, USUALLY_LEFT_OUT, attribute_pattern,
+};
 pub use external_tool::{EXTERNAL_TOOLS, ExternalTool};
 pub use fetch_scope::FetchScope;
 pub use file_mode::file_is_executable;

@@ -559,6 +559,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.learn-resolutions",
         "repository.readable-diffs",
         "repository.conflict-forecast",
+        "repository.export-rules",
         "repository.branch-versions",
         "repository.optimize",
         "repository.check",
@@ -8196,5 +8197,51 @@ fn forecasts_which_branches_conflict(cx: &mut TestAppContext) {
         let compare = compare.read(cx);
         assert_eq!(compare.base(), Some("main"));
         assert_eq!(compare.head(), Some("left"));
+    });
+}
+
+#[gpui_kit::test]
+fn adds_and_removes_export_rules(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let git = Git::locate(None).unwrap();
+    std::fs::create_dir_all(root.join(".github")).unwrap();
+    std::fs::write(root.join(".github/ci.yml"), "on: push\n").unwrap();
+    std::fs::write(root.join("README.md"), "hi\n").unwrap();
+    git.run(&git.command(["add", "."]).cwd(&root)).unwrap();
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::ExportRules);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.export_rules_dialog().cloned().unwrap()
+    });
+    dialog.read_with(cx, |dialog, _| {
+        let rules = dialog.rules().unwrap();
+        assert_eq!(rules.suggestions, vec![".github"]);
+        assert_eq!(rules.files, 2);
+    });
+    dialog.update(cx, |dialog, cx| {
+        dialog.add("/.github".into(), bonsai_git::ExportRuleKind::LeaveOut, cx);
+    });
+    cx.run_until_parked();
+    let rule = dialog.read_with(cx, |dialog, _| {
+        let rules = dialog.rules().unwrap();
+        assert_eq!(rules.left_out, vec![".github/ci.yml"]);
+        assert_eq!(rules.suggestions.len(), 0);
+        rules.rules[0].clone()
+    });
+    assert_eq!(
+        std::fs::read_to_string(root.join(".gitattributes")).unwrap(),
+        "/.github export-ignore\n"
+    );
+    dialog.update(cx, |dialog, cx| dialog.remove(rule, cx));
+    cx.run_until_parked();
+    dialog.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.rules().unwrap().rules.len(), 0);
     });
 }

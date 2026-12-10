@@ -12,6 +12,7 @@ mod check;
 mod clean_up;
 mod clone;
 mod conflict_forecast;
+mod export_rules;
 mod fetch_all;
 mod file_picker;
 mod git_flow;
@@ -35,6 +36,7 @@ pub use check::{CheckDialog, CheckEvent, CheckStatus};
 pub use clean_up::{CleanUpDialog, CleanUpEvent};
 pub use clone::{CloneDialog, CloneEvent};
 pub use conflict_forecast::{ConflictForecastDialog, ConflictForecastEvent};
+pub use export_rules::{ExportRulesDialog, ExportRulesEvent};
 pub use file_picker::file_items;
 pub use git_flow::{GIT_FLOW, GitFlowDialog, GitFlowEvent, GitFlowStatus};
 use gpui_icons::{LucideIcon, lucide};
@@ -270,6 +272,8 @@ pub struct Workspace {
     lost_files: Option<(Entity<LostFilesDialog>, Subscription)>,
     readable_diffs_handle: DialogHandle,
     conflict_forecast_handle: DialogHandle,
+    export_rules_handle: DialogHandle,
+    export_rules: Option<(Entity<ExportRulesDialog>, Subscription)>,
     conflict_forecast: Option<(Entity<ConflictForecastDialog>, Subscription)>,
     readable_diffs: Option<(Entity<ReadableDiffsDialog>, Subscription)>,
     learn_resolutions_handle: DialogHandle,
@@ -449,6 +453,8 @@ impl Workspace {
             lost_files: None,
             readable_diffs_handle: DialogHandle::new(false),
             conflict_forecast_handle: DialogHandle::new(false),
+            export_rules_handle: DialogHandle::new(false),
+            export_rules: None,
             conflict_forecast: None,
             readable_diffs: None,
             learn_resolutions_handle: DialogHandle::new(false),
@@ -2659,6 +2665,70 @@ impl Workspace {
         .on_cancel(move |_, _, cx| {
             let _ = this.update(cx, |workspace, cx| {
                 workspace.conflict_forecast = None;
+                cx.notify();
+            });
+            true
+        })
+    }
+
+    /// Opens Export Rules for the active repository.
+    pub fn show_export_rules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| ExportRulesDialog::new(model, window, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &ExportRulesEvent, window, cx| match event {
+                ExportRulesEvent::Done => {
+                    this.export_rules_handle.close(window, cx);
+                    this.export_rules = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.export_rules = Some((dialog, events));
+        self.export_rules_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn export_rules_dialog(&self) -> Option<&Entity<ExportRulesDialog>> {
+        self.export_rules.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_export_rules(
+        &mut self,
+        _: &commands::ExportRules,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_export_rules(window, cx);
+    }
+
+    fn render_export_rules(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.export-rules.popup", "Export Rules", cx)
+            .max_w(px(640.))
+            .when_some(
+                self.export_rules.as_ref().map(|(dialog, _)| dialog.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.export-rules",
+            &self.export_rules_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.export_rules = None;
                 cx.notify();
             });
             true
@@ -7504,6 +7574,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_learn_resolutions))
             .on_action(cx.listener(Self::on_readable_diffs))
             .on_action(cx.listener(Self::on_conflict_forecast))
+            .on_action(cx.listener(Self::on_export_rules))
             .on_action(cx.listener(Self::on_only_here))
             .on_action(cx.listener(Self::on_branch_versions))
             .on_action(cx.listener(Self::on_optimize))
@@ -7596,6 +7667,7 @@ impl Render for Workspace {
             .child(self.render_learn_resolutions(window, cx))
             .child(self.render_readable_diffs(window, cx))
             .child(self.render_conflict_forecast(window, cx))
+            .child(self.render_export_rules(window, cx))
             .child(self.render_only_here(window, cx))
             .child(self.render_branch_versions(window, cx))
             .child(self.render_optimize(window, cx))
