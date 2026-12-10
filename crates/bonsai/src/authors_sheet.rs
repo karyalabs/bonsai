@@ -32,6 +32,17 @@ use crate::{
 
 const STEPS: [&str; 3] = ["Choose people", "Review", "Rewrite"];
 
+/// A `.mailmap` change: the closing title and note, or Git's error.
+type MailmapOutcome = Result<(&'static str, SharedString), String>;
+
+/// Saves `.mailmap` first, so Undo puts it back.
+fn mailmap_backup() -> UndoHints {
+    UndoHints {
+        backup: vec![PathBuf::from(".mailmap")],
+        ..UndoHints::default()
+    }
+}
+
 /// A finished force push: the remote and Git's error, if any.
 type PushOutcome = (String, Result<(), String>);
 
@@ -47,9 +58,13 @@ pub enum Phase {
     Preview(AuthorScan),
     Running,
     Restoring,
+    /// Writing `.mailmap`.
+    Mapping,
     Done(AuthorReport),
     Failed(SharedString),
     Restored(usize),
+    /// Written to `.mailmap`: what the closing note says.
+    Mapped(&'static str, SharedString),
     /// Asks before restoring `bundle`; Cancel goes back to `back`.
     ConfirmRestore {
         bundle: PathBuf,
@@ -64,6 +79,10 @@ pub struct AuthorsSheet {
     /// Every identity in history, once read.
     identities: Option<Result<Vec<HistoryIdentity>, SharedString>>,
     selected: BTreeSet<Identity>,
+    /// How history shows each identity, where a mailmap changes it.
+    shown_as: BTreeMap<Identity, Identity>,
+    /// A `.mailmap` change's outcome, picked up when it finishes.
+    mapped: Arc<Mutex<Option<MailmapOutcome>>>,
     name: Entity<InputState>,
     email: Entity<InputState>,
     /// The repository's name, typed to confirm the rewrite.
@@ -107,8 +126,17 @@ impl AuthorsSheet {
                 }
             }),
             cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
-                if matches!(event, RepositoryEvent::OperationFinished { .. }) {
+                if let RepositoryEvent::OperationFinished { error, .. } = event {
                     this.pick_up_outcome(cx);
+                    // It failed before writing anything, such as saving
+                    // the file for Undo.
+                    if matches!(this.phase, Phase::Mapping)
+                        && let Some(error) = error
+                        && this.mapped.lock().is_ok_and(|slot| slot.is_none())
+                    {
+                        this.phase = Phase::Failed(error.clone());
+                        cx.notify();
+                    }
                 }
             }),
         ];
@@ -118,6 +146,8 @@ impl AuthorsSheet {
             phase: Phase::Pick,
             identities: None,
             selected: BTreeSet::new(),
+            shown_as: BTreeMap::new(),
+            mapped: Arc::new(Mutex::new(None)),
             name,
             email,
             confirm,
@@ -151,13 +181,28 @@ impl AuthorsSheet {
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let repository = self.repository(cx);
         let read = cx.background_spawn(async move {
+            let identities = repository.history_identities();
+            let shown_as = identities.as_ref().ok().map(|list| {
+                let plain: Vec<Identity> = list.iter().map(|i| i.identity.clone()).collect();
+                repository.mailmap_names(&plain).map_or_else(
+                    |_| BTreeMap::new(),
+                    |shown| {
+                        plain
+                            .into_iter()
+                            .zip(shown)
+                            .filter(|(identity, shown)| identity != shown)
+                            .collect::<BTreeMap<_, _>>()
+                    },
+                )
+            });
             (
-                repository.history_identities(),
+                identities,
+                shown_as.unwrap_or_default(),
                 repository.current_identity().ok().flatten(),
             )
         });
         self.tasks.push(cx.spawn_in(window, async move |this, cx| {
-            let (identities, current) = read.await;
+            let (identities, shown_as, current) = read.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Some(current) = current {
                     this.name
@@ -166,6 +211,7 @@ impl AuthorsSheet {
                         .update(cx, |input, cx| input.set_value(current.email, window, cx));
                 }
                 this.identities = Some(identities.map_err(|e| e.to_string().into()));
+                this.shown_as = shown_as;
                 cx.notify();
             });
         }));
@@ -180,7 +226,7 @@ impl AuthorsSheet {
     pub fn is_running(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Running | Phase::Scanning | Phase::Restoring
+            Phase::Running | Phase::Scanning | Phase::Restoring | Phase::Mapping
         )
     }
 
@@ -237,6 +283,119 @@ impl AuthorsSheet {
                 cx.notify();
             });
         }));
+        cx.notify();
+    }
+
+    /// Whether any picked identity already shows as someone else.
+    fn any_combined(&self) -> bool {
+        self.selected.iter().any(|i| self.shown_as.contains_key(i))
+    }
+
+    /// Shows the picked identities as the replacement in history by
+    /// writing `.mailmap`, rewriting nothing.
+    pub fn combine(&mut self, cx: &mut Context<Self>) {
+        if !self.can_preview(cx) {
+            return;
+        }
+        let from = self.chosen(cx);
+        let to = self.replacement(cx);
+        let mapped = self.mapped.clone();
+        self.phase = Phase::Mapping;
+        self.model.update(cx, |model, cx| {
+            model.run_with(
+                "Combine authors in .mailmap",
+                mailmap_backup(),
+                move |repository| {
+                    let result = repository
+                        .combine_in_mailmap(&to, &from)
+                        .map(|count| {
+                            let who = noun(count, "this identity", "these identities");
+                            // Another mailmap Git reads can win, and `to`
+                            // may itself be shown as someone else.
+                            let mut asked = from.clone();
+                            asked.push(to.clone());
+                            match repository.mailmap_names(&asked) {
+                                Ok(shown) if shown.last().is_some_and(|me| *me != to) => (
+                                    "Partly Combined",
+                                    SharedString::from(format!(
+                                        "Bonsai wrote {who} into .mailmap, but a mailmap line shows {to} itself as {}, so history shows that instead. Undo puts .mailmap back.",
+                                        shown.last().map_or_default(ToString::to_string)
+                                    )),
+                                ),
+                                Ok(shown) if shown.iter().any(|shown| *shown != to) => (
+                                    "Partly Combined",
+                                    SharedString::from(format!(
+                                        "Bonsai wrote {who} into .mailmap, but another mailmap Git reads (mailmap.file or mailmap.blob) still shows some of them differently. Undo puts .mailmap back."
+                                    )),
+                                ),
+                                Ok(_) => (
+                                    "Combined in .mailmap",
+                                    SharedString::from(format!(
+                                        "History now shows {who} as {to}. Nothing was rewritten: commit .mailmap from Changes to share it, or Undo."
+                                    )),
+                                ),
+                                Err(error) => (
+                                    "Combined in .mailmap",
+                                    SharedString::from(format!(
+                                        "Bonsai wrote {who} into .mailmap, but couldn't check how history shows them: {error}"
+                                    )),
+                                ),
+                            }
+                        })
+                        .map_err(|e| e.to_string());
+                    if let Ok(mut slot) = mapped.lock() {
+                        *slot = Some(result);
+                    }
+                    Ok(())
+                },
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    /// Takes the picked identities out of `.mailmap`.
+    pub fn separate(&mut self, cx: &mut Context<Self>) {
+        let from: Vec<Identity> = self.selected.iter().cloned().collect();
+        let mapped = self.mapped.clone();
+        self.phase = Phase::Mapping;
+        self.model.update(cx, |model, cx| {
+            model.run_with(
+                "Separate authors in .mailmap",
+                mailmap_backup(),
+                move |repository| {
+                    let result = repository
+                        .separate_in_mailmap(&from)
+                        .map(|separated| {
+                            // Couldn't check: say what was done.
+                            let still = repository.mailmap_names(&from).map_or(0, |shown| {
+                                shown
+                                    .iter()
+                                    .zip(&from)
+                                    .filter(|(shown, identity)| shown != identity)
+                                    .count()
+                            });
+                            let others = if separated.whole_emails > 0 {
+                                " Some lines were for a whole email, so other names with that email show as recorded too."
+                            } else {
+                                ""
+                            };
+                            match (separated.removed, still) {
+                                (0, 0) => ("Already Separate", "History already shows them as recorded.".into()),
+                                (0, _) => ("Still Combined", "Their lines aren't in this repository's .mailmap: another mailmap Git reads (mailmap.file or mailmap.blob) combines them.".into()),
+                                (_, 0) => ("Separated in .mailmap", SharedString::from(format!("History shows them as recorded again.{others} Commit .mailmap from Changes to share it, or Undo."))),
+                                _ => ("Partly Separated", SharedString::from(format!("Bonsai took their lines out of .mailmap, but another mailmap Git reads (mailmap.file or mailmap.blob) still combines some of them.{others}"))),
+                            }
+                        })
+                        .map_err(|e| e.to_string());
+                    if let Ok(mut slot) = mapped.lock() {
+                        *slot = Some(result);
+                    }
+                    Ok(())
+                },
+                cx,
+            );
+        });
         cx.notify();
     }
 
@@ -298,6 +457,12 @@ impl AuthorsSheet {
     }
 
     fn pick_up_outcome(&mut self, cx: &mut Context<Self>) {
+        if let Some(mapped) = self.mapped.lock().ok().and_then(|mut slot| slot.take()) {
+            self.phase = match mapped {
+                Ok((title, note)) => Phase::Mapped(title, note),
+                Err(error) => Phase::Failed(error.into()),
+            };
+        }
         if let Some(outcome) = self.outcome.lock().ok().and_then(|mut slot| slot.take()) {
             self.phase = match outcome {
                 Ok(report) => Phase::Done(report),
@@ -488,7 +653,23 @@ impl AuthorsSheet {
                                     .truncate()
                                     .text_color(c.muted_foreground)
                                     .child(identity.email.clone()),
-                            ),
+                            )
+                            .when_some(self.shown_as.get(&identity), |this, shown| {
+                                this.child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .px(px(6.))
+                                        .rounded(px(4.))
+                                        .bg(c.muted)
+                                        .text_color(c.muted_foreground)
+                                        .child(if shown.name == identity.name {
+                                            format!("Shown as {}", shown.email)
+                                        } else {
+                                            format!("Shown as {}", shown.name)
+                                        }),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -529,7 +710,7 @@ impl AuthorsSheet {
             .child(dialog_title("authors.title", cx).child("Fix Authors in History"))
             .child(stepper(&STEPS, 0, &theme))
             .child(dialog_description("authors.description", cx).child(
-                "Pick the names and emails to replace on every commit and tag, such as a work email used in a personal project.",
+                "Pick the names and emails that are one person, such as a work email used in a personal project. Show them as one in .mailmap, or replace them on every commit and tag.",
             ))
             .child(
                 div()
@@ -544,8 +725,41 @@ impl AuthorsSheet {
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(field("Replace with name", &self.name))
+                    .child(field("Show as or replace with name", &self.name))
                     .child(field("and email", &self.email)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .p(px(10.))
+                    .rounded(px(6.))
+                    .bg(c.muted)
+                    .child(lucide(LucideIcon::Users).size(px(14.)).flex_none().text_color(c.muted_foreground))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(c.muted_foreground)
+                            .child("Without rewriting: .mailmap makes history, blame and insights show them as one person. Commit it to share it."),
+                    )
+                    .when(self.any_combined(), |this| {
+                        this.child(
+                            Button::new("authors.separate")
+                                .variant(ButtonVariant::Ghost)
+                                .label("Separate Again")
+                                .on_click(cx.listener(|this, _, _, cx| this.separate(cx))),
+                        )
+                    })
+                    .child(
+                        Button::new("authors.combine")
+                            .variant(ButtonVariant::Outline)
+                            .label("Combine in .mailmap")
+                            .disabled(!self.can_preview(cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.combine(cx))),
+                    ),
             )
             .child(
                 dialog_footer(cx)
@@ -564,9 +778,9 @@ impl AuthorsSheet {
                     .child(
                         Button::new("authors.next")
                             .label(if chosen > 1 {
-                                format!("Review {chosen} Identities")
+                                format!("Rewrite {chosen} Identities…")
                             } else {
-                                "Review".to_owned()
+                                "Rewrite History…".to_owned()
                             })
                             .disabled(!self.can_preview(cx))
                             .on_click(cx.listener(|this, _, _, cx| this.preview(cx))),
@@ -957,12 +1171,14 @@ impl Render for AuthorsSheet {
         let body = match self.phase.clone() {
             Phase::Pick => self.render_pick(cx),
             Phase::Scanning => status("Looking through history…", cx),
+            Phase::Mapping => status("Updating .mailmap…", cx),
             Phase::Restoring => status("Restoring the backup…", cx),
             Phase::Running => self.render_running(&theme, cx),
             Phase::Preview(scan) => self.render_preview(&scan, cx),
             Phase::Done(report) => self.render_done(&report, cx),
             Phase::Failed(error) => closing("Fixing Authors Failed", error, cx),
             Phase::ConfirmRestore { bundle, back } => self.render_confirm_restore(&bundle, *back, cx),
+            Phase::Mapped(title, note) => closing(title, note, cx),
             Phase::Restored(count) => closing(
                 "History Restored",
                 format!(
@@ -1080,5 +1296,127 @@ mod tests {
         sheet.update(cx, |sheet, _| {
             assert!(matches!(sheet.phase(), Phase::Restored(_)));
         });
+    }
+
+    #[gpui_kit::test]
+    fn combines_in_mailmap_without_rewriting(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Ada"),
+            ("user.email", "ada@home.example"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        git(root, &["commit", "-q", "--allow-empty", "-m", "home"]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Ada Work",
+                "-c",
+                "user.email=ada@corp.example",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "work",
+            ],
+        );
+        let before = git(root, &["rev-parse", "HEAD"]);
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let backups = tempfile::tempdir().unwrap();
+        let backup_dir = backups.path().to_path_buf();
+        let (sheet, cx) = cx
+            .add_window_view(|window, cx| AuthorsSheet::new(model.clone(), backup_dir, window, cx));
+        cx.run_until_parked();
+        let work = Identity::new("Ada Work", "ada@corp.example");
+        sheet.update(cx, |sheet, cx| {
+            sheet.toggle(work.clone(), cx);
+            assert!(!sheet.any_combined());
+            sheet.combine(cx);
+        });
+        cx.run_until_parked();
+        sheet.update(cx, |sheet, _| {
+            assert!(
+                matches!(sheet.phase(), Phase::Mapped("Combined in .mailmap", _)),
+                "{:?}",
+                sheet.phase()
+            );
+        });
+        assert_eq!(
+            git(root, &["rev-parse", "HEAD"]),
+            before,
+            "nothing rewritten"
+        );
+        assert_eq!(
+            model.read_with(cx, |model, _| model.undo_name().map(str::to_owned)),
+            Some("Combine authors in .mailmap".to_owned()),
+            "Undo puts .mailmap back"
+        );
+        model.update(cx, |model, cx| assert!(model.undo(cx)));
+        cx.run_until_parked();
+        assert!(
+            !root.join(".mailmap").exists(),
+            "Undo takes the new file away"
+        );
+        model.update(cx, |model, cx| assert!(model.redo(cx)));
+        cx.run_until_parked();
+        assert!(root.join(".mailmap").exists());
+        assert_eq!(
+            git(root, &["log", "-1", "--use-mailmap", "--format=%aN <%aE>"]).trim(),
+            "Ada <ada@home.example>"
+        );
+
+        // Opened again, the identity says how it's shown, and can be split.
+        let backup_dir = backups.path().to_path_buf();
+        let (again, cx) = cx
+            .add_window_view(|window, cx| AuthorsSheet::new(model.clone(), backup_dir, window, cx));
+        cx.run_until_parked();
+        again.update(cx, |sheet, cx| {
+            assert_eq!(
+                sheet.shown_as.get(&work),
+                Some(&Identity::new("Ada", "ada@home.example"))
+            );
+            sheet.toggle(work.clone(), cx);
+            assert!(sheet.any_combined());
+            sheet.separate(cx);
+        });
+        cx.run_until_parked();
+        again.update(cx, |sheet, _| {
+            assert!(matches!(
+                sheet.phase(),
+                Phase::Mapped("Separated in .mailmap", _)
+            ));
+        });
+        assert_eq!(
+            git(root, &["log", "-1", "--use-mailmap", "--format=%aN"]).trim(),
+            "Ada Work"
+        );
+        // Separating again changes nothing, so there's nothing to undo.
+        again.update(cx, |sheet, cx| {
+            sheet.phase = Phase::Pick;
+            sheet.separate(cx);
+        });
+        cx.run_until_parked();
+        again.update(cx, |sheet, _| {
+            assert!(
+                matches!(sheet.phase(), Phase::Mapped("Already Separate", _)),
+                "{:?}",
+                sheet.phase()
+            );
+        });
+        // So Undo undoes the real separate, bringing the line back.
+        model.update(cx, |model, cx| assert!(model.undo(cx)));
+        cx.run_until_parked();
+        assert!(
+            std::fs::read_to_string(root.join(".mailmap"))
+                .unwrap()
+                .contains("ada@corp.example"),
+            "the last undo is still the real change"
+        );
     }
 }

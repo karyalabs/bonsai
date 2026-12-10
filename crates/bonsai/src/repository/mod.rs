@@ -505,6 +505,16 @@ impl RepositoryModel {
                 }
             };
             let result = run(&repository);
+            // Files it left as they were need no restoring, and an undo of
+            // nothing but them would be an empty step.
+            let files = files.map(|files| {
+                if result.is_ok() && repository.back_up_files(&backup).ok().as_ref() == Some(&files)
+                {
+                    Vec::new()
+                } else {
+                    files
+                }
+            });
             let after = before.as_ref().and_then(|_| repository.ref_state().ok());
             let states = before.zip(after).map(|states| (states, files));
             (result, repository.snapshot(), states)
