@@ -106,6 +106,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::FileClock,
             ),
             tool(
+                "repository.lost-files",
+                "Recover Lost Files",
+                "Staged changes a reset or discard threw away before they were committed.",
+                LucideIcon::FileQuestionMark,
+            ),
+            tool(
                 "repository.bisect",
                 "Find a Bad Commit",
                 "Binary-search history for the commit that broke something.",

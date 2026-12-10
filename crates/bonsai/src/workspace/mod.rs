@@ -14,6 +14,7 @@ mod clone;
 mod fetch_all;
 mod file_picker;
 mod git_flow;
+mod lost_files;
 mod new_repo;
 mod optimize;
 mod palette;
@@ -37,6 +38,7 @@ use gpui_kit::{
     PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled,
     StyledImage as _, Subscription, Task, Window, div, img, prelude::FluentBuilder as _, px,
 };
+pub use lost_files::{LostFilesDialog, LostFilesEvent, matches_lost_filter, suggested_name};
 pub use new_repo::{NewRepoDialog, NewRepoEvent};
 pub use optimize::{OPTIMIZE, OptimizeDialog, OptimizeEvent, OptimizeStatus};
 pub use remove_ignored::{RemoveIgnoredDialog, RemoveIgnoredEvent};
@@ -251,6 +253,8 @@ pub struct Workspace {
     remove_ignored: Option<(Entity<RemoveIgnoredDialog>, Subscription)>,
     restore_deleted_handle: DialogHandle,
     restore_deleted: Option<(Entity<RestoreDeletedDialog>, Subscription)>,
+    lost_files_handle: DialogHandle,
+    lost_files: Option<(Entity<LostFilesDialog>, Subscription)>,
     branch_versions_handle: DialogHandle,
     branch_versions: Option<(Entity<BranchVersionsDialog>, Subscription)>,
     optimize_handle: DialogHandle,
@@ -414,6 +418,8 @@ impl Workspace {
             remove_ignored: None,
             restore_deleted_handle: DialogHandle::new(false),
             restore_deleted: None,
+            lost_files_handle: DialogHandle::new(false),
+            lost_files: None,
             branch_versions_handle: DialogHandle::new(false),
             branch_versions: None,
             optimize_handle: DialogHandle::new(false),
@@ -2373,6 +2379,70 @@ impl Workspace {
         .on_cancel(move |_, _, cx| {
             let _ = this.update(cx, |workspace, cx| {
                 workspace.restore_deleted = None;
+                cx.notify();
+            });
+            true
+        })
+    }
+
+    /// Opens Recover Lost Files for the active repository.
+    pub fn show_lost_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| LostFilesDialog::new(model, window, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &LostFilesEvent, window, cx| match event {
+                LostFilesEvent::Done => {
+                    this.lost_files_handle.close(window, cx);
+                    this.lost_files = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.lost_files = Some((dialog, events));
+        self.lost_files_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn lost_files_dialog(&self) -> Option<&Entity<LostFilesDialog>> {
+        self.lost_files.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_lost_files(
+        &mut self,
+        _: &commands::RecoverLostFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_lost_files(window, cx);
+    }
+
+    fn render_lost_files(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.lost-files.popup", "Recover Lost Files", cx)
+            .max_w(px(620.))
+            .when_some(
+                self.lost_files.as_ref().map(|(dialog, _)| dialog.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.lost-files",
+            &self.lost_files_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.lost_files = None;
                 cx.notify();
             });
             true
@@ -6989,6 +7059,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_clean_up))
             .on_action(cx.listener(Self::on_remove_ignored))
             .on_action(cx.listener(Self::on_restore_deleted))
+            .on_action(cx.listener(Self::on_lost_files))
             .on_action(cx.listener(Self::on_branch_versions))
             .on_action(cx.listener(Self::on_optimize))
             .on_action(cx.listener(Self::on_check))
@@ -7073,6 +7144,7 @@ impl Render for Workspace {
             .child(self.render_clean_up(window, cx))
             .child(self.render_remove_ignored(window, cx))
             .child(self.render_restore_deleted(window, cx))
+            .child(self.render_lost_files(window, cx))
             .child(self.render_branch_versions(window, cx))
             .child(self.render_optimize(window, cx))
             .child(self.render_check(window, cx))
