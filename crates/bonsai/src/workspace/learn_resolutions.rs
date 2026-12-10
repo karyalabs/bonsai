@@ -298,6 +298,8 @@ impl Render for LearnResolutionsDialog {
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
                                         .gap(px(2.))
