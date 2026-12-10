@@ -246,3 +246,33 @@ fn merging_the_rebased_branch_into_the_old_one_keeps_the_rebased_copies() {
     );
     assert_eq!(found.groups[0].copies[0].oid.as_str(), rebased);
 }
+
+#[test]
+fn work_after_the_merge_that_builds_on_what_it_brought_is_kept() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let repository = repository(dir);
+    commit(dir, "a", "a", "Add a");
+    run(dir, &["branch", "old"]);
+    run(dir, &["switch", "-q", "main"]);
+    commit(dir, "main", "1", "Move main on");
+    run(dir, &["switch", "-q", "feature"]);
+    run(dir, &["rebase", "-q", "main"]);
+    // A teammate added to the old version before it was rebased.
+    run(dir, &["switch", "-q", "old"]);
+    commit(dir, "y", "one\ntwo\n", "Add y");
+    run(dir, &["switch", "-q", "feature"]);
+    run(dir, &["merge", "-q", "--no-edit", "old"]);
+    commit(dir, "y", "one\nthree\n", "Change y");
+    let before = tree(dir);
+
+    let found = repository.duplicate_commits("main").unwrap();
+    assert_eq!(found.groups.len(), 1);
+    assert_eq!(found.fix, DuplicateFix::Rebuild);
+    repository.remove_duplicate_commits("main", &found).unwrap();
+    assert_eq!(tree(dir), before);
+    assert_eq!(
+        run(dir, &["log", "--format=%s", "main..HEAD"]),
+        "Change y\nAdd y\nAdd a"
+    );
+}

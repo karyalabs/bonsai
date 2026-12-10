@@ -68,6 +68,9 @@ impl DuplicatesDialog {
                     if error.is_none() {
                         this.removed = removing;
                     }
+                    // The old result is out of date: no Remove until
+                    // the branch is checked again.
+                    this.checked = None;
                     this.check(cx);
                 }
             }),

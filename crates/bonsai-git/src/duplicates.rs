@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::pick_onto::{Copied, CopyHints};
 use crate::{Error, Oid, Repository, Result};
 
 /// The most commits checked: a range longer than this isn't a branch.
@@ -52,9 +53,11 @@ pub struct Duplicates {
     pub fix: DuplicateFix,
     /// How many commits were checked.
     pub checked: usize,
-    /// The commits a rebuild replays, in order (the branch's own line
-    /// first, then what merges brought in), with their change's id.
-    picks: Vec<(Oid, Option<String>)>,
+    /// The commits a rebuild keeps, in the order they're replayed: each
+    /// change where it first appears, as its kept copy.
+    picks: Vec<Oid>,
+    /// How many copies a rebuild leaves out.
+    extra: usize,
 }
 
 const FIELD: char = '\u{1f}';
@@ -91,53 +94,54 @@ impl Repository {
         let commits = self.commits_by_oid(&range)?;
         let patch_ids = self.patch_ids(&range)?;
 
-        // The branch's own line first, then what merges brought in, each
-        // oldest first: the first copy of a change in this order stays.
-        let own: Vec<String> = run(&[
-            "rev-list",
-            "--reverse",
-            "--first-parent",
-            "--no-merges",
-            &range,
-        ])?
-        .stdout_lossy()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-        let own_set: HashSet<&str> = own.iter().map(String::as_str).collect();
-        let mut picks: Vec<Oid> = own.iter().map(|oid| Oid::new(oid.clone())).collect();
-        picks.extend(
-            commits
-                .iter()
-                .filter(|(oid, _)| !own_set.contains(oid.as_str()))
-                .map(|(oid, _)| oid.clone()),
-        );
-        let info: HashMap<&str, &CommitInfo> = commits
-            .iter()
-            .map(|(oid, info)| (oid.as_str(), info))
+        // Of each change's copies, the one on the branch's own line stays
+        // (the first if there are several), else the oldest.
+        let own: HashSet<String> = run(&["rev-list", "--first-parent", "--no-merges", &range])?
+            .stdout_lossy()
+            .lines()
+            .map(str::to_owned)
             .collect();
-
+        let mut keeper: HashMap<&str, &Oid> = HashMap::new();
+        for (oid, _) in &commits {
+            if let Some(patch) = patch_ids.get(oid.as_str()) {
+                let kept = keeper.entry(patch.as_str()).or_insert(oid);
+                if !own.contains(kept.as_str()) && own.contains(oid.as_str()) {
+                    *kept = oid;
+                }
+            }
+        }
+        // A rebuild replays in Git's order, each change where it first
+        // appears, as its kept copy.
+        let mut picks: Vec<Oid> = Vec::new();
+        let mut extra = 0;
+        let mut copies_of: HashMap<&str, Vec<DuplicateCopy>> = HashMap::new();
         let mut order: Vec<&str> = Vec::new();
-        let mut by_patch: HashMap<&str, Vec<DuplicateCopy>> = HashMap::new();
-        for oid in &picks {
+        for (oid, info) in &commits {
             let Some(patch) = patch_ids.get(oid.as_str()) else {
+                picks.push(oid.clone());
                 continue;
             };
-            let copies = by_patch.entry(patch.as_str()).or_default();
+            let copies = copies_of.entry(patch.as_str()).or_default();
             if copies.is_empty() {
                 order.push(patch.as_str());
+                picks.push(keeper[patch.as_str()].clone());
+            } else {
+                extra += 1;
             }
-            copies.push(DuplicateCopy {
+            let copy = DuplicateCopy {
                 oid: oid.clone(),
-                summary: info
-                    .get(oid.as_str())
-                    .map_or_default(|info| info.summary.clone()),
-            });
+                summary: info.summary.clone(),
+            };
+            if keeper[patch.as_str()] == oid {
+                copies.insert(0, copy);
+            } else {
+                copies.push(copy);
+            }
         }
         let mut groups: Vec<DuplicateGroup> = order
             .into_iter()
             .filter_map(|patch| {
-                let copies = by_patch.remove(patch)?;
+                let copies = copies_of.remove(patch)?;
                 (copies.len() > 1).then_some(DuplicateGroup { copies })
             })
             .collect();
@@ -194,13 +198,6 @@ impl Repository {
                     .sort_by_key(|copy| !kept.contains(copy.oid.as_str()));
             }
         }
-        let picks = picks
-            .into_iter()
-            .map(|oid| {
-                let patch = patch_ids.get(oid.as_str()).cloned();
-                (oid, patch)
-            })
-            .collect();
         Ok(Duplicates {
             head: Oid::new(head),
             base: Oid::new(base),
@@ -209,6 +206,7 @@ impl Repository {
             fix,
             checked: commits.len(),
             picks,
+            extra,
         })
     }
 
@@ -275,53 +273,39 @@ impl Repository {
                 "{why} Bonsai left the branch as it was."
             )))
         };
+        if found.extra == 0 {
+            return refuse("Every copy is still needed.");
+        }
         let mut tip = read(&["merge-base", found.base.as_str(), found.head.as_str()])?;
-        let mut kept: HashSet<&str> = HashSet::new();
-        let mut dropped = 0;
-        for (oid, patch) in &found.picks {
-            if let Some(patch) = patch
-                && !kept.insert(patch.as_str())
-            {
-                dropped += 1;
-                continue;
-            }
-            let parent = read(&["rev-parse", &format!("{oid}^")])?;
-            if parent == tip {
-                // Nothing before it changed: the commit stays as it is.
-                oid.as_str().clone_into(&mut tip);
-                continue;
-            }
-            let merged = git.run_unchecked(
-                &git.command([
-                    "merge-tree",
-                    "--write-tree",
-                    "--no-messages",
-                    &format!("--merge-base={parent}"),
-                    &tip,
-                    oid.as_str(),
-                ])
-                .cwd(self.root()),
+        // Commits up to the first one that moves stay as they are.
+        let mut rest = found.picks.iter().map(Oid::as_str);
+        let mut to_copy: Vec<String> = Vec::new();
+        for oid in rest.by_ref() {
+            let parent = git.run_unchecked(
+                &git.command(["rev-parse", "--verify", "--quiet", &format!("{oid}^1")])
+                    .cwd(self.root()),
             )?;
-            if !merged.status.success() {
+            if parent.status.success() && parent.stdout_lossy().trim() == tip {
+                oid.clone_into(&mut tip);
+            } else {
+                to_copy.push(oid.to_owned());
+                break;
+            }
+        }
+        to_copy.extend(rest.map(str::to_owned));
+        let hints = CopyHints {
+            root: "Bonsai can't rebuild a branch that starts from it.",
+            merge: "Bonsai can't rebuild a branch through it.",
+            keep_empty: true,
+        };
+        match self.copy_commits(&tip, &to_copy, hints)? {
+            Copied::Conflicts { .. } => {
                 return refuse("Rebuilding the branch without the copies runs into conflicts.");
             }
-            let new_tree = merged
-                .stdout_lossy()
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            if patch.is_some() && new_tree == tree(&tip)? {
-                return refuse(&format!(
-                    "Commit {} would end up changing nothing without the copies.",
-                    &oid.as_str()[..7]
-                ));
+            Copied::Done { skipped, .. } if skipped > 0 => {
+                return refuse("A commit that isn't a copy would end up changing nothing.");
             }
-            tip = self.copy_commit(oid.as_str(), &new_tree, &tip)?;
-        }
-        if dropped == 0 {
-            return refuse("Every copy is still needed.");
+            Copied::Done { tip: rebuilt, .. } => tip = rebuilt,
         }
         if tree(&tip)? != tree(found.head.as_str())? {
             return refuse(
@@ -331,33 +315,6 @@ impl Repository {
             );
         }
         Ok(tip)
-    }
-
-    /// A new commit with `tree` on `parent`, by the author and with the
-    /// message of `original`. Signed if the repository signs commits.
-    fn copy_commit(&self, original: &str, tree: &str, parent: &str) -> Result<String> {
-        let git = self.git();
-        let raw = git.run(
-            &git.command(["cat-file", "commit", original])
-                .cwd(self.root()),
-        )?;
-        let raw = raw.stdout_lossy();
-        let (headers, message) = raw.split_once("\n\n").unwrap_or((&raw, ""));
-        let author = headers
-            .lines()
-            .find_map(|line| line.strip_prefix("author "))
-            .ok_or_else(|| Error::Refused(format!("Commit {original} has no author.")))?;
-        let (name, rest) = author.split_once(" <").unwrap_or((author, ""));
-        let (email, date) = rest.split_once("> ").unwrap_or((rest, ""));
-        let out = git.run(
-            &git.command(["commit-tree", tree, "-p", parent, "-F", "-"])
-                .cwd(self.root())
-                .env("GIT_AUTHOR_NAME", name)
-                .env("GIT_AUTHOR_EMAIL", email)
-                .env("GIT_AUTHOR_DATE", date)
-                .stdin(message.as_bytes().to_vec()),
-        )?;
-        Ok(out.stdout_lossy().trim().to_owned())
     }
 
     fn duplicate_fix(
@@ -421,6 +378,11 @@ impl Repository {
                     });
                 }
             }
+        }
+        if git.version() < crate::merge_preview::REBASE_PREVIEW_SINCE {
+            return Ok(DuplicateFix::None(
+                "Removing these copies needs Git 2.40 or later.".to_owned(),
+            ));
         }
         Ok(DuplicateFix::Rebuild)
     }
