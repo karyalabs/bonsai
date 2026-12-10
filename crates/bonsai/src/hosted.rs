@@ -538,6 +538,9 @@ pub struct HostedView {
     /// Asks again about the selected pull request's merge after something
     /// here may have changed it; replaced, so a burst asks once.
     readiness_refresh: Option<Task<()>>,
+    /// The pull request whose failed ask about its merge was asked again
+    /// once by itself, as no read of its checks would: until an ask works.
+    readiness_retried: Option<u64>,
     /// The pull request whose failed checks are being started again.
     rerunning: Option<u64>,
     /// Each pull request's changed files, loaded when Files is first shown.
@@ -866,6 +869,7 @@ impl HostedView {
             checks_stale: std::collections::HashMap::new(),
             readiness: std::collections::HashMap::new(),
             readiness_refresh: None,
+            readiness_retried: None,
             sign_in_expired: false,
             list_stale: None,
             list_watch: watch::Watch::default(),

@@ -738,6 +738,9 @@ impl DiffPane {
                 CHECKS_POLL.saturating_sub(now.saturating_duration_since(*at))
             }
             Some((Checks::Failed(_), _)) if self.checks_retry.contains(&sha) => Duration::ZERO,
+            // Checks that couldn't be read again, all finished or not:
+            // the "Not updated" strip goes only with a read that works.
+            Some(_) if self.checks_unread.contains_key(&sha) => Duration::ZERO,
             Some(_) => return,
         };
         let first = forced || !self.checks.contains_key(&sha);
@@ -846,15 +849,25 @@ impl DiffPane {
                         }
                     }
                     cx.notify();
+                    let target = matches!(&this.target, Some(DiffTarget::Commit(oid)) if oid.as_str() == sha);
+                    // Started again by hand while this read was out: that
+                    // read is asked for now, however this one went.
+                    if target && this.checks_stale.contains(&sha) {
+                        if let Some(DiffTarget::Commit(oid)) = this.target.clone() {
+                            this.load_checks(&oid, cx);
+                        }
+                        return;
+                    }
                     if !watched {
                         return;
                     }
                     let unsettled = match this.checks.get(&sha) {
-                        Some((Checks::Loaded(checks), _)) => any_running(checks),
+                        Some((Checks::Loaded(checks), _)) => {
+                            any_running(checks) || this.checks_unread.contains_key(&sha)
+                        }
                         Some((Checks::Failed(_), _)) => true,
                         _ => false,
                     };
-                    let target = matches!(&this.target, Some(DiffTarget::Commit(oid)) if oid.as_str() == sha);
                     if again && unsettled && target {
                         let wait = this.checks_watch.wait(CHECKS_POLL);
                         this.poll_checks(sha, wait, cx);

@@ -37,6 +37,8 @@ pub(super) struct Host {
     failing: Mutex<Vec<Failing>>,
     /// Paths whose next answer waits until the test lets it through.
     held: Mutex<Vec<(&'static str, futures::channel::oneshot::Receiver<()>)>>,
+    /// `Link` headers answered with, by a part of the URL.
+    links: Mutex<Vec<(&'static str, String)>>,
     seen: Mutex<Vec<Seen>>,
 }
 
@@ -56,6 +58,7 @@ impl Host {
             routes: Mutex::new(routes),
             failing: Mutex::new(Vec::new()),
             held: Mutex::new(Vec::new()),
+            links: Mutex::new(Vec::new()),
             seen: Mutex::new(Vec::new()),
         })
     }
@@ -102,6 +105,12 @@ impl Host {
         let (send, receive) = futures::channel::oneshot::channel();
         self.held.lock().unwrap().push((path, receive));
         send
+    }
+
+    /// Answers each request whose URL contains `key` with a `Link`
+    /// header of `link`, as a list with more pages is.
+    pub(super) fn link(&self, key: &'static str, link: String) {
+        self.links.lock().unwrap().push((key, link));
     }
 
     /// Answers as it's set up to again.
@@ -177,9 +186,18 @@ impl HttpClient for Host {
                 body: br#"{"message":"Server Error"}"#.to_vec(),
             }
         } else {
+            let mut headers = vec![("ETag".to_owned(), etag)];
+            headers.extend(
+                self.links
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(key, _)| request.url.contains(key))
+                    .map(|(_, link)| ("Link".to_owned(), link.clone())),
+            );
             Response {
                 status: if not_modified { 304 } else { 200 },
-                headers: vec![("ETag".to_owned(), etag)],
+                headers,
                 body: if not_modified {
                     Vec::new()
                 } else {

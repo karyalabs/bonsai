@@ -111,6 +111,12 @@ impl Watch {
         again
     }
 
+    /// Whether the last read failed and reading again may work: no read
+    /// has worked since.
+    pub(crate) fn retrying(&self) -> bool {
+        self.not_before.is_some()
+    }
+
     /// What's left at `now`, by the app's clock, of the wait after a read
     /// that failed, while some is: a screen shown again reads once it's
     /// over, not at once.

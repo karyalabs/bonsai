@@ -515,7 +515,7 @@ fn a_limited_list_shown_again_waits_for_the_host(cx: &mut TestAppContext) {
     view.update(cx, crate::hosted::HostedView::reload);
     settle(cx);
     assert_eq!(list_reads(&asked(&host.take(), API)), 1);
-    assert!(view.read_with(cx, |view, _| view.error().is_some()));
+    assert!(view.read_with(cx, |view, _| view.list_stale().is_some()));
     // Another screen, and back a minute on: before, the list was read
     // at once, as the host had said not to.
     cx.dispatch_action(commands::ShowChanges);
@@ -527,7 +527,7 @@ fn a_limited_list_shown_again_waits_for_the_host(cx: &mut TestAppContext) {
     // Read once the ten minutes are over, and not before.
     assert_eq!(list_reads(&after(cx, &host, 500)), 0);
     assert_eq!(list_reads(&after(cx, &host, 50)), 1);
-    assert!(view.read_with(cx, |view, _| view.error().is_none()));
+    assert!(view.read_with(cx, |view, _| view.list_stale().is_none()));
 }
 
 #[gpui_kit::test]
@@ -679,20 +679,34 @@ fn a_limit_one_screen_ran_into_holds_the_others_back(cx: &mut TestAppContext) {
         ))
     );
     // Reload, a click, isn't sent either: it's answered at once, with
-    // the same words. The rows stay under them.
+    // the same words. The rows stay under them: before, the error page
+    // took their place, while the header still counted them.
     view.update(cx, crate::hosted::HostedView::reload);
     settle(cx);
     assert_eq!(asked(&host.take(), API), Vec::<String>::new());
+    let shown = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            (
+                view.items().len(),
+                view.error().map(ToString::to_string),
+                view.list_stale().map(str::to_owned),
+            )
+        })
+    };
     assert_eq!(
-        view.read_with(cx, |view, _| view.error().map(ToString::to_string)),
-        Some("GitHub is rate limiting requests. Try again in 9 minutes.".to_owned())
+        shown(cx),
+        (
+            2,
+            None,
+            Some("GitHub is rate limiting requests. Try again in 9 minutes.".to_owned())
+        )
     );
     // Nor is anything else for those ten minutes: 79 requests, before,
     // most of them this pull request's checks every 20 seconds.
     assert_eq!(requests(cx, &host, 25), 0);
     // Once they're over, the list is read by itself.
     assert_eq!(list_reads(&after(cx, &host, 21)), 1);
-    assert!(view.read_with(cx, |view, _| view.error().is_none()));
+    assert_eq!(shown(cx), (2, None, None));
 }
 
 #[gpui_kit::test]
@@ -921,6 +935,79 @@ fn a_commits_checks_that_could_not_be_read_are_read_again(cx: &mut TestAppContex
     assert_eq!(commit_polls(cx, &host, 3, 21), 3);
 }
 
+/// A failed check GitHub Actions can start again, `and` the checks
+/// before it.
+fn failed_check(and: &str) -> String {
+    format!(
+        r#"{{"total_count":1,"check_runs":[{and}{{"name":"macos","status":"completed","conclusion":"failure","html_url":"https://github.com/ada/engine/actions/runs/77/job/5"}}]}}"#
+    )
+}
+
+#[gpui_kit::test]
+fn finished_checks_that_could_not_be_read_again_are_read_again(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    host.set("/check-runs", failed_check(""));
+    let (workspace, cx, dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    let (diff, oid) = show_commit(&workspace, cx, &dir);
+    assert_eq!(commit_reads(&asked(&host.take(), API)), 1);
+    let unread = |cx: &mut VisualTestContext| {
+        diff.read_with(cx, |diff, _| {
+            diff.commit_checks_unread(&oid).map(str::to_owned)
+        })
+    };
+    // Every check is done: nothing is read again.
+    assert_eq!(commit_polls(cx, &host, 3, 21), 0);
+    // Started again, and the read after that fails. Before, nothing read
+    // them again, as none was running, and "Not updated" stayed for good.
+    diff.update(cx, |diff, cx| diff.rerun_failed_checks(&oid, cx));
+    settle(cx);
+    host.take();
+    host.fail("/check-runs", 1, 502, &[]);
+    assert_eq!(commit_reads(&after(cx, &host, 4)), 1);
+    assert_eq!(
+        unread(cx).as_deref(),
+        Some("github.com answered with HTTP 502.")
+    );
+    // Read again after twice the wait, and the strip goes; then nothing
+    // more, as all are done.
+    assert_eq!(commit_polls(cx, &host, 1, 21), 0);
+    assert_eq!(commit_polls(cx, &host, 1, 20), 1);
+    assert_eq!(unread(cx), None);
+    assert_eq!(commit_polls(cx, &host, 15, 21), 0);
+}
+
+#[gpui_kit::test]
+fn checks_started_again_during_a_read_are_read_after_it(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    host.set(
+        "/check-runs",
+        failed_check(
+            r#"{"name":"build","status":"in_progress","conclusion":null,"html_url":null},"#,
+        ),
+    );
+    let (workspace, cx, dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    let (diff, oid) = show_commit(&workspace, cx, &dir);
+    assert_eq!(commit_reads(&asked(&host.take(), API)), 1);
+    // Started again a second before the next read, which is slow to come
+    // back: the read for the rerun is due while it's out.
+    after(cx, &host, 19);
+    diff.update(cx, |diff, cx| diff.rerun_failed_checks(&oid, cx));
+    settle(cx);
+    host.take();
+    let slow = host.hold_once("/check-runs");
+    assert_eq!(commit_reads(&after(cx, &host, 1)), 1);
+    assert_eq!(commit_reads(&after(cx, &host, 3)), 0);
+    // Once it's in, the checks are read again at once. Before, that read
+    // was dropped, and they waited for the next one.
+    slow.send(()).unwrap();
+    settle(cx);
+    assert_eq!(commit_reads(&asked(&host.take(), API)), 1);
+    // And on, every 20 seconds, as one still runs.
+    assert_eq!(commit_polls(cx, &host, 3, 21), 3);
+}
+
 /// How many of `seen` ask GitHub's GraphQL about a pull request's merge.
 fn merge_asks(seen: &[String]) -> usize {
     seen.iter()
@@ -961,6 +1048,74 @@ fn a_pull_requests_merge_is_asked_about_when_its_checks_change(cx: &mut TestAppC
     ));
     // Nothing runs: nothing more is read.
     assert_eq!(requests(cx, &host, 15), 0);
+}
+
+/// Opens Pull Requests on [`REMOTE`] with `host` answering, its first
+/// ask about the first pull request's merge failing.
+fn open_list_failing_its_merge_ask<'a>(
+    cx: &'a mut TestAppContext,
+    host: &std::sync::Arc<Host>,
+) -> (
+    gpui_kit::Entity<crate::hosted::HostedView>,
+    &'a mut VisualTestContext,
+    tempfile::TempDir,
+) {
+    let (workspace, cx, dir, _) = open_repository(cx, REMOTE, false, host);
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    host.take();
+    host.fail("/graphql", 1, 502, &[]);
+    cx.dispatch_action(commands::ShowPullRequests);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+    let seen = asked(&host.take(), API);
+    assert_eq!(merge_asks(&seen), 1, "{seen:?}");
+    (view, cx, dir)
+}
+
+#[gpui_kit::test]
+fn a_merge_ask_that_failed_is_asked_with_the_next_checks(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    let (_view, cx, _dir) = open_list_failing_its_merge_ask(cx, &host);
+    // Its check runs: the next read asks about the merge again. Before,
+    // the failed ask counted, and the next was five minutes on.
+    let seen = after(cx, &host, 21);
+    assert_eq!((check_reads(&seen), merge_asks(&seen)), (1, 1), "{seen:?}");
+    // Then every five minutes, as ever.
+    let asks: usize = (0..13).map(|_| merge_asks(&after(cx, &host, 21))).sum();
+    assert_eq!(asks, 0);
+}
+
+#[gpui_kit::test]
+fn a_merge_ask_that_failed_with_its_checks_done_is_asked_again(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    host.set(
+        "/check-runs",
+        r#"{"total_count":1,"check_runs":[{"name":"build","status":"completed","conclusion":"success","html_url":null}]}"#
+            .to_owned(),
+    );
+    let (_view, cx, _dir) = open_list_failing_its_merge_ask(cx, &host);
+    // No read of the checks will ask again: it's asked once more by
+    // itself after twice their wait. Before, the merge box stayed as the
+    // failed ask left it.
+    assert_eq!(merge_asks(&after(cx, &host, 39)), 0);
+    assert_eq!(merge_asks(&after(cx, &host, 2)), 1);
+    // Once is all.
+    assert_eq!(requests(cx, &host, 30), 0);
+}
+
+#[gpui_kit::test]
+fn a_merge_ask_that_failed_again_is_not_asked_on_and_on(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    host.set(
+        "/check-runs",
+        r#"{"total_count":1,"check_runs":[{"name":"build","status":"completed","conclusion":"success","html_url":null}]}"#
+            .to_owned(),
+    );
+    let (_view, cx, _dir) = open_list_failing_its_merge_ask(cx, &host);
+    host.fail("/graphql", 1, 502, &[]);
+    assert_eq!(merge_asks(&after(cx, &host, 41)), 1);
+    assert_eq!(requests(cx, &host, 30), 0);
 }
 
 #[gpui_kit::test]
@@ -1058,6 +1213,118 @@ fn a_list_that_could_not_be_read_again_says_so_and_is_read_again(cx: &mut TestAp
     settle(cx);
     assert_eq!(list_reads(&asked(&host.take(), API)), 1);
     assert_eq!(shown(cx), (2, None, None));
+}
+
+#[gpui_kit::test]
+fn a_reload_that_fails_keeps_the_rows_but_not_an_expired_sign_in(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    let (view, cx, _dir, _) = open_list(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    after(cx, &host, 5);
+    let shown = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            (
+                view.items().len(),
+                view.error().map(ToString::to_string),
+                view.list_stale().map(str::to_owned),
+            )
+        })
+    };
+    // The host is down: the rows stay, under why they weren't updated.
+    // Before, the error page took their place.
+    host.fail("/pulls", 1, 502, &[]);
+    view.update(cx, crate::hosted::HostedView::reload);
+    settle(cx);
+    assert_eq!(list_reads(&asked(&host.take(), API)), 1);
+    assert_eq!(
+        shown(cx),
+        (
+            2,
+            None,
+            Some("github.com answered with HTTP 502.".to_owned())
+        )
+    );
+    // Read again by itself after 40 seconds, and the line goes.
+    assert_eq!(list_reads(&after(cx, &host, 41)), 1);
+    assert_eq!(shown(cx), (2, None, None));
+    // A sign-in that expired is said in their place, with Sign In Again.
+    host.fail("/pulls", 1, 401, &[]);
+    view.update(cx, crate::hosted::HostedView::reload);
+    settle(cx);
+    assert!(shown(cx).1.is_some());
+    assert!(view.read_with(cx, |view, _| view.sign_in_expired()));
+}
+
+#[gpui_kit::test]
+fn a_list_read_again_by_itself_keeps_its_error_until_the_answer(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    host.link(
+        "/pulls?state=open",
+        format!("<{API}/pulls/page2>; rel=\"next\""),
+    );
+    let (view, cx, _dir, _) = open_list(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    after(cx, &host, 5);
+    let shown = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            (
+                view.items().len(),
+                view.error().map(ToString::to_string),
+                view.list_stale().map(str::to_owned),
+            )
+        })
+    };
+    // The next page fails: the error is said, rows and all.
+    host.fail("/pulls/page2", 1, 502, &[]);
+    view.update(cx, crate::hosted::HostedView::load_more);
+    settle(cx);
+    host.take();
+    let failed = Some("github.com answered with HTTP 502.".to_owned());
+    assert_eq!(shown(cx), (2, failed.clone(), None));
+    // Read again by itself, slowly: the error stays while it's out.
+    // Before, it went at once, the rows showed, and back it came.
+    let slow = host.hold_once("/pulls");
+    assert_eq!(list_reads(&after(cx, &host, 41)), 1);
+    assert_eq!(shown(cx), (2, failed, None));
+    slow.send(()).unwrap();
+    settle(cx);
+    assert_eq!(shown(cx), (2, None, None));
+}
+
+#[gpui_kit::test]
+fn a_list_read_again_during_a_later_page_is_still_read_again(cx: &mut TestAppContext) {
+    let host = pulls_host();
+    let (view, cx, _dir, _) = open_list(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    after(cx, &host, 5);
+    let stale = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.list_stale().map(str::to_owned))
+    };
+    // Back at the window, the list can't be read again: it's to be read
+    // again in 40 seconds.
+    host.fail("/pulls", 1, 502, &[]);
+    let later = std::time::Instant::now() + Duration::from_secs(61);
+    view.update(cx, |view, cx| view.window_activated_at(later, cx));
+    settle(cx);
+    assert_eq!(list_reads(&asked(&host.take(), API)), 1);
+    assert!(stale(cx).is_some());
+    // A next page is asked for, and is slow: still out as the 40
+    // seconds are over.
+    after(cx, &host, 30);
+    let slow = host.hold_once("/pulls/page2");
+    view.update(cx, |view, cx| {
+        view.set_next_page(format!("{API}/pulls/page2"));
+        view.load_more(cx);
+    });
+    assert_eq!(list_reads(&after(cx, &host, 11)), 0);
+    slow.send(()).unwrap();
+    settle(cx);
+    host.take();
+    // The list is still read again, and the line goes. Before, the wait
+    // was dropped as the page was out, and the line stayed for good.
+    let reads: usize = (0..4).map(|_| list_reads(&after(cx, &host, 21))).sum();
+    assert_eq!(reads, 1);
+    assert_eq!(stale(cx), None);
 }
 
 #[gpui_kit::test]

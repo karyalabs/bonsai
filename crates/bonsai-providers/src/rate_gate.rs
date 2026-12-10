@@ -46,6 +46,10 @@ struct Hold {
     /// What it limits, where the host said; everything otherwise.
     resource: Option<String>,
     until: Instant,
+    /// The same deadline on the wall clock, in seconds since the epoch:
+    /// an [`Instant`] stands still while the machine sleeps, the host's
+    /// wait doesn't, so the hold ends at whichever comes first.
+    until_wall: u64,
 }
 
 /// An [`HttpClient`] that holds requests back while their host limits
@@ -53,6 +57,8 @@ struct Hold {
 pub struct RateGate<C> {
     inner: C,
     now: Box<dyn Fn() -> Instant + Send + Sync>,
+    /// The wall clock, in seconds since the epoch.
+    wall: Box<dyn Fn() -> u64 + Send + Sync>,
     holds: Mutex<Vec<Hold>>,
 }
 
@@ -63,9 +69,21 @@ impl<C: HttpClient> RateGate<C> {
 
     /// Reads the time from `now`, for a test that moves it by hand.
     pub fn with_clock(inner: C, now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self::with_clocks(inner, now, crate::token::now)
+    }
+
+    /// Reads the time from `now` and the wall clock, in seconds since the
+    /// epoch, from `wall`: for a test that moves them apart, as a sleep
+    /// does.
+    pub fn with_clocks(
+        inner: C,
+        now: impl Fn() -> Instant + Send + Sync + 'static,
+        wall: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Self {
         Self {
             inner,
             now: Box::new(now),
+            wall: Box::new(wall),
             holds: Mutex::new(Vec::new()),
         }
     }
@@ -84,23 +102,31 @@ impl<C: HttpClient> RateGate<C> {
 
     fn left(&self, who: &Who, resource: &str) -> Option<Duration> {
         let now = (self.now)();
+        let wall = (self.wall)();
         let mut holds = self.lock();
-        holds.retain(|hold| hold.until > now);
+        holds.retain(|hold| hold.until > now && hold.until_wall > wall);
         holds
             .iter()
             .filter(|hold| {
                 hold.who == *who && hold.resource.as_deref().is_none_or(|held| held == resource)
             })
-            .map(|hold| hold.until.saturating_duration_since(now))
+            .map(|hold| {
+                hold.until
+                    .saturating_duration_since(now)
+                    .min(Duration::from_secs(hold.until_wall - wall))
+            })
             .max()
     }
 
     /// Remembers the wait `response` gave, if it limits requests.
     fn learn(&self, who: Who, response: &Response) {
-        let Some(wait) = wait(response, crate::token::now()) else {
+        let wall = (self.wall)();
+        let Some(wait) = wait(response, wall) else {
             return;
         };
         let until = (self.now)() + wait;
+        // Whole seconds, as the wait is.
+        let until_wall = wall + wait.as_secs();
         let resource = response
             .header("x-ratelimit-resource")
             .map(|resource| resource.trim().to_ascii_lowercase())
@@ -110,11 +136,15 @@ impl<C: HttpClient> RateGate<C> {
             .iter_mut()
             .find(|hold| hold.who == who && hold.resource == resource)
         {
-            Some(hold) => hold.until = hold.until.max(until),
+            Some(hold) => {
+                hold.until = hold.until.max(until);
+                hold.until_wall = hold.until_wall.max(until_wall);
+            }
             None => holds.push(Hold {
                 who,
                 resource,
                 until,
+                until_wall,
             }),
         }
     }
@@ -539,6 +569,36 @@ mod tests {
         assert_eq!(wait(503, &[("Retry-After", "30")]), None);
         // Never more than an hour, whatever the clocks say.
         assert_eq!(wait(429, &[("Retry-After", "999999")]), Some(3_600));
+    }
+
+    #[test]
+    fn a_wait_that_passed_while_the_machine_slept_is_over() {
+        let host = Host::new();
+        let start = Instant::now();
+        // The monotonic clock stands still through a sleep; the wall
+        // clock doesn't.
+        let wall = Arc::new(AtomicU64::new(1_000_000));
+        let clock = wall.clone();
+        let gate = RateGate::with_clocks(
+            host.clone(),
+            move || start,
+            move || clock.load(Ordering::SeqCst),
+        );
+        host.limit("/pulls", answer(429, &[("Retry-After", "600")]));
+        let pulls = || get("https://gitlab.com/api/v4/pulls", "t");
+        assert_eq!(status(&gate, pulls()).0, 429);
+        host.recover();
+        assert_eq!(gate.held(&pulls()), Some(Duration::from_secs(600)));
+        // Asleep for 400 seconds: what's left is what the host has left.
+        wall.store(1_000_400, Ordering::SeqCst);
+        assert_eq!(gate.held(&pulls()), Some(Duration::from_secs(200)));
+        // Asleep past the host's wait: the hold is over, though the
+        // monotonic clock hasn't moved.
+        wall.store(1_000_600, Ordering::SeqCst);
+        assert_eq!(gate.held(&pulls()), None);
+        host.sent();
+        assert_eq!(status(&gate, pulls()), (200, None));
+        assert_eq!(host.sent(), 1);
     }
 
     #[test]

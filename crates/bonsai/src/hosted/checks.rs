@@ -12,7 +12,7 @@ use crate::ui::theme::UiTheme;
 use super::{HostedView, fresh, watch::epoch_now};
 
 /// How often running checks are read again.
-const CHECKS_POLL: Duration = Duration::from_secs(20);
+pub(super) const CHECKS_POLL: Duration = Duration::from_secs(20);
 
 /// How often a pull request's merge is asked about while its checks run
 /// and none of them has changed: a review or a moved base can change it
@@ -148,7 +148,7 @@ impl HostedView {
 
     /// Whether some of the checks shown for pull request `number` are
     /// still running.
-    fn checks_running(&self, number: u64) -> bool {
+    pub(super) fn checks_running(&self, number: u64) -> bool {
         matches!(self.checks.get(&number), Some(Checks::Loaded(checks))
             if checks.iter().any(|c| c.state == CheckState::Pending))
     }

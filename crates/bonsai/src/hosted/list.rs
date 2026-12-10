@@ -217,10 +217,12 @@ impl HostedView {
     }
 
     /// Reads the list again, and the shown item's conversation, files and
-    /// commits with it, keeping what shows until the answers are in.
+    /// commits with it, keeping what shows until the answers are in. Rows
+    /// listed stay should it fail, under a line that says why, as when
+    /// the list is read again by itself.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.forget_code_owners();
-        self.refresh(false, cx);
+        self.refresh(true, cx);
     }
 
     /// Has `CODEOWNERS` read again when files next load.
@@ -312,7 +314,8 @@ impl HostedView {
 
     /// Reads a page of the list. The first page `replace`s the rows listed,
     /// once it's in; `quiet` keeps them, rather than an error, should it
-    /// fail.
+    /// fail, and keeps what shows meanwhile, an error included, until the
+    /// answer is in.
     pub(super) fn fetch_page(
         &mut self,
         cursor: Option<String>,
@@ -323,10 +326,14 @@ impl HostedView {
         let first = cursor.is_none();
         self.generation += 1;
         let generation = self.generation;
-        self.error = None;
-        self.sign_in_expired = false;
+        if !quiet {
+            self.error = None;
+            self.sign_in_expired = false;
+        }
         let Availability::Ready(target) = self.availability.clone() else {
             self.loading = false;
+            self.error = None;
+            self.sign_in_expired = false;
             cx.notify();
             return;
         };
@@ -346,6 +353,7 @@ impl HostedView {
             None if crate::http::replaying() => Secret::new(""),
             None => {
                 self.loading = false;
+                self.list_stale = None;
                 self.error = Some("This account has no token. Sign in again in Accounts.".into());
                 self.sign_in_expired = true;
                 cx.notify();
@@ -393,8 +401,17 @@ impl HostedView {
             cx.background_executor().timer(after).await;
             let _ = this.update(cx, |this, cx| {
                 this.list_retry = None;
+                if !this.shown {
+                    return;
+                }
+                // A read is out, such as a later page: waits for it, as
+                // it may say nothing of the first.
+                if this.loading {
+                    this.retry_list(after, cx);
+                    return;
+                }
                 // Long behind other windows: read as it comes back.
-                if this.shown && !this.loading && this.list_watch.due(after) {
+                if this.list_watch.due(after) {
                     this.read_unread_list(cx);
                 }
             });
@@ -402,14 +419,22 @@ impl HostedView {
     }
 
     /// Reads a list that couldn't be read, or couldn't be read again, now:
-    /// keeping the rows shown, with why they weren't updated, should it
-    /// fail again.
+    /// keeping what shows (the rows, or why there are none) until the
+    /// answer is in, and the rows, with why they weren't updated, should
+    /// it fail again.
     pub(super) fn read_unread_list(&mut self, cx: &mut Context<Self>) {
-        if self.error.is_some() {
-            self.refresh(false, cx);
-        } else if self.list_stale.is_some() {
+        if self.error.is_some() || self.list_stale.is_some() {
             self.refresh(true, cx);
         }
+    }
+
+    /// Has the list's next page be `next`, as though the first page read
+    /// had said so: for a test that reads a later page while the first
+    /// couldn't be read again, which reading the first page again
+    /// otherwise rules out.
+    #[cfg(test)]
+    pub(crate) fn set_next_page(&mut self, next: String) {
+        self.next = Some(next);
     }
 
     /// Why the rows listed couldn't be read again, when they couldn't:
@@ -487,6 +512,10 @@ impl HostedView {
             // Said again below, if this read failed quietly too.
             self.list_stale = None;
         }
+        // What was kept while this was read is said again below, if it
+        // still holds.
+        self.error = None;
+        self.sign_in_expired = false;
         match result {
             Ok((items, next)) => {
                 // A later page, or a newer first one, holds the item kept
@@ -541,7 +570,13 @@ impl HostedView {
                 self.error = Some(error.to_string().into());
             }
         }
-        if again && self.shown && (self.error.is_some() || self.list_stale.is_some()) {
+        // A later page in while the first's wait was lost: the line over
+        // the rows mustn't stay for good.
+        let lost = later
+            && self.list_stale.is_some()
+            && self.list_retry.is_none()
+            && self.list_watch.retrying();
+        if (again || lost) && self.shown && (self.error.is_some() || self.list_stale.is_some()) {
             let wait = self.list_watch.wait(LIST_RETRY);
             self.retry_list(wait, cx);
         }
