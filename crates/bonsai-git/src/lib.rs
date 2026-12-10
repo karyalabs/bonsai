@@ -115,7 +115,7 @@ pub use codeowners::{CODEOWNERS_PATHS, CodeOwners};
 pub use commit::{CommitOptions, Signing};
 pub use commit_tests::{
     MOST_COMMITS, TEST_WORKTREE_PREFIX, TEST_WORKTREE_REASON, TestCommit, TestEvent, TestOptions,
-    TestOutcome, TestRange, TestResult, plain_text,
+    TestOutcome, TestRange, TestResult, plain_text, without_shell_noise,
 };
 pub use compare::Comparison;
 pub use config_list::{ConfigEntry, ConfigScope, NewSettingScope};
@@ -226,7 +226,8 @@ pub use repo_settings::{ConfigValue, Hook, RepoSettings, RepoSettingsEdit, Signi
 pub use repository::Repository;
 pub use rerere_learn::{LEARN_FROM_MERGES, LearnProgress, LearnedResolutions};
 pub use runner::{
-    ASKPASS_MODE_ENV, CancelToken, CommandLog, CommandRecord, Git, GitCommand, Output, OutputStream,
+    ASKPASS_MODE_ENV, CancelToken, CommandLog, CommandRecord, Git, GitCommand, Output,
+    OutputStream, kill_group, shell_process_group,
 };
 pub use scaffold::{IgnoreTemplate, License, NewRepository, is_empty_or_missing};
 pub use series::{CoverLetter, PreviousSeries, SeriesOptions, SeriesPlan};

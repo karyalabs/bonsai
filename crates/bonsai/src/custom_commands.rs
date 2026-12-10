@@ -79,6 +79,84 @@ pub(crate) fn shell() -> (std::ffi::OsString, &'static [&'static str]) {
 /// When the shell can't start, or the command fails: the error names it
 /// and ends with the last lines of its output.
 pub fn run(command: &CustomCommand, subject: &CommandSubject, root: &Path) -> Result<(), String> {
+    let mut env: Vec<(&str, String)> = Vec::new();
+    match subject {
+        CommandSubject::Repository => {}
+        CommandSubject::Commit(oid) => env.push(("BONSAI_COMMIT", oid.clone())),
+        CommandSubject::Branch(name) => env.push(("BONSAI_BRANCH", name.clone())),
+        CommandSubject::File(path) => {
+            // A name like -rf would read as an option to most tools.
+            let path = if path.starts_with('-') {
+                format!("./{path}")
+            } else {
+                path.clone()
+            };
+            env.push(("BONSAI_FILE", path));
+        }
+    }
+    let ran = capture(
+        &command.name,
+        &command.command,
+        &env,
+        root,
+        OUTPUT_BYTES,
+        None,
+    )?;
+    if ran.success {
+        return Ok(());
+    }
+    let lines: Vec<&str> = ran
+        .output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(OUTPUT_LINES)..].join("\n");
+    let status = ran.status_words();
+    Err(if tail.is_empty() {
+        format!("\u{201c}{}\u{201d} {status}.", command.name)
+    } else {
+        format!("\u{201c}{}\u{201d} {status}.\n\n{tail}", command.name)
+    })
+}
+
+/// What a shell command did, from [`capture`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Captured {
+    pub success: bool,
+    /// Its exit code; `None` when it was stopped by a signal.
+    pub code: Option<i32>,
+    /// The end of what it printed, both streams in order.
+    pub output: String,
+    /// Whether it printed more than `output` holds.
+    pub truncated: bool,
+}
+
+impl Captured {
+    /// `exited with 3`, or `was stopped`.
+    #[must_use]
+    pub fn status_words(&self) -> String {
+        self.code.map_or_else(
+            || "was stopped".to_owned(),
+            |code| format!("exited with {code}"),
+        )
+    }
+}
+
+/// Runs `text` with the person's shell (see [`shell`]) in `root`, with
+/// `env` added and the folder in `$BONSAI_REPOSITORY`, keeping the last
+/// `limit` bytes of its output. `name` names it in errors. A `cancel`
+/// stops it and everything it started.
+///
+/// # Errors
+/// When the shell can't start, or it was cancelled.
+pub fn capture(
+    name: &str,
+    text: &str,
+    env: &[(&str, String)],
+    root: &Path,
+    limit: u64,
+    cancel: Option<&bonsai_git::CancelToken>,
+) -> Result<Captured, String> {
     let (shell, flags) = shell();
     // Output goes to a file rather than a pipe: a child the command leaves
     // running would hold a pipe open, and reading it would wait for that.
@@ -89,22 +167,14 @@ pub fn run(command: &CustomCommand, subject: &CommandSubject, root: &Path) -> Re
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())
     ));
-    let log = std::fs::File::create(&log_path).map_err(|error| {
-        format!(
-            "Bonsai couldn't run \u{201c}{}\u{201d}: {error}",
-            command.name
-        )
-    })?;
-    let log_err = log.try_clone().map_err(|error| {
-        format!(
-            "Bonsai couldn't run \u{201c}{}\u{201d}: {error}",
-            command.name
-        )
-    })?;
+    let failed =
+        |error: std::io::Error| format!("Bonsai couldn't run \u{201c}{name}\u{201d}: {error}");
+    let log = std::fs::File::create(&log_path).map_err(failed)?;
+    let log_err = log.try_clone().map_err(failed)?;
     let mut process = std::process::Command::new(&shell);
     process
         .args(flags)
-        .arg(&command.command)
+        .arg(text)
         .current_dir(root)
         .env("BONSAI_REPOSITORY", root)
         .stdin(std::process::Stdio::null())
@@ -125,64 +195,73 @@ pub fn run(command: &CustomCommand, subject: &CommandSubject, root: &Path) -> Re
     ] {
         process.env_remove(name);
     }
-    match subject {
-        CommandSubject::Repository => {}
-        CommandSubject::Commit(oid) => {
-            process.env("BONSAI_COMMIT", oid);
-        }
-        CommandSubject::Branch(name) => {
-            process.env("BONSAI_BRANCH", name);
-        }
-        CommandSubject::File(path) => {
-            // A name like -rf would read as an option to most tools.
-            let path = if path.starts_with('-') {
-                format!("./{path}")
-            } else {
-                path.clone()
-            };
-            process.env("BONSAI_FILE", path);
-        }
+    for (key, value) in env {
+        process.env(key, value);
     }
-    let status = process.status();
-    let text = read_tail(&log_path);
+    // Its own process group, so a cancel stops what it started too.
+    bonsai_git::shell_process_group(&mut process);
+    let status = process.spawn().and_then(|mut child| {
+        loop {
+            if cancel.is_some_and(bonsai_git::CancelToken::is_cancelled) {
+                bonsai_git::kill_group(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "stopped",
+                ));
+            }
+            match child.try_wait()? {
+                Some(status) => return Ok(status),
+                None => std::thread::sleep(std::time::Duration::from_millis(40)),
+            }
+        }
+    });
+    let (output, truncated) = read_tail(&log_path, limit);
+    let output = bonsai_git::plain_text(bonsai_git::without_shell_noise(&output));
     let _ = std::fs::remove_file(&log_path);
+    if status
+        .as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+    {
+        return Err(format!("Stopped \u{201c}{name}\u{201d}."));
+    }
     let status = status.map_err(|error| {
         format!(
-            "Bonsai couldn't start {} to run \u{201c}{}\u{201d}: {error}",
+            "Bonsai couldn't start {} to run \u{201c}{name}\u{201d}: {error}",
             Path::new(&shell).display(),
-            command.name
         )
     })?;
-    if status.success() {
-        return Ok(());
-    }
-    let lines: Vec<&str> = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    let tail = lines[lines.len().saturating_sub(OUTPUT_LINES)..].join("\n");
-    let status = status.code().map_or_else(
-        || "was stopped".to_owned(),
-        |code| format!("exited with {code}"),
-    );
-    Err(if tail.is_empty() {
-        format!("\u{201c}{}\u{201d} {status}.", command.name)
-    } else {
-        format!("\u{201c}{}\u{201d} {status}.\n\n{tail}", command.name)
+    Ok(Captured {
+        success: status.success(),
+        code: status.code(),
+        output,
+        truncated,
     })
 }
 
-/// The last [`OUTPUT_BYTES`] of the file at `path`.
-fn read_tail(path: &Path) -> String {
+/// The last `limit` bytes of the file at `path`, from a line start, and
+/// whether that's less than all of it.
+fn read_tail(path: &Path, limit: u64) -> (String, bool) {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else {
-        return String::new();
+        return (String::new(), false);
     };
     let length = file.metadata().map_or(0, |m| m.len());
-    let _ = file.seek(SeekFrom::Start(length.saturating_sub(OUTPUT_BYTES)));
+    let start = length.saturating_sub(limit);
+    let _ = file.seek(SeekFrom::Start(start));
     let mut bytes = Vec::new();
     let _ = file.read_to_end(&mut bytes);
-    String::from_utf8_lossy(&bytes).into_owned()
+    let text = String::from_utf8_lossy(&bytes);
+    if start == 0 {
+        return (text.into_owned(), false);
+    }
+    // The first line was cut, maybe mid-character; one long line keeps
+    // what's left of it.
+    let rest = text
+        .split_once('\n')
+        .map_or_else(|| text.trim_start_matches('\u{fffd}'), |(_, rest)| rest);
+    (rest.to_owned(), true)
 }
 
 /// Runs `command` on `subject` in `model`'s repository, beside its

@@ -7521,6 +7521,7 @@ mod tests {
             remote_heads: std::collections::BTreeMap::new(),
             hidden: hidden.iter().map(|r| (*r).to_owned()).collect(),
             skipped: Vec::new(),
+            aliases: std::collections::BTreeMap::new(),
         }
     }
 

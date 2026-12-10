@@ -1480,6 +1480,7 @@ mod tests {
             remote_heads: std::collections::BTreeMap::new(),
             hidden: Vec::new(),
             skipped: Vec::new(),
+            aliases: std::collections::BTreeMap::new(),
         }
     }
 
