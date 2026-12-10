@@ -17,6 +17,7 @@ mod export_rules;
 pub(crate) mod fetch_all;
 mod file_picker;
 mod git_flow;
+mod hook_doctor;
 pub mod learn_resolutions;
 mod local_history;
 mod lost_files;
@@ -51,6 +52,7 @@ use gpui_kit::{
     PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled,
     StyledImage as _, Subscription, Task, Window, div, img, prelude::FluentBuilder as _, px,
 };
+pub use hook_doctor::{HookDoctorDialog, HookDoctorEvent};
 pub use learn_resolutions::{LearnResolutionsDialog, LearnResolutionsEvent};
 pub use local_history::{LocalHistoryDialog, LocalHistoryEvent};
 pub use lost_files::{LostFilesDialog, LostFilesEvent, matches_lost_filter, suggested_name};
@@ -249,6 +251,8 @@ pub struct Workspace {
     /// definition)`.
     palette_aliases: Vec<(String, String)>,
     run_alias_handle: DialogHandle,
+    hook_doctor_handle: DialogHandle,
+    hook_doctor: Option<(Entity<HookDoctorDialog>, Subscription)>,
     run_alias: Option<(Entity<RunAliasDialog>, Subscription)>,
     clone_handle: DialogHandle,
     clone: Option<Entity<CloneDialog>>,
@@ -424,6 +428,19 @@ impl Workspace {
         let git = Git::locate(crate::settings::get(cx).git_path.as_deref())
             .map(crate::askpass::configure)
             .map_err(|error| SharedString::from(error.to_string()));
+        // Reading the shell's PATH runs its startup files: in the
+        // background, and Git picks it up once it's read.
+        if let Ok(git) = &git
+            && crate::settings::get(cx).git_uses_shell_path
+        {
+            let git = git.clone();
+            cx.background_spawn(async move {
+                if let Some(path) = crate::custom_commands::shell_path() {
+                    git.use_path(Some(path));
+                }
+            })
+            .detach();
+        }
         let mut this = Self {
             git,
             tabs: Vec::new(),
@@ -439,6 +456,8 @@ impl Workspace {
             palette_hidden: Vec::new(),
             palette_aliases: Vec::new(),
             run_alias_handle: DialogHandle::new(false),
+            hook_doctor_handle: DialogHandle::new(false),
+            hook_doctor: None,
             run_alias: None,
             clone_handle: DialogHandle::new(false),
             clone: None,
@@ -2900,6 +2919,71 @@ impl Workspace {
         .on_cancel(move |_, _, cx| {
             let _ = this.update(cx, |workspace, cx| {
                 workspace.test_commits = None;
+                cx.notify();
+            });
+            true
+        })
+    }
+
+    /// Opens Check Hooks for the active repository.
+    pub fn show_hook_doctor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| HookDoctorDialog::new(model, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &HookDoctorEvent, window, cx| match event {
+                HookDoctorEvent::Done => {
+                    this.hook_doctor_handle.close(window, cx);
+                    this.hook_doctor = None;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }
+            },
+        );
+        self.hook_doctor = Some((dialog, events));
+        self.hook_doctor_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn hook_doctor_dialog(&self) -> Option<&Entity<HookDoctorDialog>> {
+        self.hook_doctor.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_check_hooks(
+        &mut self,
+        _: &commands::CheckHooks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_hook_doctor(window, cx);
+    }
+
+    fn render_hook_doctor(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.hook-doctor.popup", "Check Hooks", cx)
+            .max_w(px(620.))
+            .when_some(
+                self.hook_doctor.as_ref().map(|(dialog, _)| dialog.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.hook-doctor",
+            &self.hook_doctor_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.hook_doctor = None;
                 cx.notify();
             });
             true
@@ -8008,6 +8092,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_only_here))
             .on_action(cx.listener(Self::on_branch_versions))
             .on_action(cx.listener(Self::on_since_last_look))
+            .on_action(cx.listener(Self::on_check_hooks))
             .on_action(cx.listener(Self::on_optimize))
             .on_action(cx.listener(Self::on_check))
             .on_action(cx.listener(Self::on_git_flow))
@@ -8103,6 +8188,7 @@ impl Render for Workspace {
             .child(self.render_test_commits(window, cx))
             .child(self.render_duplicates(window, cx))
             .child(self.render_run_alias(window, cx))
+            .child(self.render_hook_doctor(window, cx))
             .child(self.render_only_here(window, cx))
             .child(self.render_branch_versions(window, cx))
             .child(self.render_optimize(window, cx))

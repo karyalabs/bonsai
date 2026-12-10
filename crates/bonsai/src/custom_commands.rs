@@ -240,6 +240,34 @@ pub fn capture(
     })
 }
 
+/// The `PATH` the person's login shell sets up (with nvm, pyenv, Homebrew
+/// and so on), read by running it; `None` when it can't be read.
+#[must_use]
+pub fn shell_path() -> Option<std::ffi::OsString> {
+    // Markers, since startup files can print things of their own.
+    let text = "printf '__BONSAI_PATH__%s__BONSAI_END__' \"$PATH\"";
+    let ran = capture("PATH", text, &[], &std::env::temp_dir(), 64 * 1024, None).ok()?;
+    let (_, rest) = ran.output.split_once("__BONSAI_PATH__")?;
+    let (path, _) = rest.split_once("__BONSAI_END__")?;
+    (ran.success && !path.trim().is_empty()).then(|| path.into())
+}
+
+/// The folders in `wanted` that `have` lacks, in `wanted`'s order.
+#[must_use]
+pub fn missing_folders(
+    have: &std::ffi::OsStr,
+    wanted: &std::ffi::OsStr,
+) -> Vec<std::path::PathBuf> {
+    let have: Vec<_> = std::env::split_paths(have).collect();
+    let mut missing: Vec<std::path::PathBuf> = Vec::new();
+    for folder in std::env::split_paths(wanted) {
+        if !folder.as_os_str().is_empty() && !have.contains(&folder) && !missing.contains(&folder) {
+            missing.push(folder);
+        }
+    }
+    missing
+}
+
 /// The last `limit` bytes of the file at `path`, from a line start, and
 /// whether that's less than all of it.
 fn read_tail(path: &Path, limit: u64) -> (String, bool) {

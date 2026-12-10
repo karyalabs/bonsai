@@ -565,6 +565,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.find-duplicates",
         "repository.branch-versions",
         "repository.since-last-look",
+        "repository.check-hooks",
         "repository.optimize",
         "repository.check",
         "repository.git-flow",
@@ -8839,4 +8840,61 @@ fn runs_a_git_alias_from_the_palette_and_shows_its_output(cx: &mut TestAppContex
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
     let failed = dialog.read_with(cx, |dialog, _| dialog.failed().map(str::to_owned));
     assert_eq!(failed.as_deref(), Some("Stopped \u{201c}git nap\u{201d}."));
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn checks_hooks_by_trying_them(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let hooks = root.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    for (name, text) in [
+        ("pre-commit", "#!/bin/sh\necho checked\n"),
+        (
+            "commit-msg",
+            "#!/bin/sh\necho no-such-tool-here >&2\nexit 127\n",
+        ),
+    ] {
+        let path = hooks.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(commands::CheckHooks);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.hook_doctor_dialog().cloned().unwrap()
+    });
+    let names: Vec<String> = dialog.read_with(cx, |dialog, _| {
+        dialog
+            .hooks()
+            .iter()
+            .map(|hook| hook.name.clone())
+            .collect()
+    });
+    assert_eq!(names, ["commit-msg", "pre-commit"]);
+    dialog.update(cx, |dialog, cx| {
+        dialog.try_hook("pre-commit", cx);
+        dialog.try_hook("commit-msg", cx);
+    });
+    for _ in 0..300 {
+        cx.run_until_parked();
+        if !dialog.read_with(cx, |dialog, _| dialog.trying()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    dialog.read_with(cx, |dialog, _| {
+        let passed = dialog.trial("pre-commit").unwrap();
+        assert!(passed.success);
+        assert_eq!(passed.output.trim(), "checked");
+        let failed = dialog.trial("commit-msg").unwrap();
+        assert!(failed.missing_program(), "{failed:?}");
+    });
 }

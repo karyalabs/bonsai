@@ -155,6 +155,9 @@ pub struct Git {
     log: Option<Arc<dyn CommandLog>>,
     /// Whether `git grep --perl-regexp` works, once asked.
     perl_regex: Arc<std::sync::OnceLock<bool>>,
+    /// A `PATH` for Git and what it runs (hooks), shared by every copy of
+    /// this Git, so it can be set after repositories have opened.
+    path: Arc<std::sync::RwLock<Option<OsString>>>,
 }
 
 impl std::fmt::Debug for Git {
@@ -201,6 +204,7 @@ impl Git {
             env: Vec::new(),
             log: None,
             perl_regex: Arc::default(),
+            path: Arc::default(),
         })
     }
 
@@ -243,6 +247,21 @@ impl Git {
     pub fn with_askpass(mut self, program: impl Into<PathBuf>) -> Self {
         self.askpass = Some(program.into());
         self
+    }
+
+    /// Runs Git, and the hooks and helpers it starts, with `path` as
+    /// `PATH` (such as the person's shell's), or Bonsai's own with `None`.
+    /// Every copy of this Git sees the change.
+    pub fn use_path(&self, path: Option<OsString>) {
+        if let Ok(mut shared) = self.path.write() {
+            *shared = path;
+        }
+    }
+
+    /// The `PATH` set with [`Self::use_path`], if any.
+    #[must_use]
+    pub fn path(&self) -> Option<OsString> {
+        self.path.read().ok().and_then(|path| path.clone())
     }
 
     /// An environment variable as Git will see it: one set with
@@ -492,6 +511,9 @@ impl Git {
             process
                 .env("GIT_ASKPASS", askpass)
                 .env(ASKPASS_MODE_ENV, "1");
+        }
+        if let Some(path) = self.path() {
+            process.env("PATH", path);
         }
         for (key, value) in &self.env {
             process.env(key, value);

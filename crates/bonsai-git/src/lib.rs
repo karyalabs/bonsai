@@ -34,6 +34,7 @@ mod file_mode;
 mod files;
 mod flow;
 mod guard;
+mod hook_trial;
 mod identities;
 mod ignored;
 mod insights;
@@ -144,6 +145,7 @@ pub use file_mode::file_is_executable;
 pub use files::{GrepHit, GrepQuery, GrepResults};
 pub use flow::{FlowBranch, FlowConfig, FlowKind};
 pub use guard::{CommitWarning, LARGE_FILE, added_lines};
+pub use hook_trial::{HookTrial, TRIABLE_HOOKS};
 pub use identities::{FolderIdentity, folder_pattern};
 pub use ignored::{IgnoreSource, IgnoredEntry, parse_ignored};
 pub use insights::{
