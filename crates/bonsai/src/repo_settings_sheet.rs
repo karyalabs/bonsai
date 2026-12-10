@@ -1351,10 +1351,16 @@ impl Render for RepoSettingsSheet {
                 .iter()
                 .map(|hook| {
                     let name = hook.name.clone();
-                    let caption = if hook.enabled {
-                        "Runs"
-                    } else {
-                        "Off: not executable, so Git skips it"
+                    let shared = self.settings.hooks_shared;
+                    let caption = match (hook.enabled, shared) {
+                        (true, false) => "Runs",
+                        (false, false) => "Off: not executable, so Git skips it",
+                        (true, true) => {
+                            "Runs. Kept outside this repository's Git folder, so change it there"
+                        }
+                        (false, true) => {
+                            "Off. Kept outside this repository's Git folder, so change it there"
+                        }
                     };
                     SettingsSheet::row(
                         hook.name.clone(),
@@ -1362,6 +1368,7 @@ impl Render for RepoSettingsSheet {
                         None,
                         Switch::new(SharedString::from(format!("repo-settings.hook.{name}")))
                             .checked(hook.enabled)
+                            .disabled(shared)
                             .aria_label(format!("Run the {name} hook"))
                             .on_change(cx.listener(move |sheet, checked: &bool, _, cx| {
                                 sheet.set_hook(name.clone(), *checked, cx);

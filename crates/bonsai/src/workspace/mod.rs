@@ -2323,6 +2323,64 @@ impl Workspace {
         self.save_bundle(false, cx);
     }
 
+    /// Saves a copy of the history with everything in it replaced, for a
+    /// bug report about Bonsai or Git that needs the history's shape.
+    fn on_anonymized_copy(
+        &mut self,
+        _: &commands::AnonymizedCopy,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let root = model.read(cx).repository().root().to_path_buf();
+        let name = root.file_name().map_or_else(
+            || "repository".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let directory = root
+            .parent()
+            .map_or_else(|| root.clone(), Path::to_path_buf);
+        let path = cx.prompt_for_new_path(&directory, Some(&format!("{name}-anonymized")));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = path.await else {
+                return;
+            };
+            let operation: SharedString = format!(
+                "Save an anonymized copy of {name} as {}",
+                path.file_name().map_or_else(
+                    || "a new folder".to_owned(),
+                    |file| file.to_string_lossy().into_owned()
+                )
+            )
+            .into();
+            let slot = NoteSlot::default();
+            let note = slot.clone();
+            let _ = this.update(cx, |this, cx| {
+                this.note_after
+                    .push((model.entity_id(), operation.clone(), slot));
+                model.update(cx, |model, cx| {
+                    model.run_network(
+                        operation,
+                        move |repository, _, cancel| {
+                            repository.anonymized_copy(&path, Some(&cancel))?;
+                            if let Ok(mut line) = note.lock() {
+                                *line = Some(format!(
+                                    "Every name, message, path and file's contents is replaced; dates, time zones and the shape of the history stay. It's in {}. Look through it before you share it.",
+                                    path.display()
+                                ));
+                            }
+                            Ok(())
+                        },
+                        cx,
+                    );
+                });
+            });
+        })
+        .detach();
+    }
+
     fn on_save_bundle_since(
         &mut self,
         _: &commands::SaveBundleSince,
@@ -6572,6 +6630,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_apply_patch))
             .on_action(cx.listener(Self::on_save_bundle))
             .on_action(cx.listener(Self::on_save_bundle_since))
+            .on_action(cx.listener(Self::on_anonymized_copy))
             .on_action(cx.listener(Self::on_fetch_bundle))
             .on_action(cx.listener(Self::on_split_folder))
             .on_action(cx.listener(Self::on_show_last_pull))
