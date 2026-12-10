@@ -151,6 +151,8 @@ fn registers_for_background_maintenance() {
     );
     repository.set_background_maintenance(false, false).unwrap();
     assert!(!repository.repo_settings().unwrap().maintained);
+    // Taking out a repository that isn't in is fine, on any Git.
+    repository.set_background_maintenance(false, false).unwrap();
 }
 
 fn run(root: &Path, args: &[&str]) -> String {
@@ -242,6 +244,29 @@ fn lists_hooks_and_turns_them_on_and_off() {
             .all(|h| h.enabled != (h.name == "pre-commit"))
     );
     assert!(repository.set_hook_enabled("notes.txt", true).is_err());
+    assert!(!settings.hooks_shared);
+
+    // Hooks tracked in the repository through core.hooksPath stay as
+    // they are: changing one would be a change to commit.
+    let tracked = dir.path().join(".githooks");
+    std::fs::create_dir_all(&tracked).unwrap();
+    std::fs::write(tracked.join("pre-push"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(
+        tracked.join("pre-push"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    repository
+        .set_local_config("core.hooksPath", Some(".githooks"))
+        .unwrap();
+    let settings = repository.repo_settings().unwrap();
+    assert!(settings.hooks_shared);
+    assert!(repository.set_hook_enabled("pre-push", false).is_err());
+    let mode = std::fs::metadata(tracked.join("pre-push"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o111, 0o111);
 }
 
 #[test]

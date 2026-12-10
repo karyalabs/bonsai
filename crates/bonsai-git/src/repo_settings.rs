@@ -74,6 +74,10 @@ pub struct RepoSettings {
     pub maintained: bool,
     /// Where Git looks for hooks.
     pub hooks_dir: PathBuf,
+    /// Hooks live outside this repository's Git folder (`core.hooksPath`):
+    /// shared with other repositories, or tracked files here, so Bonsai
+    /// doesn't turn them on or off.
+    pub hooks_shared: bool,
     pub hooks: Vec<Hook>,
 }
 
@@ -232,6 +236,7 @@ impl Repository {
             conflict_style: config_value(&list, "merge.conflictStyle"),
             maintained: self.is_maintained(),
             hooks: list_hooks(&hooks_dir),
+            hooks_shared: self.hooks_shared(&hooks_dir),
             hooks_dir,
         })
     }
@@ -327,6 +332,9 @@ impl Repository {
         let args: &[&str] = match (on, schedule) {
             (true, true) => &["maintenance", "start"],
             (true, false) => &["maintenance", "register"],
+            // Git 2.41 and later refuse to take out a repository that
+            // isn't in; older ones have no --force to say that's fine.
+            (false, _) if !self.is_maintained() => return Ok(()),
             (false, _) => &["maintenance", "unregister"],
         };
         self.git()
@@ -362,13 +370,36 @@ impl Repository {
         })
     }
 
+    /// Whether `hooks_dir` is outside this repository's Git folder, where
+    /// changing a hook would reach other repositories or show up as a
+    /// change to commit.
+    fn hooks_shared(&self, hooks_dir: &Path) -> bool {
+        let Ok(common) =
+            self.config_git(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        else {
+            return true;
+        };
+        let common = PathBuf::from(common.stdout_lossy().trim());
+        let canonical =
+            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        !canonical(hooks_dir).starts_with(canonical(&common))
+    }
+
     /// Turns a hook on or off by making it executable or not; its script
-    /// stays where it is.
+    /// stays where it is. Refused for hooks outside this repository's Git
+    /// folder: see [`RepoSettings::hooks_shared`].
     pub fn set_hook_enabled(&self, name: &str, enabled: bool) -> Result<()> {
         if !HOOKS.contains(&name) {
             return Err(Error::Refused(format!("{name} isn't a Git hook.")));
         }
-        let path = self.hooks_dir()?.join(name);
+        let dir = self.hooks_dir()?;
+        if self.hooks_shared(&dir) {
+            return Err(Error::Refused(format!(
+                "Git runs hooks from {} (core.hooksPath), which other repositories or this one's own files share. Change them there.",
+                dir.display()
+            )));
+        }
+        let path = dir.join(name);
         set_executable(&path, enabled).map_err(|source| Error::Io { path, source })
     }
 }
