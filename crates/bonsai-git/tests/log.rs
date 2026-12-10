@@ -1,6 +1,8 @@
 use std::{fmt::Write as _, path::Path, time::Instant};
 
-use bonsai_git::{Git, LineRange, LogFilter, LogScope, Repository, SignatureStatus};
+use bonsai_git::{
+    FunctionAt, FunctionLines, Git, LineRange, LogFilter, LogScope, Repository, SignatureStatus,
+};
 
 fn git() -> Git {
     Git::locate(None).expect("git is installed")
@@ -794,5 +796,68 @@ fn names_a_symlink_and_a_deleted_file_as_git_stores_them() {
         repository
             .file_version_id(None, Path::new("missing"))
             .is_err()
+    );
+}
+
+#[test]
+fn follows_one_function_by_a_line_in_it_or_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    let file = |a: &str, b: &str| {
+        format!(
+            "impl A {{\n    fn new() -> Self {{\n        {a}\n    }}\n}}\n\nimpl B {{\n    fn new() -> Self {{\n        {b}\n    }}\n}}\n"
+        )
+    };
+    std::fs::write(root.join(".gitattributes"), "*.rs diff=rust\n").unwrap();
+    for (a, b, message) in [
+        ("A", "B", "Start"),
+        ("A {}", "B", "Change A"),
+        ("A {}", "B {}", "Change B"),
+    ] {
+        std::fs::write(root.join("lib.rs"), file(a, b)).unwrap();
+        run(root, &["add", "."]);
+        run(root, &["commit", "-qm", message]);
+    }
+    let history = |at: FunctionAt| -> Result<Vec<String>, String> {
+        let filter = LogFilter {
+            function: Some(FunctionLines {
+                path: "lib.rs".into(),
+                at,
+                revision: None,
+            }),
+            ..LogFilter::default()
+        };
+        let mut reader = repository
+            .log_reader(&LogScope::All, &filter)
+            .map_err(|error| error.to_string())?;
+        Ok(reader
+            .next_page(100)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.summary)
+            .collect())
+    };
+    // `fn new` twice, and `    }` in both: the line picks the right one.
+    assert_eq!(history(FunctionAt::Line(9)).unwrap(), ["Change B", "Start"]);
+    assert_eq!(
+        history(FunctionAt::Line(10)).unwrap(),
+        ["Change B", "Start"]
+    );
+    // A blank line looks back to the line with text before it.
+    assert_eq!(history(FunctionAt::Line(6)).unwrap(), ["Change A", "Start"]);
+    // A function's first line, twice in the file: each one its own.
+    assert_eq!(history(FunctionAt::Line(2)).unwrap(), ["Change A", "Start"]);
+    assert_eq!(history(FunctionAt::Line(8)).unwrap(), ["Change B", "Start"]);
+    assert_eq!(history(FunctionAt::Line(3)).unwrap(), ["Change A", "Start"]);
+    // By name: the first function whose first line has it.
+    assert_eq!(
+        history(FunctionAt::Name("fn new".into())).unwrap(),
+        ["Change A", "Start"]
+    );
+    assert!(
+        history(FunctionAt::Name("fn gone".into()))
+            .unwrap_err()
+            .contains("no function named fn gone")
     );
 }
