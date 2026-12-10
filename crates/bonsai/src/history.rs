@@ -17,8 +17,9 @@ use bonsai_graph::{Commit, Layout, Row};
 use bonsai_providers::CheckState;
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, ElementId, Entity, EventEmitter, IntoElement,
-    ParentElement as _, Render, SharedString, Styled, Subscription, Task, WeakEntity, Window, div,
+    App, AppContext as _, ClipboardItem, Context, ElementId, Entity, EventEmitter,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, WeakEntity, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
@@ -789,6 +790,9 @@ pub struct HistoryView {
     no_merges: bool,
     /// Only commits a branch or tag points at.
     decorated_only: bool,
+    /// Revisions the history walks from besides its scope's: see
+    /// [`Self::reveal_from`].
+    also: Vec<String>,
     scope_menu: Entity<MenuState>,
     tasks: Vec<Task<()>>,
     subscriptions: Vec<Subscription>,
@@ -992,6 +996,7 @@ impl HistoryView {
             first_parent: false,
             no_merges: false,
             decorated_only: false,
+            also: Vec::new(),
             scope_menu,
             tasks: Vec::new(),
             subscriptions,
@@ -1176,6 +1181,7 @@ impl HistoryView {
         filter.first_parent = self.first_parent;
         filter.no_merges = self.no_merges;
         filter.decorated_only = self.decorated_only;
+        filter.also.clone_from(&self.also);
         let scope = self.scope.log_scope(snapshot);
         // A new read for the first page; otherwise the next page of the
         // current one.
@@ -1338,13 +1344,65 @@ impl HistoryView {
         true
     }
 
+    /// [`Self::reveal`] for a commit no branch or tag reaches, which the
+    /// history would never page in: it walks from `rev` too (a pull
+    /// request's head, kept at a hidden ref) until another scope is
+    /// chosen.
+    pub fn reveal_from(&mut self, oid: &Oid, rev: String, cx: &mut Context<Self>) {
+        // Read anew: what is loaded doesn't hold its commits.
+        let anew = !self.also.contains(&rev);
+        if anew {
+            self.also = vec![rev];
+        }
+        self.reveal_in(oid, anew, cx);
+    }
+
     /// Selects `oid`, paging in history until it is loaded. Clears a search
-    /// that would hide it.
+    /// that would hide it, and stops walking from a pull request's head
+    /// ([`Self::reveal_from`]): this commit is one the history holds by
+    /// itself.
     pub fn reveal(&mut self, oid: &Oid, cx: &mut Context<Self>) {
+        let anew = !self.also.is_empty();
+        self.also.clear();
+        self.reveal_in(oid, anew, cx);
+    }
+
+    /// What the history walks from besides its scope, in words, for the
+    /// chip that says so and takes it away: `Includes pull request #7`.
+    /// `None` while it walks from its scope alone.
+    #[must_use]
+    pub fn also_label(&self) -> Option<String> {
+        let rev = self.also.first()?;
+        let pull = rev
+            .strip_prefix(bonsai_git::PULL_REFS)
+            .and_then(|rest| rest.strip_suffix("/head"));
+        Some(match pull {
+            Some(number) => format!("Includes pull request #{number}"),
+            None => format!("Includes {rev}"),
+        })
+    }
+
+    /// Stops walking from a pull request's head: the history is its
+    /// scope's again.
+    pub fn clear_also(&mut self, cx: &mut Context<Self>) {
+        if self.also.is_empty() {
+            return;
+        }
+        self.also.clear();
+        self.started = true;
+        self.paging = Paging::More;
+        self.load(0, PAGE, cx);
+        cx.notify();
+    }
+
+    /// [`Self::reveal`], reading the history `anew` when what it walks
+    /// from has changed.
+    fn reveal_in(&mut self, oid: &Oid, anew: bool, cx: &mut Context<Self>) {
         self.started = true;
         self.search_field_text = Some(String::new());
         // A commit outside the chosen branch would never page in.
-        let had_filter = !self.search.filter.is_empty()
+        let had_filter = anew
+            || !self.search.filter.is_empty()
             || self.scope != HistoryScope::All
             || self.first_parent
             || self.no_merges
@@ -1367,9 +1425,10 @@ impl HistoryView {
 
     /// Shows the commits of `scope` only.
     pub fn set_scope(&mut self, scope: HistoryScope, cx: &mut Context<Self>) {
-        if scope == self.scope {
+        if scope == self.scope && self.also.is_empty() {
             return;
         }
+        self.also.clear();
         self.scope = scope;
         self.started = true;
         self.paging = Paging::More;
@@ -1383,6 +1442,9 @@ impl HistoryView {
             return;
         }
         self.first_parent = on;
+        // Another view of the history: a pull request's head no longer
+        // rides along.
+        self.also.clear();
         self.started = true;
         self.paging = Paging::More;
         self.rebuild_scope_menu(cx);
@@ -1396,6 +1458,9 @@ impl HistoryView {
             return;
         }
         self.no_merges = on;
+        // Another view of the history: a pull request's head no longer
+        // rides along.
+        self.also.clear();
         self.started = true;
         self.paging = Paging::More;
         self.rebuild_scope_menu(cx);
@@ -1409,6 +1474,9 @@ impl HistoryView {
             return;
         }
         self.decorated_only = on;
+        // Another view of the history: a pull request's head no longer
+        // rides along.
+        self.also.clear();
         self.started = true;
         self.paging = Paging::More;
         self.rebuild_scope_menu(cx);
@@ -1687,7 +1755,12 @@ impl HistoryView {
         if search == self.search {
             return;
         }
+        // A search for commits is of the history as its scope has it:
+        // a pull request's head no longer rides along.
         let refilter = search.filter != self.search.filter;
+        if search.filter != self.search.filter {
+            self.also.clear();
+        }
         self.search = search;
         if refilter {
             self.paging = Paging::More;
@@ -3436,6 +3509,63 @@ impl Render for HistoryView {
                         .on_click(cx.listener(|this, _, _, cx| this.reveal_head(cx))),
                     ),
             )
+            // The history holds more than its scope says: said, with a
+            // way back.
+            .when_some(self.also_label(), |this, label| {
+                this.child(
+                    div()
+                        .flex()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .border_b_1()
+                        .border_color(c.border)
+                        .child(
+                            div()
+                                .id("history.also")
+                                .debug_selector(|| "history.also".to_owned())
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .pl(px(8.))
+                                .pr(px(2.))
+                                .h(px(22.))
+                                .rounded(px(11.))
+                                .bg(c.muted)
+                                .text_xs()
+                                .text_color(c.foreground)
+                                .child(
+                                    gpui_icons::lucide(LucideIcon::GitPullRequest)
+                                        .size(px(12.))
+                                        .text_color(c.muted_foreground),
+                                )
+                                .child(label)
+                                .child(
+                                    div()
+                                        .id("history.also.remove")
+                                        .debug_selector(|| "history.also.remove".to_owned())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(18.))
+                                        .rounded(px(9.))
+                                        .cursor_pointer()
+                                        .hover(|this| this.bg(c.border))
+                                        .tooltip(|_, cx| {
+                                            crate::ui::tooltip::text_tooltip(
+                                                "Show the history without this pull request".into(),
+                                                cx,
+                                            )
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| this.clear_also(cx)))
+                                        .child(
+                                            gpui_icons::lucide(LucideIcon::X)
+                                                .size(px(12.))
+                                                .text_color(c.muted_foreground),
+                                        ),
+                                ),
+                        ),
+                )
+            })
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     div()

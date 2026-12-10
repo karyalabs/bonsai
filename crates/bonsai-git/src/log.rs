@@ -19,6 +19,10 @@ pub enum LogScope {
 /// Narrows a log to matching commits. Empty fields match everything.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LogFilter {
+    /// Revisions the history walks from besides its scope's, such as a
+    /// pull request's head kept at a hidden ref. Not with `function` or
+    /// `lines`, which follow one revision.
+    pub also: Vec<String>,
     /// Words in the commit message, ignoring case.
     pub message: Option<String>,
     /// Part of the author's name or email, ignoring case.
@@ -184,7 +188,8 @@ fn block_around(output: &str, line: u32, is_header: bool) -> Option<(u32, u32)> 
 impl LogFilter {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.message.is_none()
+        self.also.is_empty()
+            && self.message.is_none()
             && self.author.is_none()
             && self.committer.is_none()
             && !self.no_merges
@@ -662,6 +667,15 @@ impl Repository {
             LogScope::Head => args.push("HEAD".to_owned()),
             LogScope::Refs(refs) => args.extend(refs.iter().cloned()),
         }
+        // Only what names a commit here: a ref that is gone mustn't
+        // fail the whole history.
+        args.extend(
+            filter
+                .also
+                .iter()
+                .filter(|rev| !rev.starts_with('-') && self.commit_of(rev).is_some())
+                .cloned(),
+        );
         // A file's history goes on past its renames; Git can only follow
         // a single file, not a folder.
         if filter

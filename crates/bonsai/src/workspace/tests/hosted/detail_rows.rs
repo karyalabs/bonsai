@@ -435,3 +435,40 @@ fn the_row_a_key_selects_scrolls_into_view(cx: &mut TestAppContext) {
     );
     assert_eq!(view.read_with(cx, |view, _| view.list_scroll().0), 0);
 }
+
+/// A file of 1,000 lines of diff shows them all, each one a line a
+/// comment can go on. Before, the first 400 showed, and a line pointed
+/// to the browser for the rest.
+#[gpui_kit::test]
+fn a_long_file_shows_every_line_and_takes_a_comment_on_any(cx: &mut TestAppContext) {
+    let host = host();
+    host.set(
+        "/pulls/2/files",
+        format!(
+            r#"[{{"filename":"src/long.rs","status":"modified","additions":999,"deletions":0,"patch":"{}"}}]"#,
+            patch(1000)
+        ),
+    );
+    host.set(
+        "/pulls/2/comments",
+        r#"[{"id":5,"path":"src/long.rs","line":900,"side":"RIGHT","user":{"login":"grace"},"body":"Why?","created_at":"2026-11-12T09:00:00Z"}]"#
+            .to_owned(),
+    );
+    let (view, cx, _dir, _) = open_list(cx, "https://github.com/ada/engine.git", false, &host);
+    view.update(cx, |view, cx| view.show_section(DetailSection::Files, cx));
+    draw(cx);
+    // The top and the review bar, and 25 rows of 40 lines.
+    assert_eq!(view.read_with(cx, |view, _| view.detail_scroll()), (0, 27));
+    // Line 900 is row 900 of the diff: its header is row 0.
+    view.update(cx, |view, cx| {
+        view.select_lines("src/long.rs", 900, 900, cx);
+    });
+    draw(cx);
+    let target = view.read_with(cx, |view, _| view.line_target().cloned());
+    assert_eq!(target.and_then(|target| target.new_line), Some(900));
+    // The comment box is in the row that holds line 900, with the
+    // comment on that line: rows 0 and 1 are the top and the bar.
+    let composer = view.read_with(cx, |view, _| view.line_composer().cloned().unwrap());
+    let focus = composer.read_with(cx, gpui_kit::Focusable::focus_handle);
+    assert!(view.read_with(cx, |view, _| view.detail_row_holds(2 + 900 / 40, &focus)));
+}

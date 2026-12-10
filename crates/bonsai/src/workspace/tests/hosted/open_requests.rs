@@ -129,6 +129,17 @@ impl Host {
         }
     }
 
+    /// Has `to` wherever the host's routes and their answers have
+    /// `from`: a made-up commit's hash becomes a real one's.
+    pub(super) fn rename(&self, from: &str, to: &str) {
+        for (key, body) in self.routes.lock().unwrap().iter_mut() {
+            if key.contains(from) {
+                *key = Box::leak(key.replace(from, to).into_boxed_str());
+            }
+            *body = body.replace(from, to);
+        }
+    }
+
     /// Answers `key` with `body` from now on, ahead of every route there
     /// is: one whose key the same URL also matches no longer answers it.
     pub(super) fn set_first(&self, key: &'static str, body: String) {

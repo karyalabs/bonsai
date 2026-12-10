@@ -74,6 +74,43 @@ pub(crate) fn checks_summary(checks: &[Check]) -> (CheckState, String) {
     }
 }
 
+/// What a click on a check opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckTarget {
+    /// Its run in CI Runs, with its job's log: a check of the host's
+    /// own CI.
+    Run {
+        run: u64,
+        job: crate::runs_view::JobPick,
+        url: Option<String>,
+    },
+    /// Its page, in the browser: a status another service posted, whose
+    /// run Bonsai can't read.
+    Browser(String),
+    /// Nothing: it has no page.
+    Nothing,
+}
+
+impl CheckTarget {
+    /// `check`'s, on a host whose CI runs Bonsai lists, or not.
+    #[must_use]
+    pub fn of(check: &Check, lists_runs: bool) -> Self {
+        match (check.run.filter(|_| lists_runs), &check.url) {
+            (Some(run), url) => Self::Run {
+                run,
+                job: crate::runs_view::JobPick {
+                    id: check.job.clone(),
+                    name: check.name.clone(),
+                    url: url.clone(),
+                },
+                url: url.clone(),
+            },
+            (None, Some(url)) => Self::Browser(url.clone()),
+            (None, None) => Self::Nothing,
+        }
+    }
+}
+
 pub(crate) fn check_icon(state: CheckState) -> LucideIcon {
     match state {
         CheckState::Success => LucideIcon::CircleCheck,
@@ -354,11 +391,51 @@ impl HostedView {
         }
     }
 
+    /// What a click on `check` opens: see [`CheckTarget`].
+    #[must_use]
+    pub fn check_target(&self, check: &Check) -> CheckTarget {
+        let lists_runs = self
+            .session()
+            .is_ok_and(|(_, _, provider)| provider.can_list_runs());
+        CheckTarget::of(check, lists_runs)
+    }
+
+    /// Opens check `index` of the selected pull request: its run in CI
+    /// Runs when Bonsai knows it, else its page in the browser.
+    pub fn open_check(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(number) = self.selected else {
+            return;
+        };
+        let Some(Checks::Loaded(checks)) = self.checks.get(&number) else {
+            return;
+        };
+        let Some(check) = checks.get(index) else {
+            return;
+        };
+        match self.check_target(check) {
+            CheckTarget::Run { run, job, url } => {
+                cx.emit(super::HostedEvent::ShowCiRun { run, job, url });
+            }
+            CheckTarget::Browser(url) => cx.open_url(&url),
+            CheckTarget::Nothing => {}
+        }
+    }
+
     /// Whether the selected pull request's host can start failed checks
     /// again.
-    pub(super) fn can_rerun_checks(&self) -> bool {
+    pub(crate) fn can_rerun_checks(&self) -> bool {
         self.session()
             .is_ok_and(|(_, _, provider)| provider.can_rerun_checks())
+    }
+
+    /// What the button that starts failed checks again says on the
+    /// selected pull request's host: Bitbucket starts whole pipelines.
+    #[must_use]
+    pub fn rerun_checks_label(&self) -> &'static str {
+        self.session()
+            .map_or("Re-run Failed Jobs", |(_, _, provider)| {
+                provider.rerun_checks_label()
+            })
     }
 
     /// Starts the selected pull request's failed checks again, then reads
@@ -386,17 +463,25 @@ impl HostedView {
         self.action_error = None;
         cx.notify();
         self.tasks.push(cx.spawn(async move |this, cx| {
+            // The pull request's own checks: Azure DevOps builds its
+            // merge, which the head commit's checks don't hold.
             let result = provider
-                .rerun_failed_checks(&api, &target.full_name, &sha)
+                .rerun_failed_pull_checks(&api, &target.full_name, number, &sha)
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.rerunning = None;
-                match result {
-                    Ok(_) => {
-                        this.checks_restarted = Some((number, sha.clone(), 0));
-                        this.poll_checks(number, sha, RERUN_SETTLE, cx);
-                    }
-                    Err(error) => this.action_error = Some((number, error.to_string().into())),
+                // Some started and some didn't: the ones that did are
+                // read as they start, under what stopped the rest.
+                let started = match &result {
+                    Ok(_) => true,
+                    Err(error) => error.runs_started() > 0,
+                };
+                if let Err(error) = result {
+                    this.action_error = Some((number, error.to_string().into()));
+                }
+                if started {
+                    this.checks_restarted = Some((number, sha.clone(), 0));
+                    this.poll_checks(number, sha, RERUN_SETTLE, cx);
                 }
                 cx.notify();
             });

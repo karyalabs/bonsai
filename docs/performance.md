@@ -238,6 +238,8 @@ budget.
 | Scroll that conversation, a frame | 196 ms | 2.2 ms | 8 ms |
 | Open Files with 20,000 lines of diff (50 files of 400 lines) | 4.5 s | 34 ms | 250 ms |
 | Scroll those files, a frame | 703 ms | 1.8 to 2.6 ms | 8 ms |
+| Open Files with one file of 20,000 lines and 200 line comments | not shown past 400 lines | 20 ms | 250 ms |
+| Scroll that file, at its top and 12,000 lines down, a frame | the same | 1.4 to 1.7 ms | 8 ms |
 | Scroll a list of 1,200 pull requests (12 pages), a frame | 60 ms | 1.6 to 2.1 ms | 8 ms |
 | Slowest page of that list, read and drawn | 178 ms | 5 to 8 ms | none |
 | Parse a job log of 100,000 lines (off the main thread) | 55 ms | the same | 250 ms |
@@ -259,12 +261,15 @@ the pull request. Check real frames on a Mac as for History, above.
   box, or the review bar and the files. GPUI builds and measures only the
   rows on screen and 300 px either side, so a comment's Markdown is parsed
   when it scrolls into view.
-- **A file's diff is a row for every 40 lines.** A file shows up to 400
-  lines, so a file a row would still build 400 to 800 lines a frame; in
-  parts it builds about 80. The parts join into one bordered box. Which
-  line each comment shows under is worked out over the whole diff
-  (`lines::comment_rows`), so every part agrees and a comment is placed
-  once, as before.
+- **A file's diff is a row for every 40 lines.** A file shows every line
+  it has, so a file a row would build all of them each frame; in parts it
+  builds about 80. The parts join into one bordered box. What a file's
+  lines are is worked out once when the files arrive
+  (`lines::FileFacts`): each line's numbers, where each line starts in
+  the patch, and which row each new and old line is on. A part slices
+  its 40 lines from those starts instead of walking the patch from the
+  top, and a comment finds its row by looking its line up, so every part
+  agrees and a comment is placed once.
 - **The list of pull requests or issues is a list too**, with Load More
   as its last row. A page appended keeps the scroll position and the
   heights already measured.

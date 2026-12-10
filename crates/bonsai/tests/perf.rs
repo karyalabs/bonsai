@@ -523,6 +523,11 @@ mod screens {
     /// large diff; the first page lists them first.
     const TALKED: usize = PAGE * PAGES;
     const LARGE: usize = TALKED - 1;
+    /// The pull request of one file with [`LONG_LINES`] lines of diff,
+    /// and [`LONG_COMMENTS`] line comments down it.
+    const LONG: usize = TALKED - 2;
+    const LONG_LINES: usize = 20_000;
+    const LONG_COMMENTS: usize = 200;
 
     fn pull(number: usize) -> String {
         format!(
@@ -569,45 +574,63 @@ mod screens {
         out
     }
 
-    fn files() -> String {
-        let mut out = String::from("[");
-        for file in 0..DIFF_FILES {
-            if file > 0 {
-                out.push(',');
+    /// A file's diff of `lines` lines, in hunks of 40: 10 of context, 15
+    /// removed, 15 added. Hunk `h` starts at line `1 + 25 * h`.
+    fn patch(file: usize, lines: usize) -> String {
+        let mut patch = String::new();
+        let mut line = 1;
+        for hunk in 0..lines / 40 {
+            let _ = write!(patch, "@@ -{line},25 +{line},25 @@ fn hunk_{hunk}()\\n");
+            for n in 0..10 {
+                let _ = write!(
+                    patch,
+                    "     let context_{n} = keep(file_{file}, {line});\\n"
+                );
+                line += 1;
             }
-            let mut patch = String::new();
-            let mut line = 1;
-            // Hunks of 40 lines: 10 of context, 15 removed, 15 added.
-            for hunk in 0..FILE_LINES / 40 {
-                let _ = write!(patch, "@@ -{line},25 +{line},25 @@ fn hunk_{hunk}()\\n");
-                for n in 0..10 {
-                    let _ = write!(
-                        patch,
-                        "     let context_{n} = keep(file_{file}, {line});\\n"
-                    );
-                    line += 1;
-                }
-                for n in 0..15 {
-                    let _ = write!(patch, "-    let old_{n} = before(file_{file}, {hunk});\\n");
-                }
-                for n in 0..14 {
-                    let _ = write!(patch, "+    let new_{n} = after(file_{file}, {hunk});\\n");
-                }
-                let _ = write!(patch, "+    done();");
-                if hunk + 1 < FILE_LINES / 40 {
-                    patch.push_str("\\n");
-                }
-                line += 15;
+            for n in 0..15 {
+                let _ = write!(patch, "-    let old_{n} = before(file_{file}, {hunk});\\n");
             }
-            let _ = write!(
-                out,
-                r#"{{"sha":"f{file}","filename":"src/module_{file}/engine.rs","status":"modified","additions":{},"deletions":{},"patch":"{patch}"}}"#,
-                FILE_LINES / 40 * 15,
-                FILE_LINES / 40 * 15,
-            );
+            for n in 0..14 {
+                let _ = write!(patch, "+    let new_{n} = after(file_{file}, {hunk});\\n");
+            }
+            let _ = write!(patch, "+    done();");
+            if hunk + 1 < lines / 40 {
+                patch.push_str("\\n");
+            }
+            line += 15;
         }
-        out.push(']');
-        out
+        patch
+    }
+
+    fn file(file: usize, lines: usize) -> String {
+        format!(
+            r#"{{"sha":"f{file}","filename":"src/module_{file}/engine.rs","status":"modified","additions":{},"deletions":{},"patch":"{}"}}"#,
+            lines / 40 * 15,
+            lines / 40 * 15,
+            patch(file, lines),
+        )
+    }
+
+    fn files() -> String {
+        let files: Vec<String> = (0..DIFF_FILES).map(|n| file(n, FILE_LINES)).collect();
+        format!("[{}]", files.join(","))
+    }
+
+    /// Line comments down the long file, on a kept line of every other
+    /// hunk or so.
+    fn line_comments() -> String {
+        let hunks = LONG_LINES / 40;
+        let comments: Vec<String> = (0..LONG_COMMENTS)
+            .map(|n| {
+                let line = 1 + 25 * (n * hunks / LONG_COMMENTS) + 3;
+                format!(
+                    r#"{{"id":{n},"path":"src/module_0/engine.rs","line":{line},"side":"RIGHT","user":{{"login":"user{}"}},"body":"Why **{n}**? See `keep`.","created_at":"2026-11-12T09:00:00Z"}}"#,
+                    n % 7
+                )
+            })
+            .collect();
+        format!("[{}]", comments.join(","))
     }
 
     /// GitHub, with a list of [`PAGES`] pages.
@@ -615,6 +638,8 @@ mod screens {
         comments: String,
         events: String,
         files: String,
+        long_file: String,
+        line_comments: String,
     }
 
     impl HttpClient for Host {
@@ -644,6 +669,10 @@ mod screens {
                 self.events.clone()
             } else if path.ends_with(&format!("/pulls/{LARGE}/files")) {
                 self.files.clone()
+            } else if path.ends_with(&format!("/pulls/{LONG}/files")) {
+                self.long_file.clone()
+            } else if path.ends_with(&format!("/pulls/{LONG}/comments")) {
+                self.line_comments.clone()
             } else if path.ends_with("/check-runs") {
                 r#"{"total_count":0,"check_runs":[]}"#.to_owned()
             } else if path.ends_with("/requested_reviewers") {
@@ -830,6 +859,8 @@ mod screens {
                 comments: comments(),
                 events: events(),
                 files: files(),
+                long_file: format!("[{}]", file(0, LONG_LINES)),
+                line_comments: line_comments(),
             }),
         );
         let mut report = Report(Vec::new());
@@ -890,6 +921,50 @@ mod screens {
         let (top, rows) = hosted.read_with(cx, |view, _| view.detail_scroll());
         assert!(top > 2, "scrolled to row {top}");
         assert!(rows > DIFF_FILES, "{rows} rows");
+
+        // One file of 20,000 lines of diff, with comments down it: every
+        // line shows, and a frame reads only the rows on screen.
+        let started = Instant::now();
+        hosted.update(cx, |view, cx| view.select(LONG as u64, cx));
+        settle(cx);
+        report.record(
+            &format!("open Files with one file of {LONG_LINES} lines of diff"),
+            started.elapsed(),
+            Some(OPEN_MS),
+        );
+        hosted.read_with(cx, |view, _| {
+            let Some(Files::Loaded(files)) = view.files(LONG as u64) else {
+                panic!("the long file is read");
+            };
+            assert_eq!(files.len(), 1);
+            assert_eq!(view.line_comments(LONG as u64).len(), LONG_COMMENTS);
+        });
+        let (_, rows) = hosted.read_with(cx, |view, _| view.detail_scroll());
+        assert!(rows >= LONG_LINES / 40, "{rows} rows");
+        let scrolled = scroll_frames(cx, in_detail, 40);
+        frames(&mut report, "scroll that file, at its top", scrolled);
+        // Far down it: what a frame costs mustn't grow with the lines
+        // above the ones on screen.
+        // The wheel moves the pane over the rows laid out so far, so it
+        // takes many turns to get there.
+        for _ in 0..2_000 {
+            if hosted.read_with(cx, |view, _| view.detail_scroll().0) > rows * 3 / 5 {
+                break;
+            }
+            cx.simulate_event(gpui_kit::ScrollEvent {
+                position: in_detail,
+                delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-4_000.))),
+                ..Default::default()
+            });
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        }
+        let scrolled = scroll_frames(cx, in_detail, 40);
+        frames(&mut report, "scroll that file, far down it", scrolled);
+        let (top, _) = hosted.read_with(cx, |view, _| view.detail_scroll());
+        assert!(top > rows / 2, "scrolled to row {top} of {rows}");
         hosted.update(cx, |view, cx| {
             view.show_section(DetailSection::Conversation, cx);
         });

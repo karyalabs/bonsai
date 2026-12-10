@@ -22,8 +22,8 @@ use crate::ui::{
 };
 
 use super::{
-    Checks, Commits, Conversation, EntryAt, Files, HostedKind, HostedView, check_color, check_icon,
-    checks_summary,
+    CheckTarget, Checks, Commits, Conversation, EntryAt, Files, HostedKind, HostedView,
+    check_color, check_icon, checks_summary,
     display::{branch_chip, comment_count, item_color, item_icon, item_state_label, when},
     label_color,
     merge::{MERGE_METHODS, behind_note, conflict_note},
@@ -820,6 +820,7 @@ impl HostedView {
             return reply.map(IntoElement::into_any_element);
         }
         let can_rerun = this.can_rerun_checks();
+        let rerun_label = this.rerun_checks_label();
         let this_rerunning = this.rerunning == Some(item.number);
         let rerun_icon = c.foreground;
         let checks_box = match this.checks(item.number) {
@@ -858,7 +859,7 @@ impl HostedView {
                                         .label(if rerunning {
                                             "Starting…"
                                         } else {
-                                            "Re-run Failed Jobs"
+                                            rerun_label
                                         })
                                         .size(ButtonSize::Sm)
                                         .variant(ButtonVariant::Outline)
@@ -893,27 +894,65 @@ impl HostedView {
                         )
                     });
                 for (i, check) in checks.iter().enumerate() {
-                    let url = check.url.clone();
+                    // A check of the host's own CI opens its run here,
+                    // with its log; another service's opens its page,
+                    // and says so with the mark of a link that leaves.
+                    let target = this.check_target(check);
+                    let opens = target != CheckTarget::Nothing;
+                    let external = matches!(target, CheckTarget::Browser(_));
+                    let tip = if external {
+                        "Open in Browser"
+                    } else {
+                        "Open in CI Runs"
+                    };
                     list = list.child(
                         div()
                             .id(("hosted.check", i))
+                            .debug_selector(|| format!("hosted.check.{i}"))
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .pl(px(24.))
+                            .pr(px(4.))
+                            .h(px(22.))
+                            .rounded(px(4.))
                             .text_xs()
-                            .when(url.is_some(), gpui_kit::Styled::cursor_pointer)
-                            .on_click(move |_, _, cx| {
-                                if let Some(url) = &url {
-                                    cx.open_url(url);
-                                }
+                            .when(opens, |row| {
+                                let view = view.clone();
+                                row.cursor_pointer()
+                                    .hover(|row| row.bg(c.muted))
+                                    .tooltip(move |_, cx| {
+                                        crate::ui::tooltip::text_tooltip(tip.into(), cx)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        view.update(cx, |this, cx| this.open_check(i, cx));
+                                    })
                             })
                             .child(
                                 lucide(check_icon(check.state))
                                     .size(px(12.))
+                                    .flex_shrink_0()
                                     .text_color(check_color(check.state, cx)),
                             )
-                            .child(check.name.clone()),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(check.name.clone()),
+                            )
+                            .when(external, |row| {
+                                row.child(
+                                    div()
+                                        .debug_selector(|| format!("hosted.check.{i}.external"))
+                                        .flex_shrink_0()
+                                        .child(
+                                            lucide(LucideIcon::ExternalLink)
+                                                .size(px(11.))
+                                                .text_color(c.muted_foreground),
+                                        ),
+                                )
+                            }),
                     );
                 }
                 Some(list.into_any_element())

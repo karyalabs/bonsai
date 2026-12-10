@@ -1345,32 +1345,72 @@ impl<C: HttpClient> Provider for Gitea<C> {
         full_name: &'a str,
         sha: &'a str,
     ) -> BoxFuture<'a, Result<Vec<Check>>> {
+        Box::pin(async move { Ok(self.checks_and_runs(token, full_name, sha).await?.0) })
+    }
+
+    fn can_rerun_checks(&self) -> bool {
+        true
+    }
+
+    /// The commit's failed Actions runs, their failed jobs run again,
+    /// where the server can ([`Provider::rerun_ci_run`]).
+    fn rerun_failed_checks<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<usize>> {
         Box::pin(async move {
-            let status: CombinedStatus = self
+            let checks = self.checks(token, full_name, sha).await?;
+            crate::types::rerun_failed_runs(self, token, full_name, &checks).await
+        })
+    }
+
+    /// The failed runs on the head commit that are the pull request's:
+    /// made for it (a `pull_request` event on its ref), or for the
+    /// branch it comes from when that is in this repository. A run of
+    /// a tag or of another branch at the same commit, or a scheduled
+    /// one, isn't the pull request's to start.
+    fn rerun_failed_pull_checks<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let (checks, runs) = self.checks_and_runs(token, full_name, sha).await?;
+            let failed = crate::types::failed_runs(&checks);
+            let whose = " of this pull request";
+            if failed.is_empty() {
+                return Err(crate::types::no_failed_runs(self, whose));
+            }
+            let pull: PullHead = self
                 .get(
                     token,
-                    format!(
-                        "{}/commits/{}/status",
-                        self.repo_url(full_name)?,
-                        percent_encode(sha)
-                    ),
+                    format!("{}/pulls/{number}", self.repo_url(full_name)?),
                 )
                 .await?;
-            Ok(status
-                .statuses
+            // The branch it comes from, when that is this repository's:
+            // a fork's branch runs nothing here by its name.
+            let own = pull
+                .head
+                .repo
+                .as_ref()
+                .is_none_or(|repo| repo.full_name.eq_ignore_ascii_case(full_name));
+            let source = own.then_some(pull.head.name.as_str());
+            let again: Vec<u64> = failed
                 .into_iter()
-                .map(|s| Check {
-                    job: None,
-                    state: match s.status.as_str() {
-                        "success" => CheckState::Success,
-                        "failure" | "error" => CheckState::Failure,
-                        "pending" => CheckState::Pending,
-                        _ => CheckState::Skipped,
-                    },
-                    name: s.context,
-                    url: s.target_url.filter(|u| !u.is_empty()),
+                .filter(|id| {
+                    runs.iter()
+                        .find(|run| run.id == *id)
+                        .is_some_and(|run| run_is_of_pull(run, number, source))
                 })
-                .collect())
+                .collect();
+            if again.is_empty() {
+                return Err(crate::types::no_failed_runs(self, whose));
+            }
+            crate::types::rerun_runs(self, token, full_name, &again).await
         })
     }
 
@@ -2111,6 +2151,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
                         .into_iter()
                         .filter(|task| task.run_number == number)
                         .map(|task| Check {
+                            run: None,
                             state: action_state(&task.status, None),
                             name: task.name,
                             url: task.url.filter(|url| !url.is_empty()),
@@ -2377,6 +2418,66 @@ impl<C: HttpClient> Gitea<C> {
             ))),
             Err(error) => Err(error),
         }
+    }
+
+    /// The checks on commit `sha`, and the runs they were matched to.
+    async fn checks_and_runs(
+        &self,
+        token: &str,
+        full_name: &str,
+        sha: &str,
+    ) -> Result<(Vec<Check>, Vec<CiRun>)> {
+        let status: CombinedStatus = self
+            .get(
+                token,
+                format!(
+                    "{}/commits/{}/status",
+                    self.repo_url(full_name)?,
+                    percent_encode(sha)
+                ),
+            )
+            .await?;
+        // An Actions job's status links to its run's page, which
+        // names the run by its number in the repository; the API
+        // knows it by its id, which the list of runs has beside its
+        // page. Read only when a status is of Actions, and extra: a
+        // server that won't list runs still shows its checks.
+        let runs = if status.statuses.iter().any(|s| s.actions_run().is_some()) {
+            self.ci_runs(token, full_name, None)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let checks = status
+            .statuses
+            .into_iter()
+            .map(|s| Check {
+                run: s.actions_run().and_then(|page| {
+                    runs.iter()
+                        .find(|run| {
+                            // The very page, on this server, and a run
+                            // known to be of this commit: one the server
+                            // names no commit for could be any.
+                            same_page(page, &run.url)
+                                && !run.sha.is_empty()
+                                && !sha.is_empty()
+                                && (run.sha.starts_with(sha) || sha.starts_with(&run.sha))
+                        })
+                        .map(|run| run.id)
+                }),
+                job: None,
+                state: match s.status.as_str() {
+                    "success" => CheckState::Success,
+                    "failure" | "error" => CheckState::Failure,
+                    "pending" => CheckState::Pending,
+                    _ => CheckState::Skipped,
+                },
+                name: s.context,
+                url: s.target_url.filter(|u| !u.is_empty()),
+            })
+            .collect();
+        Ok((checks, runs))
     }
 
     /// Runs put together from their jobs, for servers that only list those.
@@ -2673,6 +2774,7 @@ impl ActionJob {
 
     fn into_check(self) -> Check {
         Check {
+            run: None,
             state: self.state(),
             name: self.name,
             url: self.html_url.filter(|url| !url.is_empty()),
@@ -3054,6 +3156,66 @@ struct PullFile {
     deletions: u32,
 }
 
+/// An Actions run's page in a status's link to one of its jobs,
+/// `…/ada/engine/actions/runs/7/jobs/1`: the link up to the run's
+/// number, `…/ada/engine/actions/runs/7`, with whatever host it has
+/// (none on some servers).
+fn actions_run_page(url: &str) -> Option<&str> {
+    let at = url.find("/actions/runs/")?;
+    let rest = &url[at + "/actions/runs/".len()..];
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0).then(|| &url[..at + "/actions/runs/".len() + digits])
+}
+
+/// A link without its scheme and host: its path. A link that has none
+/// is one already.
+fn path_of(url: &str) -> &str {
+    match url.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("", |at| &rest[at..]),
+        None => url,
+    }
+}
+
+/// Whether `page`, a run's page from a status's link
+/// ([`actions_run_page`]), is the page at `run_url`, a listed run's
+/// own: the whole path, so run 7 of another repository isn't this
+/// one's run 7, and the same server when the link names one.
+fn same_page(page: &str, run_url: &str) -> bool {
+    let run_url = run_url.trim_end_matches('/');
+    if page.contains("://") {
+        page == run_url
+    } else {
+        // A path from the server's root.
+        page.starts_with('/') && page == path_of(run_url)
+    }
+}
+
+/// Whether `run`, on a pull request's head commit, is pull request
+/// `number`'s: made for a pull request and not for another one, or for
+/// `source`, the branch it comes from when that is in this repository.
+fn run_is_of_pull(run: &CiRun, number: u64, source: Option<&str>) -> bool {
+    if run.event.starts_with("pull_request") {
+        // Its ref, where the server says one: `refs/pull/7/head`, or
+        // `#7` as Forgejo writes it. Gitea leaves it out, or names the
+        // branch the pull request comes from.
+        let named = run
+            .branch
+            .strip_prefix('#')
+            .or_else(|| {
+                let rest = run.branch.strip_prefix("refs/pull/")?;
+                rest.split('/').next()
+            })
+            .map(str::parse::<u64>);
+        return match named {
+            Some(of) => of == Ok(number),
+            None => true,
+        };
+    }
+    // A push to its branch; not a tag's, a schedule's or one somebody
+    // dispatched.
+    run.event == "push" && source.is_some_and(|source| run.branch == source)
+}
+
 #[derive(Deserialize)]
 struct CombinedStatus {
     #[serde(default)]
@@ -3065,6 +3227,13 @@ struct CommitStatus {
     context: String,
     status: String,
     target_url: Option<String>,
+}
+
+impl CommitStatus {
+    /// The end of the page of the Actions run this status is a job of.
+    fn actions_run(&self) -> Option<&str> {
+        self.target_url.as_deref().and_then(actions_run_page)
+    }
 }
 
 #[derive(Deserialize)]
@@ -3151,6 +3320,12 @@ struct PullRef {
     /// The branch's name again: unlike GitHub's, Gitea's label has no
     /// `owner:` in front, so it doesn't say whose fork a gone one was.
     label: Option<String>,
+}
+
+/// Where a pull request comes from, and nothing else of it.
+#[derive(Deserialize)]
+struct PullHead {
+    head: PullRef,
 }
 
 #[derive(Deserialize)]

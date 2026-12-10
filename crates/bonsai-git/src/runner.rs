@@ -294,6 +294,7 @@ impl Git {
             env: Vec::new(),
             cancel: None,
             timeout: None,
+            stdout_limit: None,
             on_stderr: None,
             private: false,
         }
@@ -325,7 +326,12 @@ impl Git {
                 let _ = stdin.write_all(&bytes);
             }))
         });
-        let stdout_reader = read_to_end(child.stdout.take(), None);
+        // Set by the reader once the output passes its limit.
+        let overflowed = Arc::new(AtomicBool::new(false));
+        let stdout_reader = match command.stdout_limit {
+            Some(limit) => read_at_most(child.stdout.take(), limit, overflowed.clone()),
+            None => read_to_end(child.stdout.take(), None),
+        };
         let stderr_reader = read_to_end(child.stderr.take(), command.on_stderr.clone());
 
         let mut cancelled = false;
@@ -338,6 +344,7 @@ impl Git {
                 .timeout
                 .is_some_and(|limit| started.elapsed() >= limit);
             if timed_out
+                || overflowed.load(Ordering::Relaxed)
                 || command
                     .cancel
                     .as_ref()
@@ -419,6 +426,14 @@ impl Git {
         }
         if timed_out {
             return Err(Error::TimedOut(started.elapsed()));
+        }
+        // Also when the command ended by itself just after: what was
+        // read isn't all of it.
+        if let Some(limit) = command
+            .stdout_limit
+            .filter(|_| overflowed.load(Ordering::Relaxed))
+        {
+            return Err(Error::TooMuchOutput(limit));
         }
         if cancelled {
             return Err(Error::Cancelled);
@@ -655,6 +670,36 @@ fn read_to_end<R: Read + Send + 'static>(
     })
 }
 
+/// Reads a pipe to its end or until it has given more than `limit`
+/// bytes, whichever comes first: then `overflowed` is set, the pipe is
+/// let go, and what was read up to the limit is returned.
+fn read_at_most<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    limit: usize,
+    overflowed: Arc<AtomicBool>,
+) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let Some(mut pipe) = pipe else {
+            return bytes;
+        };
+        let mut chunk = [0_u8; 16 * 1024];
+        loop {
+            let read = match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            if bytes.len() + read > limit {
+                bytes.extend_from_slice(&chunk[..limit - bytes.len()]);
+                overflowed.store(true, Ordering::Relaxed);
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        bytes
+    })
+}
+
 /// Receives stderr line by line while a command runs.
 #[derive(Clone)]
 pub struct LineSink(Arc<dyn Fn(&str) + Send + Sync>);
@@ -674,6 +719,8 @@ pub struct GitCommand {
     env: Vec<(OsString, OsString)>,
     cancel: Option<CancelToken>,
     timeout: Option<Duration>,
+    /// The most standard output that is kept: see [`Self::stdout_limit`].
+    stdout_limit: Option<usize>,
     on_stderr: Option<LineSink>,
     /// Keeps values and output out of the activity log.
     private: bool,
@@ -709,6 +756,17 @@ impl GitCommand {
     #[must_use]
     pub fn timeout(mut self, limit: Duration) -> Self {
         self.timeout = Some(limit);
+        self
+    }
+
+    /// Stops the command once it has written more than `bytes` to its
+    /// standard output; it then fails with [`Error::TooMuchOutput`].
+    /// Nothing past the limit is read into memory: for output whose
+    /// size somebody else decides, such as the diff of a file of any
+    /// size.
+    #[must_use]
+    pub fn stdout_limit(mut self, bytes: usize) -> Self {
+        self.stdout_limit = Some(bytes);
         self
     }
 

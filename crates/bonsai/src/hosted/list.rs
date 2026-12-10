@@ -277,6 +277,9 @@ impl HostedView {
             self.drop_thread_jump();
         }
         self.selected = Some(number);
+        // What was being fetched or made for another pull request stops,
+        // and a head that couldn't be fetched is tried once more.
+        self.local_head_selected(number);
         // A merge waiting for the host goes only while nothing else was
         // selected meanwhile.
         self.merge_when_ready = None;

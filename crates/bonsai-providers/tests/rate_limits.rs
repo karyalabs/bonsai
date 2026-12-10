@@ -39,9 +39,13 @@ fn wait(provider: &dyn Provider) -> Option<u64> {
     }
 }
 
-/// About `seconds` from now: the clock may tick during the test.
+/// About `seconds` from now: the clock may tick during the test, either
+/// way. A `Retry-After` is counted from when the provider reads it,
+/// after [`wait`] looked at the clock, so it can only come out longer;
+/// a reset is a time the test worked out before that, so a tick in
+/// between makes it a second shorter.
 fn about(wait: Option<u64>, seconds: u64) -> bool {
-    wait.is_some_and(|wait| (seconds..=seconds + 5).contains(&wait))
+    wait.is_some_and(|wait| (seconds.saturating_sub(5)..=seconds + 5).contains(&wait))
 }
 
 fn limited(status: u16) -> Response {

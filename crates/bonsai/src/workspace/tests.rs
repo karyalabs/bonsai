@@ -1631,12 +1631,14 @@ mod hosted {
         session::Session,
     };
 
+    mod check_runs;
     mod detail_rows;
     mod failed_reads;
     mod flows;
     mod forks_and_queues;
     mod hosts;
     mod list_keys;
+    mod local_head;
     mod long_files;
     mod open_requests;
     mod open_screens;

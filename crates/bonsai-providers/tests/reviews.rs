@@ -1156,11 +1156,7 @@ fn runs_failed_checks_again_on_github_and_gitlab() {
             .unwrap();
     assert_eq!(started, 1);
     assert!(gitlab_client.finished());
-
-    let bitbucket_client = Recorded::new(Vec::new());
-    let bitbucket = Bitbucket::new(&bitbucket_client);
-    assert!(!bitbucket.can_rerun_checks());
-    assert!(block_on(bitbucket.rerun_failed_checks("t", "analytical/engine", "abc123")).is_err());
+    // The other hosts: see `check_runs.rs`.
 }
 
 #[test]

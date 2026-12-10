@@ -59,45 +59,10 @@ pub(super) fn line_numbers_iter(
     })
 }
 
-/// Lines of one file's diff shown before pointing to the browser.
-pub(super) const PATCH_LINES: usize = 400;
-
 /// How many lines of a file's diff one row of the detail pane holds. The
 /// pane builds only the rows on screen, so this bounds what a frame of a
 /// long diff costs.
 pub(super) const FILE_CHUNK: usize = 40;
-
-/// The row of a file's diff each of `comments` shows under: the first
-/// that is its line, on its side. `numbers` are the line numbers of the
-/// rows shown. `None` for a comment on a line the rows don't hold, which
-/// shows under them all.
-pub(super) fn comment_rows(
-    patch: &str,
-    numbers: &[(Option<u32>, Option<u32>)],
-    comments: &[&LineComment],
-) -> Vec<Option<usize>> {
-    let mut rows = vec![None; comments.len()];
-    if comments.is_empty() {
-        return rows;
-    }
-    for (row, (line, &(old, new))) in patch.lines().zip(numbers).enumerate() {
-        if line.starts_with("@@") {
-            continue;
-        }
-        let removed = line.starts_with('-');
-        for (comment, at) in comments.iter().zip(&mut rows) {
-            let here = match (comment.line, comment.old_line) {
-                (Some(n), _) => new == Some(n) && !removed,
-                (None, Some(n)) => old == Some(n) && removed,
-                (None, None) => false,
-            };
-            if here && at.is_none() {
-                *at = Some(row);
-            }
-        }
-    }
-    rows
-}
 
 /// Which of a file's `parts` rows of the detail pane holds row `row` of
 /// its diff, or what shows under the whole diff for `None`: the last
@@ -117,58 +82,33 @@ pub fn range_target(
     anchor: usize,
     head: usize,
 ) -> Option<((usize, usize), LineTarget)> {
-    let patch = file.patch.as_deref()?;
-    let lines: Vec<&str> = patch.lines().take(PATCH_LINES).collect();
-    let numbers: Vec<_> = line_numbers_iter(patch).take(lines.len()).collect();
-    let positions = diff_positions(patch);
-    let hunk = |row: usize| lines[..=row].iter().filter(|l| l.starts_with("@@")).count();
-    let anchor = anchor.min(lines.len().checked_sub(1)?);
-    let head = head.min(lines.len() - 1);
-    // Up to the edge of the anchor's hunk.
-    let head = if head >= anchor {
-        (anchor..=head)
-            .take_while(|r| *r == anchor || hunk(*r) == hunk(anchor))
-            .last()?
-    } else {
-        (head..=anchor)
-            .rev()
-            .take_while(|r| *r == anchor || hunk(*r) == hunk(anchor))
-            .last()?
+    FileFacts::new(file).range_target(file, anchor, head)
+}
+
+/// Where the lines of a hunk start on each side, from its header:
+/// `@@ -12,3 +14,5 @@` is `(12, 14)`.
+fn hunk_starts(line: &str) -> Option<(u32, u32)> {
+    let mut parts = line.strip_prefix("@@ ")?.split_whitespace();
+    let start = |part: Option<&str>, sign: char| {
+        part.and_then(|p| p.strip_prefix(sign))
+            .and_then(|p| p.split(',').next())
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(1)
     };
-    let (low, high) = (anchor.min(head), anchor.max(head));
-    let is_line = |r: &usize| numbers[*r] != (None, None);
-    let first = (low..=high).find(is_line)?;
-    let last = (low..=high).rev().find(is_line)?;
-    let (old_line, new_line) = numbers[last];
-    let start = (first != last).then(|| {
-        let (old, new) = numbers[first];
-        bonsai_providers::RangeStart {
-            old_line: old,
-            new_line: new,
-            start_position: positions[first],
-            end_position: positions[last],
-        }
-    });
-    Some((
-        (first, last),
-        LineTarget {
-            path: file.path.clone(),
-            old_path: file.old_path.clone(),
-            old_line,
-            new_line,
-            start,
-        },
-    ))
+    let old = start(parts.next(), '-');
+    Some((old, start(parts.next(), '+')))
 }
 
 /// Where each row of a diff sits on both sides, as `(old, new)`: an added
 /// line counts as the old line after it, and a removed line as the new
-/// line after it (`RangeStart::start_position`).
+/// line after it (`RangeStart::start_position`). The whole diff is
+/// walked: [`FileFacts::position`] finds one row's without that, and
+/// this says what it must find.
+#[cfg(test)]
 fn diff_positions(patch: &str) -> Vec<(u32, u32)> {
     let (mut old, mut new) = (0u32, 0u32);
     patch
         .lines()
-        .take(PATCH_LINES)
         .map(|line| {
             let at = (old, new);
             if let Some(header) = line.strip_prefix("@@ ") {
@@ -299,19 +239,198 @@ pub(super) struct FileFacts {
     pub(super) mark: String,
     /// Lines in its diff.
     pub(super) lines: usize,
-    /// The old and new line numbers of the diff lines shown, up to
-    /// [`PATCH_LINES`].
+    /// The old and new line numbers of each line of its diff.
     pub(super) numbers: Vec<(Option<u32>, Option<u32>)>,
+    /// Where each line of its diff starts in the patch, and where one
+    /// after the last would, so the rows of one part are read without
+    /// walking the diff from its start.
+    starts: Vec<u32>,
+    /// The first row that shows each line of the new file (kept or
+    /// added), by line, and each removed line of the old one: where a
+    /// comment on that line goes, found without walking the diff.
+    new_rows: Vec<(u32, u32)>,
+    old_rows: Vec<(u32, u32)>,
 }
 
 impl FileFacts {
     pub(super) fn new(file: &ChangedFile) -> Self {
         let patch = file.patch.as_deref().unwrap_or_default();
+        let numbers: Vec<_> = line_numbers_iter(patch).collect();
+        let mut starts = Vec::with_capacity(numbers.len());
+        let (mut new_rows, mut old_rows) = (Vec::new(), Vec::new());
+        let mut at = 0usize;
+        for (row, (line, &(old, new))) in patch.split('\n').zip(&numbers).enumerate() {
+            starts.push(u32::try_from(at).unwrap_or(u32::MAX));
+            at += line.len() + 1;
+            if line.starts_with("@@") {
+                continue;
+            }
+            let row = u32::try_from(row).unwrap_or(u32::MAX);
+            match (line.starts_with('-'), old, new) {
+                (false, _, Some(new)) => new_rows.push((new, row)),
+                (true, Some(old), _) => old_rows.push((old, row)),
+                _ => {}
+            }
+        }
+        // Where a line after the last would start: the last one's end.
+        starts.push(u32::try_from(at).unwrap_or(u32::MAX));
+        // The first row of each line: sorting keeps rows in their order.
+        for rows in [&mut new_rows, &mut old_rows] {
+            rows.sort_by_key(|(line, _)| *line);
+            rows.dedup_by_key(|(line, _)| *line);
+        }
         Self {
             mark: ReviewProgress::mark(file),
-            lines: patch.lines().count(),
-            numbers: line_numbers_iter(patch).take(PATCH_LINES).collect(),
+            lines: numbers.len(),
+            numbers,
+            starts,
+            new_rows,
+            old_rows,
         }
+    }
+
+    /// Rows `rows` of `patch`, the diff these facts are of: each with
+    /// its row, its text and its line numbers. Only those rows are read.
+    pub(super) fn rows<'a>(
+        &'a self,
+        patch: &'a str,
+        rows: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = (usize, &'a str, (Option<u32>, Option<u32>))> + 'a {
+        let end = rows.end.min(self.numbers.len());
+        (rows.start.min(end)..end).map(move |row| {
+            let from = self.starts[row] as usize;
+            // Up to the line break before the next line.
+            let to = (self.starts[row + 1] as usize - 1).min(patch.len());
+            // A diff these aren't the facts of has no such line.
+            let line = patch.get(from..to.max(from)).unwrap_or_default();
+            (
+                row,
+                line.strip_suffix('\r').unwrap_or(line),
+                self.numbers[row],
+            )
+        })
+    }
+
+    /// Whether these may be the facts of `patch`: they end where it
+    /// does.
+    pub(super) fn is_of(&self, patch: &str) -> bool {
+        self.starts
+            .last()
+            .is_some_and(|end| *end as usize == patch.len() + 1)
+    }
+
+    /// Whether row `row` of `patch` starts a hunk.
+    fn starts_hunk(&self, patch: &str, row: usize) -> bool {
+        self.rows(patch, row..row + 1)
+            .next()
+            .is_some_and(|(_, line, _)| line.starts_with("@@"))
+    }
+
+    /// Where row `row` of `patch` sits on both sides, as `(old, new)`:
+    /// an added line counts as the old line after it, and a removed
+    /// line as the new line after it (`RangeStart::start_position`).
+    /// Found from the numbers of the rows before it in its hunk, not by
+    /// walking the diff from its start.
+    fn position(&self, patch: &str, row: usize) -> (u32, u32) {
+        let Some(&(old, new)) = self.numbers.get(row) else {
+            return (0, 0);
+        };
+        // The side a row has no number on continues from the last row
+        // that had one, or from where the hunk starts.
+        let before = |old_side: bool| {
+            for earlier in (0..row).rev() {
+                let (old, new) = self.numbers[earlier];
+                if let Some(line) = if old_side { old } else { new } {
+                    return line + 1;
+                }
+                let starts = self
+                    .rows(patch, earlier..earlier + 1)
+                    .next()
+                    .and_then(|(_, line, _)| hunk_starts(line));
+                if let Some((old, new)) = starts {
+                    return if old_side { old } else { new };
+                }
+            }
+            0
+        };
+        (
+            old.unwrap_or_else(|| before(true)),
+            new.unwrap_or_else(|| before(false)),
+        )
+    }
+
+    /// The comment target for rows `anchor` to `head` of `file`'s diff,
+    /// which these are the facts of: see [`range_target`]. Only the rows
+    /// between the two are looked at, and each line's numbers are the
+    /// ones already worked out, so picking lines far down a long diff
+    /// costs no walk of it.
+    pub(super) fn range_target(
+        &self,
+        file: &ChangedFile,
+        anchor: usize,
+        head: usize,
+    ) -> Option<((usize, usize), LineTarget)> {
+        let patch = file.patch.as_deref()?;
+        let last_row = self.numbers.len().checked_sub(1)?;
+        let anchor = anchor.min(last_row);
+        let head = head.min(last_row);
+        // Up to the edge of the anchor's hunk: a hunk goes from its
+        // header to the row before the next.
+        let head = if head >= anchor {
+            (anchor + 1..=head)
+                .find(|row| self.starts_hunk(patch, *row))
+                .map_or(head, |next| next - 1)
+        } else {
+            (head + 1..=anchor)
+                .rev()
+                .find(|row| self.starts_hunk(patch, *row))
+                .unwrap_or(head)
+        };
+        let (low, high) = (anchor.min(head), anchor.max(head));
+        let is_line = |r: &usize| self.numbers[*r] != (None, None);
+        let first = (low..=high).find(is_line)?;
+        let last = (low..=high).rev().find(is_line)?;
+        let (old_line, new_line) = self.numbers[last];
+        let start = (first != last).then(|| {
+            let (old, new) = self.numbers[first];
+            bonsai_providers::RangeStart {
+                old_line: old,
+                new_line: new,
+                start_position: self.position(patch, first),
+                end_position: self.position(patch, last),
+            }
+        });
+        Some((
+            (first, last),
+            LineTarget {
+                path: file.path.clone(),
+                old_path: file.old_path.clone(),
+                old_line,
+                new_line,
+                start,
+            },
+        ))
+    }
+
+    /// The row of the diff `comment` shows under: the first that is its
+    /// line, on its side. `None` for a comment on a line the diff
+    /// doesn't hold, which shows under it.
+    pub(super) fn comment_row(&self, comment: &LineComment) -> Option<usize> {
+        let (rows, line) = match (comment.line, comment.old_line) {
+            (Some(line), _) => (&self.new_rows, line),
+            (None, Some(line)) => (&self.old_rows, line),
+            (None, None) => return None,
+        };
+        let at = rows.binary_search_by_key(&line, |(line, _)| *line).ok()?;
+        Some(rows[at].1 as usize)
+    }
+
+    /// [`Self::comment_row`] of each of `comments`.
+    pub(super) fn comment_rows(&self, comments: &[&LineComment]) -> Vec<Option<usize>> {
+        comments
+            .iter()
+            .map(|comment| self.comment_row(comment))
+            .collect()
     }
 }
 
@@ -412,8 +531,8 @@ mod tests {
         for n in 0..37 {
             let _ = write!(patch, "\n+more {n}");
         }
-        let numbers = line_numbers(&patch);
-        assert_eq!(numbers.len(), 100);
+        let facts = FileFacts::new(&changed_file("a.rs", Some(patch.clone())));
+        assert_eq!(facts.numbers.len(), 100);
         let on = |line: Option<u32>, old_line: Option<u32>| LineComment {
             path: "a.rs".into(),
             line,
@@ -451,7 +570,7 @@ mod tests {
             on(None, None),
         ];
         let comments: Vec<&LineComment> = comments.iter().collect();
-        let rows = comment_rows(&patch, &numbers, &comments);
+        let rows = facts.comment_rows(&comments);
         assert_eq!(
             rows,
             [
@@ -468,14 +587,26 @@ mod tests {
         );
         let parts: Vec<usize> = rows.iter().map(|row| part_of(*row, 3)).collect();
         assert_eq!(parts, [0, 1, 1, 1, 1, 1, 2, 2, 2]);
-        // Only the rows shown are looked at: with the first 50, the rest
-        // go under the diff.
-        let rows = comment_rows(&patch, &numbers[..50], &comments);
-        assert_eq!(rows[..4], [Some(39), Some(40), Some(40), None]);
         // A file drawn as one part (viewed, or short) holds them all.
         assert_eq!(part_of(Some(90), 1), 0);
         assert_eq!(part_of(None, 0), 0);
-        assert_eq!(comment_rows(&patch, &numbers, &[]), []);
+        assert_eq!(facts.comment_rows(&[]), []);
+        // Each row is read by where it starts, whichever rows are asked
+        // for, and none past the end.
+        let lines: Vec<&str> = patch.lines().collect();
+        for range in [0..40, 40..80, 80..usize::MAX, 99..100, 100..140] {
+            let read: Vec<(usize, &str)> = facts
+                .rows(&patch, range.clone())
+                .map(|(row, line, numbers)| {
+                    assert_eq!(numbers, facts.numbers[row]);
+                    (row, line)
+                })
+                .collect();
+            let end = range.end.min(100);
+            let start = range.start.min(end);
+            let wanted: Vec<(usize, &str)> = (start..end).map(|row| (row, lines[row])).collect();
+            assert_eq!(read, wanted, "{range:?}");
+        }
     }
 
     #[test]
@@ -505,6 +636,97 @@ mod tests {
                 (None, None),
             ]
         );
+    }
+
+    /// Picking lines used to walk the whole diff three times over; a
+    /// file's facts now answer from the rows picked. What they say is
+    /// what the walk said, for every row and every pair of rows.
+    #[test]
+    fn facts_place_a_range_as_a_walk_of_the_diff_does() {
+        let patch = "@@ -3,6 +3,7 @@ fn main() {\n context\n-old a\n-old b\n+new a\n+new b\n+new c\n context\n\\ No newline at end of file\n@@ -40,3 +41,2 @@\n+added first\n kept\n-gone\n-gone too\n@@ -90 +80,2 @@\n-last\n+last\n+and more";
+        let file = changed_file("a.rs", Some(patch.to_owned()));
+        let facts = FileFacts::new(&file);
+        let positions = diff_positions(patch);
+        let rows = patch.lines().count();
+        for (row, (line, position)) in patch.lines().zip(&positions).enumerate() {
+            // A header's own place is never asked for.
+            if !line.starts_with("@@") {
+                assert_eq!(facts.position(patch, row), *position, "row {row}");
+            }
+        }
+        // The walk, as it was: each row's hunk, numbers and place.
+        let walked = |anchor: usize, head: usize| {
+            let mut hunks = Vec::new();
+            let mut hunk = 0usize;
+            for line in patch.lines() {
+                hunk += usize::from(line.starts_with("@@"));
+                hunks.push(hunk);
+            }
+            let numbers = line_numbers(patch);
+            let anchor = anchor.min(hunks.len() - 1);
+            let head = head.min(hunks.len() - 1);
+            let head = if head >= anchor {
+                (anchor..=head)
+                    .take_while(|r| hunks[*r] == hunks[anchor])
+                    .last()?
+            } else {
+                (head..=anchor)
+                    .rev()
+                    .take_while(|r| hunks[*r] == hunks[anchor])
+                    .last()?
+            };
+            let (low, high) = (anchor.min(head), anchor.max(head));
+            let is_line = |r: &usize| numbers[*r] != (None, None);
+            let first = (low..=high).find(is_line)?;
+            let last = (low..=high).rev().find(is_line)?;
+            Some((
+                (first, last),
+                numbers[last],
+                (first != last).then(|| (numbers[first], positions[first], positions[last])),
+            ))
+        };
+        for anchor in 0..rows + 2 {
+            for head in 0..rows + 2 {
+                let got = facts
+                    .range_target(&file, anchor, head)
+                    .map(|(rows, target)| {
+                        (
+                            rows,
+                            (target.old_line, target.new_line),
+                            target.start.map(|start| {
+                                (
+                                    (start.old_line, start.new_line),
+                                    start.start_position,
+                                    start.end_position,
+                                )
+                            }),
+                        )
+                    });
+                assert_eq!(got, walked(anchor, head), "{anchor} to {head}");
+            }
+        }
+    }
+
+    /// Before, a file's facts and the lines a comment could go on
+    /// stopped at 400 rows of its diff.
+    #[test]
+    fn a_long_diff_has_every_line() {
+        use std::fmt::Write as _;
+        let mut patch = "@@ -0,0 +1,1000 @@".to_owned();
+        for n in 1..=1000 {
+            let _ = write!(patch, "\n+line {n}");
+        }
+        let file = changed_file("big.rs", Some(patch));
+        let facts = FileFacts::new(&file);
+        assert_eq!(facts.numbers.len(), 1001);
+        let ((first, last), target) = range_target(&file, 900, 900).unwrap();
+        assert_eq!((first, last), (900, 900));
+        assert_eq!(target.new_line, Some(900));
+        // A range near the end, dragged upwards.
+        let ((first, last), target) = range_target(&file, 1000, 990).unwrap();
+        assert_eq!((first, last), (990, 1000));
+        assert_eq!(target.new_line, Some(1000));
+        assert_eq!(target.start.unwrap().new_line, Some(990));
     }
 
     fn line_comment(body: &str, line: u32, start_line: Option<u32>) -> LineComment {
@@ -678,9 +900,12 @@ mod tests {
             assert_eq!(facts.mark, ReviewProgress::mark(&file));
             let patch = file.patch.as_deref().unwrap_or_default();
             assert_eq!(facts.lines, patch.lines().count());
-            let mut numbers = line_numbers(patch);
-            numbers.truncate(PATCH_LINES);
-            assert_eq!(facts.numbers, numbers);
+            assert_eq!(facts.numbers, line_numbers(patch));
+            let read: Vec<&str> = facts
+                .rows(patch, 0..usize::MAX)
+                .map(|(_, line, _)| line)
+                .collect();
+            assert_eq!(read, patch.lines().collect::<Vec<_>>());
         }
         assert_eq!(
             ReviewProgress::mark(&changed_file("a.rs", Some(String::new()))),

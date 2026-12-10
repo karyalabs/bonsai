@@ -994,9 +994,96 @@ pub struct Check {
     pub state: CheckState,
     /// Where its details are.
     pub url: Option<String>,
+    /// The CI run it is part of, by the id [`Provider::ci_run_jobs`] and
+    /// [`Provider::rerun_ci_run`] know it by: a GitHub Actions workflow
+    /// run, a GitLab or Bitbucket pipeline, a Gitea or Forgejo Actions
+    /// run, an Azure Pipelines build. `None` for a status some other
+    /// service posted, which only its own page shows, and for a job
+    /// listed by [`Provider::ci_run_jobs`], whose run was asked for.
+    pub run: Option<u64>,
     /// The job's id in its CI run, for reading its log; `None` for a
     /// status that isn't a job Bonsai can read.
     pub job: Option<String>,
+}
+
+/// The CI runs of the failed ones of `checks`, each once.
+pub(crate) fn failed_runs(checks: &[Check]) -> Vec<u64> {
+    let mut runs: Vec<u64> = checks
+        .iter()
+        .filter(|check| check.state == CheckState::Failure)
+        .filter_map(|check| check.run)
+        .collect();
+    runs.sort_unstable();
+    runs.dedup();
+    runs
+}
+
+/// Why none of a commit's or pull request's failed checks is started
+/// again: none is a run of `provider`'s own CI that is `whose`.
+pub(crate) fn no_failed_runs<P: Provider + ?Sized>(provider: &P, whose: &str) -> Error {
+    Error::Rejected(format!(
+        "None of the failed checks are {} runs{whose} Bonsai can start again.",
+        provider.kind().name()
+    ))
+}
+
+/// Starts each of `runs` again, only its failed jobs where the host can:
+/// for the hosts that have no call of their own for a commit's failed
+/// checks. Every run is tried, whatever came of the ones before it.
+/// Returns how many were started, or [`Error::PartlyStarted`] when some
+/// couldn't be.
+pub(crate) async fn rerun_runs<P: Provider + ?Sized>(
+    provider: &P,
+    token: &str,
+    full_name: &str,
+    runs: &[u64],
+) -> Result<usize> {
+    let mut results = Vec::with_capacity(runs.len());
+    for run in runs {
+        results.push(provider.rerun_ci_run(token, full_name, *run, true).await);
+    }
+    started_of(results)
+}
+
+/// How many of the runs that were started again did start, from what
+/// came of each: [`Error::PartlyStarted`] with the first error when some
+/// didn't, or that error itself when there was only one run.
+pub(crate) fn started_of(results: Vec<Result<()>>) -> Result<usize> {
+    let of = results.len();
+    let mut first = None;
+    let mut started = 0;
+    for result in results {
+        match result {
+            Ok(()) => started += 1,
+            Err(error) => {
+                first.get_or_insert(error);
+            }
+        }
+    }
+    match first {
+        None => Ok(started),
+        Some(error) if of == 1 => Err(error),
+        Some(error) => Err(Error::PartlyStarted {
+            started,
+            of,
+            error: Box::new(error),
+        }),
+    }
+}
+
+/// Starts the CI runs of the failed ones of `checks` again
+/// ([`rerun_runs`]), or says that none can be.
+pub(crate) async fn rerun_failed_runs<P: Provider + ?Sized>(
+    provider: &P,
+    token: &str,
+    full_name: &str,
+    checks: &[Check],
+) -> Result<usize> {
+    let runs = failed_runs(checks);
+    if runs.is_empty() {
+        return Err(no_failed_runs(provider, ""));
+    }
+    rerun_runs(provider, token, full_name, &runs).await
 }
 
 /// What an SSH key added to an account is for.
@@ -1484,6 +1571,15 @@ pub enum Error {
     /// second time.
     #[error("{error}")]
     PartlySent { sent: usize, error: Box<Error> },
+    /// Failed CI runs were started again one at a time, and `error`
+    /// stopped some: `started` of the `of` tried are running, the first
+    /// that couldn't be said `error`.
+    #[error("Started {started} of {of} failed runs again. {error}")]
+    PartlyStarted {
+        started: usize,
+        of: usize,
+        error: Box<Error>,
+    },
 }
 
 impl Error {
@@ -1492,8 +1588,19 @@ impl Error {
     pub fn retry_at(&self) -> Option<u64> {
         match self {
             Self::RateLimited(_, at) => *at,
-            Self::PartlySent { error, .. } => error.retry_at(),
+            Self::PartlySent { error, .. } | Self::PartlyStarted { error, .. } => error.retry_at(),
             _ => None,
+        }
+    }
+
+    /// How many failed CI runs were started again before this stopped
+    /// the rest ([`Self::PartlyStarted`]): their checks are worth
+    /// reading again.
+    #[must_use]
+    pub fn runs_started(&self) -> usize {
+        match self {
+            Self::PartlyStarted { started, .. } => *started,
+            _ => 0,
         }
     }
 
@@ -1510,7 +1617,9 @@ impl Error {
             Self::Status { status, .. } => {
                 !(400..500).contains(status) || matches!(status, 408 | 429)
             }
-            Self::PartlySent { error, .. } => error.is_no_answer(),
+            Self::PartlySent { error, .. } | Self::PartlyStarted { error, .. } => {
+                error.is_no_answer()
+            }
             _ => false,
         }
     }
@@ -2097,14 +2206,21 @@ pub trait Provider: Send + Sync {
         self.checks(token, full_name, sha)
     }
 
-    /// Whether failed checks can be started again from Bonsai: GitHub
-    /// Actions and GitLab pipelines can.
+    /// Whether failed checks can be started again from Bonsai: the ones
+    /// that are runs of the host's own CI can, on every host.
     fn can_rerun_checks(&self) -> bool {
         false
     }
 
+    /// What the button that starts failed checks again says: the host's
+    /// own words for what it starts. Most run a run's failed jobs again;
+    /// one that can only start the whole run again says so.
+    fn rerun_checks_label(&self) -> &'static str {
+        "Re-run Failed Jobs"
+    }
+
     /// Starts the failed CI runs on a commit again. Returns how many runs
-    /// were started.
+    /// were started; when only some could be, [`Error::PartlyStarted`].
     fn rerun_failed_checks<'a>(
         &'a self,
         _token: &'a str,
@@ -2117,6 +2233,21 @@ pub trait Provider: Send + Sync {
                 "{name} checks can't be run again from Bonsai."
             )))
         })
+    }
+
+    /// Starts the failed CI runs of pull request `number`, whose head
+    /// commit is `sha`, again: those of [`Self::pull_checks`] that are
+    /// the pull request's own, not every failed run that happens to be
+    /// on its head commit. Returns how many runs were started; when
+    /// only some could be, [`Error::PartlyStarted`].
+    fn rerun_failed_pull_checks<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        _number: u64,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<usize>> {
+        self.rerun_failed_checks(token, full_name, sha)
     }
 
     /// Whether open pull requests across all repositories can be listed by
