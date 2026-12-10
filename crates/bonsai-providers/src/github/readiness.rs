@@ -16,7 +16,13 @@ use crate::{
 /// One query for everything GitHub knows about the merge. Branch rules
 /// that non-admins may read come from `refUpdateRule`; which checks are
 /// required from each check's `isRequired`.
-const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { viewerPermission pullRequest(number: $number) { state isDraft viewerCanMergeAsAdmin isCrossRepository maintainerCanModify headRepository { url sshUrl owner { login } } mergeable mergeStateStatus reviewDecision isMergeQueueEnabled isInMergeQueue mergeQueueEntry { position state estimatedTimeToMerge } baseRefName baseRef { refUpdateRule { requiredApprovingReviewCount requiredStatusCheckContexts requiresConversationResolution } } reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug } } } } latestOpinionatedReviews(first: 50) { nodes { state author { login } } } reviewThreads(first: 100) { nodes { isResolved } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) } ... on StatusContext { context state isRequired(pullRequestNumber: $number) } } } } } } } } } }";
+/// The review threads after the first hundred, a hundred at a time.
+const MORE_THREADS: &str = "query($owner: String!, $name: String!, $number: Int!, $after: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { isResolved } } } } }";
+/// How many more pages of review threads are read to count the
+/// unresolved ones: past these the count isn't known.
+const MORE_THREAD_PAGES: usize = 50;
+
+const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { viewerPermission pullRequest(number: $number) { state isDraft viewerCanMergeAsAdmin isCrossRepository maintainerCanModify headRepository { url sshUrl owner { login } } mergeable mergeStateStatus reviewDecision isMergeQueueEnabled isInMergeQueue mergeQueueEntry { position state estimatedTimeToMerge } baseRefName baseRef { refUpdateRule { requiredApprovingReviewCount requiredStatusCheckContexts requiresConversationResolution } } reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug } } } } latestOpinionatedReviews(first: 50) { nodes { state author { login } } } reviewThreads(first: 100) { pageInfo { hasNextPage endCursor } nodes { isResolved } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) } ... on StatusContext { context state isRequired(pullRequestNumber: $number) } } } } } } } } } }";
 
 impl<C: HttpClient> GitHub<C> {
     pub(super) async fn readiness(
@@ -39,7 +45,7 @@ impl<C: HttpClient> GitHub<C> {
             repository.viewer_permission.as_deref(),
             Some("READ" | "TRIAGE")
         );
-        let pull = repository.pull_request.ok_or(Error::NotFound)?;
+        let mut pull = repository.pull_request.ok_or(Error::NotFound)?;
         // Rulesets aren't in `refUpdateRule`; a host without them, or a
         // token that can't read them, leaves the classic rules alone. A
         // host that couldn't be reached hasn't said there are none: the
@@ -52,7 +58,49 @@ impl<C: HttpClient> GitHub<C> {
             Err(error) if error.is_no_answer() => return Err(error),
             Err(_) => Vec::new(),
         };
+        // GitHub answers with a hundred threads at once, and counts no
+        // unresolved ones itself: where they hold the merge back, the
+        // rest are read too, so one past the first hundred still counts.
+        if requires_resolution(&pull, &rules) {
+            self.more_threads(token, owner, name, number, &mut pull)
+                .await?;
+        }
         Ok(Some(readiness(pull, &rules, can_write)))
+    }
+
+    /// Reads the review threads after the ones `pull` came with into it,
+    /// as far as GitHub lists them.
+    async fn more_threads(
+        &self,
+        token: &str,
+        owner: &str,
+        name: &str,
+        number: u64,
+        pull: &mut Pull,
+    ) -> Result<()> {
+        let Some(threads) = pull.review_threads.as_mut() else {
+            return Ok(());
+        };
+        for _ in 0..MORE_THREAD_PAGES {
+            let Some(after) = threads.next_page() else {
+                return Ok(());
+            };
+            let data: MoreData = self
+                .graphql(
+                    token,
+                    MORE_THREADS,
+                    json!({ "owner": owner, "name": name, "number": number, "after": after }),
+                )
+                .await?;
+            let page = data
+                .repository
+                .and_then(|r| r.pull_request)
+                .and_then(|p| p.review_threads)
+                .ok_or(Error::NotFound)?;
+            threads.nodes.extend(page.nodes);
+            threads.page_info = page.page_info;
+        }
+        Ok(())
     }
 
     /// The rules from rulesets that apply to `branch`.
@@ -119,8 +167,23 @@ impl<C: HttpClient> GitHub<C> {
 
 /// Puts GitHub's answers together into blockers, in the order a person
 /// would deal with them.
+/// Whether the base branch's rules hold a merge back until every review
+/// thread is resolved.
+fn requires_resolution(pull: &Pull, rules: &[Rule]) -> bool {
+    pull.base_ref
+        .as_ref()
+        .and_then(|r| r.ref_update_rule.as_ref())
+        .is_some_and(|r| r.requires_conversation_resolution)
+        || rules.iter().any(|r| {
+            r.parameters
+                .as_ref()
+                .is_some_and(|p| p.thread_resolution == Some(true))
+        })
+}
+
 fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
     let mut blockers = Vec::new();
+    let resolve = requires_resolution(&pull, rules);
     // A fork that was deleted has no repository left to fetch from.
     let fork = pull
         .head_repository
@@ -251,14 +314,12 @@ fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
         _ => {}
     }
 
-    let resolve = classic
+    // Threads GitHub has that weren't read may be unresolved too: the
+    // count is then of some of them, and isn't given.
+    let all_read = pull
+        .review_threads
         .as_ref()
-        .is_some_and(|r| r.requires_conversation_resolution)
-        || rules.iter().any(|r| {
-            r.parameters
-                .as_ref()
-                .is_some_and(|p| p.thread_resolution == Some(true))
-        });
+        .is_none_or(|threads| threads.next_page().is_none());
     let unresolved = pull.review_threads.map_or_default(|t| {
         t.nodes
             .into_iter()
@@ -268,7 +329,7 @@ fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
     });
     if resolve && unresolved > 0 {
         blockers.push(MergeBlocker::UnresolvedConversations(
-            u32::try_from(unresolved).ok(),
+            u32::try_from(unresolved).ok().filter(|_| all_read),
         ));
     }
 
@@ -372,8 +433,54 @@ struct Pull {
     base_ref: Option<BaseRef>,
     review_requests: Option<Nodes<ReviewRequest>>,
     latest_opinionated_reviews: Option<Nodes<Review>>,
-    review_threads: Option<Nodes<Thread>>,
+    review_threads: Option<Threads>,
     commits: Nodes<CommitNode>,
+}
+
+/// A page of a pull request's review threads.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Threads {
+    page_info: Option<PageInfo>,
+    #[serde(default = "Vec::new")]
+    nodes: Vec<Option<Thread>>,
+}
+
+impl Threads {
+    /// Where the threads after these start, when GitHub has more.
+    fn next_page(&self) -> Option<&str> {
+        self.page_info
+            .as_ref()
+            .filter(|info| info.has_next_page)?
+            .end_cursor
+            .as_deref()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageInfo {
+    #[serde(default)]
+    has_next_page: bool,
+    end_cursor: Option<String>,
+}
+
+/// What [`MORE_THREADS`] answers.
+#[derive(Deserialize)]
+struct MoreData {
+    repository: Option<MoreRepository>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoreRepository {
+    pull_request: Option<MorePull>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MorePull {
+    review_threads: Option<Threads>,
 }
 
 /// The repository a pull request's branch is in.
