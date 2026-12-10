@@ -18,6 +18,10 @@ use std::{
 
 use crate::{CancelToken, Repository, Result};
 
+/// A bitmap that takes longer than this to size everything is too stale
+/// to beat the long way.
+const STALE_BITMAP: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// At most this many branches are measured, in name order.
 const MAX_BRANCHES: usize = 200;
 
@@ -331,10 +335,15 @@ impl Repository {
             && !self.is_shallow().unwrap_or(true)
     }
 
-    /// [`Self::disk_usage`] from a bitmap: each group's room is what it
-    /// reaches and nothing else does, which a bitmap counts exactly. As
-    /// the long way, what the reflog shares with a branch or the stashes
-    /// stays theirs.
+    /// [`Self::disk_usage`] from a bitmap: each group's room is what
+    /// everything reaches less what everything but the group reaches.
+    /// Sizes without negatives are exact however much the bitmap covers
+    /// (negatives without one only trim at the boundary); with it, each is
+    /// quick. As the long way, what the reflog shares with a branch or the
+    /// stashes stays theirs.
+    ///
+    /// # Errors
+    /// When the bitmap is too stale to be quick: the long way is cheaper.
     fn disk_usage_from_bitmap(
         &self,
         branches: &[&str],
@@ -343,7 +352,7 @@ impl Repository {
         cancel: Option<&CancelToken>,
     ) -> Result<DiskUsage> {
         let git = self.git();
-        let measure = |positive: Vec<OsString>, negative: Vec<OsString>| -> Result<u64> {
+        let measure = |refs: Vec<OsString>, with_stashes: bool| -> Result<u64> {
             let mut args: Vec<OsString> = [
                 "rev-list",
                 "--objects",
@@ -352,9 +361,10 @@ impl Repository {
             ]
             .map(OsString::from)
             .to_vec();
-            args.extend(positive);
-            args.push("--not".into());
-            args.extend(negative);
+            args.extend(refs);
+            if with_stashes {
+                args.extend(stashes.iter().cloned());
+            }
             let mut command = git
                 .command(args)
                 .env("GIT_NO_LAZY_FETCH", "1")
@@ -368,13 +378,20 @@ impl Repository {
                 .parse::<u64>()
                 .map_err(|_| crate::Error::Refused("Git didn't say how much room.".to_owned()))
         };
+        let started = std::time::Instant::now();
+        let total = measure(vec!["--all".into()], true)?;
+        if started.elapsed() > STALE_BITMAP {
+            return Err(crate::Error::Refused(
+                "The bitmap is too old to help.".to_owned(),
+            ));
+        }
         let mut usage = DiskUsage::default();
         for name in branches {
-            // Every other ref, and every stash.
-            let mut negative = vec![OsString::from(format!("--exclude={name}")), "--all".into()];
-            negative.extend(stashes.iter().cloned());
-            let bytes = match measure(vec![(*name).into()], negative) {
-                Ok(bytes) => bytes,
+            let bytes = match measure(
+                vec![format!("--exclude={name}").into(), "--all".into()],
+                true,
+            ) {
+                Ok(rest) => total.saturating_sub(rest),
                 Err(crate::Error::Cancelled) => return Err(crate::Error::Cancelled),
                 // Left out, as the long way leaves out a branch it can't walk.
                 Err(_) => continue,
@@ -387,15 +404,13 @@ impl Repository {
             }
         }
         if !stashes.is_empty() {
-            usage.stashes = measure(
-                stashes.to_vec(),
-                vec!["--exclude=refs/stash".into(), "--all".into()],
-            )?;
+            // Without the stash ref and its older entries.
+            let rest = measure(vec!["--exclude=refs/stash".into(), "--all".into()], false)?;
+            usage.stashes = total.saturating_sub(rest);
         }
         if reflog {
-            let mut negative: Vec<OsString> = vec!["--all".into()];
-            negative.extend(stashes.iter().cloned());
-            usage.reflog_only = measure(vec!["--reflog".into()], negative)?;
+            usage.reflog_only =
+                measure(vec!["--reflog".into(), "--all".into()], true)?.saturating_sub(total);
         }
         usage
             .branches
@@ -480,6 +495,20 @@ mod tests {
         git(root, &["switch", "-qc", "late"]);
         commit(root, "late.bin", 8, 12_000, "Late");
         git(root, &["switch", "-q", "main"]);
+        // Every ref moves on past the bitmap, and a branch brings back a
+        // file the bitmap holds: still exact.
+        for (branch, seed) in [("main", 10), ("assets", 11), ("stack", 12), ("picked", 13)] {
+            git(root, &["switch", "-q", branch]);
+            commit(root, "moved.bin", seed, 3_000, "Move on");
+        }
+        git(root, &["switch", "-q", "late"]);
+        // What only the reflog reached.
+        std::fs::write(root.join("drop.bin"), noise(7, 35_000)).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "Bring back the dropped file"]);
+        git(root, &["switch", "-q", "main"]);
+        std::fs::write(root.join("a.bin"), noise(14, 9_000)).unwrap();
+        git(root, &["stash", "-q"]);
 
         let repository = Repository::open(&Git::locate(None).unwrap(), root).unwrap();
         assert!(repository.has_bitmap());
@@ -491,10 +520,11 @@ mod tests {
                 .iter()
                 .map(|b| b.name.as_str())
                 .collect::<Vec<_>>(),
-            ["stack", "late", "picked"]
+            ["late", "stack", "picked", "assets"]
         );
+        // The dropped file is on a branch again: only its commit is left.
         assert!(
-            fast.stashes > 30_000 && fast.reflog_only > 30_000,
+            fast.stashes > 30_000 && fast.reflog_only < 1_000,
             "{fast:?}"
         );
         let names = ["picked".to_owned()];

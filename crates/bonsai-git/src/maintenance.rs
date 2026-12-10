@@ -331,24 +331,37 @@ impl Repository {
     }
 
     /// Whether Optimize should write a reachability bitmap: nobody chose
-    /// either way, and every object is in this repository (no alternates,
-    /// not a partial clone), as a bitmap must cover.
+    /// either way (`repack.writeBitmaps`, or its old name
+    /// `pack.writeBitmaps`), every object is in this repository (no
+    /// alternates, not a partial or shallow clone), and no pack is kept
+    /// (`.keep`): told to write one, Git would copy kept packs' objects.
     fn wants_bitmap(&self) -> bool {
         let git = self.git();
-        let chosen = git
-            .run_unchecked(
-                &git.command(["config", "--get", "repack.writeBitmaps"])
+        let chosen = ["repack.writeBitmaps", "pack.writeBitmaps"]
+            .iter()
+            .any(|key| {
+                git.run_unchecked(&git.command(["config", "--get", key]).cwd(self.root()))
+                    .is_ok_and(|output| output.status.success())
+            });
+        let path = |name: &str| {
+            git.run(
+                &git.command(["rev-parse", "--git-path", name])
                     .cwd(self.root()),
             )
-            .is_ok_and(|output| !output.stdout_lossy().trim().is_empty());
-        let alternates = git
-            .run(
-                &git.command(["rev-parse", "--git-path", "objects/info/alternates"])
-                    .cwd(self.root()),
-            )
-            .is_ok_and(|output| self.root().join(output.stdout_lossy().trim()).exists());
+            .ok()
+            .map(|output| self.root().join(output.stdout_lossy().trim()))
+        };
+        let alternates = path("objects/info/alternates").is_none_or(|path| path.exists());
+        let kept = path("objects/pack").is_none_or(|packs| {
+            std::fs::read_dir(packs).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| entry.path().extension().is_some_and(|e| e == "keep"))
+            })
+        });
         !chosen
             && !alternates
+            && !kept
             && !self.is_partial().unwrap_or(true)
             && !self.is_shallow().unwrap_or(true)
     }
