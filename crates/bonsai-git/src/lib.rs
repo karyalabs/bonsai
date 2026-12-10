@@ -24,6 +24,7 @@ mod diagnose;
 mod diff;
 mod disk_usage;
 mod dropped;
+mod duplicates;
 mod error;
 mod export_rules;
 mod external_tool;
@@ -127,6 +128,9 @@ pub use diff::{
 };
 pub use disk_usage::{BranchUsage, DiskUsage};
 pub use dropped::DroppedStash;
+pub use duplicates::{
+    DuplicateCopy, DuplicateFix, DuplicateGroup, Duplicates, MOST_DUPLICATE_CHECKS,
+};
 pub use error::{Error, Result};
 pub use export_rules::{
     ExportRule, ExportRuleKind, ExportRules, USUALLY_LEFT_OUT, attribute_pattern, literal_pattern,
