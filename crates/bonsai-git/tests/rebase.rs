@@ -806,3 +806,117 @@ fn stacked_branches_move_along_with_update_refs() {
     assert_eq!(subject("part-1~1"), "One, reworded");
     assert_eq!(f.run(&["rev-parse", "elsewhere"]), elsewhere);
 }
+
+#[test]
+fn edits_commits_across_a_merge_and_keeps_it() {
+    let f = Fixture::new();
+    let base = f.run(&["rev-parse", "HEAD~3"]).trim().to_owned();
+    f.run(&["switch", "-qc", "side", "HEAD~1"]);
+    f.commit("side work", "side.txt");
+    f.run(&["switch", "-q", "main"]);
+    f.run(&["merge", "-q", "--no-ff", "side", "-m", "Merge side"]);
+    f.commit("six", "six.txt");
+
+    // The plain list refuses; the one across merges leaves the merge out.
+    assert!(f.repository.rebase_steps(Some(&base)).is_err());
+    let (mut steps, merges) = f
+        .repository
+        .rebase_steps_across_merges(Some(&base))
+        .unwrap();
+    assert_eq!(merges, 1);
+    let names: Vec<&str> = steps.iter().map(bonsai_git::RebaseStep::summary).collect();
+    assert_eq!(names, ["three", "four", "five", "side work", "six"]);
+
+    // Moving or folding is refused, and nothing changes.
+    let head = f.run(&["rev-parse", "HEAD"]);
+    let mut moved = steps.clone();
+    moved.swap(0, 1);
+    assert!(
+        f.repository
+            .rebase_interactive(Some(&base), &moved)
+            .is_err()
+    );
+    let mut folded = steps.clone();
+    folded[1].action = RebaseAction::Fixup;
+    assert!(
+        f.repository
+            .rebase_interactive(Some(&base), &folded)
+            .is_err()
+    );
+    assert_eq!(f.run(&["rev-parse", "HEAD"]), head);
+
+    // Reword before the merge, re-author the merged commit, drop one after
+    // it, and test each commit on the way.
+    steps[0].action = RebaseAction::Reword;
+    steps[0].new_message = Some("three, reworded".to_owned());
+    steps[3].action = RebaseAction::Reword;
+    steps[3].new_author = Some("Grace Hopper <grace@example.com>".to_owned());
+    steps[4].action = RebaseAction::Drop;
+    let result = f
+        .repository
+        .rebase_interactive_running(Some(&base), &steps, Some("test -f base.txt"))
+        .unwrap();
+    assert_eq!(result, Integration::Completed);
+    let graph = f.run(&["log", "--format=%s|%an|%p", "--topo-order"]);
+    let lines: Vec<&str> = graph.lines().collect();
+    assert!(lines[0].starts_with("Merge side|"), "{graph}");
+    assert_eq!(lines[0].split('|').nth(2).unwrap().split(' ').count(), 2);
+    assert!(graph.contains("side work|Grace Hopper|"), "{graph}");
+    assert!(graph.contains("three, reworded|Ada Lovelace|"), "{graph}");
+    assert!(!graph.contains("six|"), "{graph}");
+    assert!(f.root.join("five.txt").exists());
+}
+
+#[test]
+fn keeps_a_merge_resolved_by_hand_out_of_reach() {
+    let f = Fixture::new();
+    let base = f.run(&["rev-parse", "HEAD~2"]).trim().to_owned();
+    f.run(&["config", "rebase.autoSquash", "true"]);
+    f.run(&["switch", "-qc", "side", "HEAD~1"]);
+    f.commit("side says hi", "five.txt");
+    f.run(&["switch", "-q", "main"]);
+    // Both changed five.txt: resolved by hand.
+    let _ = git().run_unchecked(
+        &git()
+            .command(["merge", "-q", "side", "-m", "Merge side"])
+            .cwd(&f.root),
+    );
+    std::fs::write(f.root.join("five.txt"), "both").unwrap();
+    f.run(&["add", "."]);
+    f.run(&["commit", "-qm", "Merge side"]);
+    f.commit("fixup! six", "six.txt");
+
+    let (mut steps, _) = f
+        .repository
+        .rebase_steps_across_merges(Some(&base))
+        .unwrap();
+    let names: Vec<&str> = steps.iter().map(bonsai_git::RebaseStep::summary).collect();
+    assert_eq!(names, ["four", "five", "side says hi", "fixup! six"]);
+    // Rewording a commit the merge brings in would lose the resolution.
+    steps[1].action = RebaseAction::Reword;
+    steps[1].new_message = Some("five again".to_owned());
+    let error = f
+        .repository
+        .rebase_interactive(Some(&base), &steps)
+        .unwrap_err();
+    assert!(error.to_string().contains("by hand"), "{error}");
+    // After the merge is fine, and autoSquash in the config doesn't fold
+    // the fixup! commit; the test command runs after the merge too.
+    steps[1].action = RebaseAction::Pick;
+    steps[1].new_message = None;
+    steps[3].action = RebaseAction::Reword;
+    steps[3].new_message = Some("six".to_owned());
+    let result = f
+        .repository
+        .rebase_interactive_running(Some(&base), &steps, Some("echo x >> ../ran"))
+        .unwrap();
+    assert_eq!(result, Integration::Completed);
+    let subjects = f.run(&["log", "--format=%s", "-2"]);
+    assert_eq!(subjects, "six\nMerge side\n");
+    let ran = std::fs::read_to_string(f.root.join("../ran")).unwrap();
+    assert_eq!(ran.lines().count(), 5, "four picks and one merge");
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("five.txt")).unwrap(),
+        "both"
+    );
+}

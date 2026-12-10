@@ -43,6 +43,11 @@ const PAUSED_ACTIONS: [RebaseAction; 5] = [
     RebaseAction::Drop,
 ];
 
+/// What commits can do when merges among them are kept: they stay in
+/// order, so none can fold into another.
+const ACROSS_MERGES_ACTIONS: [RebaseAction; 3] =
+    [RebaseAction::Pick, RebaseAction::Reword, RebaseAction::Drop];
+
 pub enum RebaseEvent {
     Dismissed,
 }
@@ -87,6 +92,11 @@ pub struct RebaseSheet {
     paused: bool,
     /// That rebase's plan as read, once it has loaded.
     plan: Option<bonsai_git::RebasePlan>,
+    /// The commits include merges, which are kept as they are: commits
+    /// stay in order and can't fold into each other.
+    across_merges: bool,
+    /// How many merges there are among them.
+    merges: usize,
 }
 
 impl EventEmitter<RebaseEvent> for RebaseSheet {}
@@ -112,8 +122,10 @@ impl RebaseSheet {
         Self::build(model, None, Vec::new(), true, window, cx)
     }
 
-    fn actions(&self) -> &'static [RebaseAction; 5] {
-        if self.paused {
+    fn actions(&self) -> &'static [RebaseAction] {
+        if self.across_merges {
+            &ACROSS_MERGES_ACTIONS
+        } else if self.paused {
             &PAUSED_ACTIONS
         } else {
             &ACTIONS
@@ -134,12 +146,12 @@ impl RebaseSheet {
             if paused {
                 repository
                     .rebase_plan()
-                    .map(|plan| (plan.steps.clone(), Some(plan)))
+                    .map(|plan| (plan.steps.clone(), Some(plan), 0))
                     .map_err(|e| e.to_string())
             } else {
                 repository
-                    .rebase_steps(task_base.as_ref().map(Oid::as_str))
-                    .map(|steps| (steps, None))
+                    .rebase_steps_across_merges(task_base.as_ref().map(Oid::as_str))
+                    .map(|(steps, merges)| (steps, None, merges))
                     .map_err(|e| e.to_string())
             }
         });
@@ -147,23 +159,35 @@ impl RebaseSheet {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok((steps, _)) if steps.is_empty() => {
+                    Ok((steps, _, _)) if steps.is_empty() => {
                         this.status =
                             Status::Failed("There are no commits to edit after this one.".into());
                     }
-                    Ok((mut steps, plan)) => {
+                    Ok((mut steps, plan, merges)) => {
                         this.original = steps.iter().map(|s| s.oid.clone()).collect();
+                        this.across_merges = merges > 0;
+                        this.merges = merges;
                         if plan.is_some() {
                             this.plan = plan;
-                        } else {
+                        } else if merges == 0 {
                             this.lined_up = bonsai_git::autosquash(&mut steps);
                         }
                         this.steps = steps;
                         this.status = Status::Ready;
                         for (oid, action) in std::mem::take(&mut this.preset) {
+                            // Folding can't be done across merges; the
+                            // sheet says why.
+                            if merges > 0 && action.joins() {
+                                continue;
+                            }
                             let Some(index) = this.steps.iter().position(|s| s.oid == oid) else {
                                 this.status = Status::Failed(
-                                    "That commit isn't on the current branch.".into(),
+                                    if merges > 0 {
+                                        "That commit is a merge, which is kept as it is."
+                                    } else {
+                                        "That commit isn't on the current branch."
+                                    }
+                                    .into(),
                                 );
                                 break;
                             };
@@ -243,6 +267,8 @@ impl RebaseSheet {
             lined_up: 0,
             paused,
             plan: None,
+            across_merges: false,
+            merges: 0,
         }
     }
 
@@ -323,7 +349,7 @@ impl RebaseSheet {
 
     /// Moves the step at `from` to `to` (counted after it leaves `from`).
     pub fn move_step(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        if from >= self.steps.len() || to >= self.steps.len() {
+        if self.across_merges || from >= self.steps.len() || to >= self.steps.len() {
             return;
         }
         let editing = self.editing.map(|i| self.steps[i].oid.clone());
@@ -345,6 +371,14 @@ impl RebaseSheet {
                 )),
                 _ => None,
             };
+        }
+        if self.across_merges
+            && let Some(step) = self.steps.iter().find(|s| s.action.joins())
+        {
+            return Some(format!(
+                "\u{201c}{}\u{201d} can't be folded into another commit while merges are kept. Pick it, or start from a commit after the merge.",
+                step.summary()
+            ));
         }
         match first {
             None if self.base.is_none() => {
@@ -494,7 +528,8 @@ impl RebaseSheet {
             .or(branch.upstream.as_ref())
             .filter(|u| !u.gone)?;
         let ahead = usize::try_from(upstream.ahead).unwrap_or(usize::MAX);
-        let pushed = self.original.len().saturating_sub(ahead);
+        // `ahead` counts merges, which aren't steps.
+        let pushed = (self.original.len() + self.merges).saturating_sub(ahead);
         (pushed > 0).then(|| (pushed, upstream.name.clone()))
     }
 
@@ -517,17 +552,29 @@ impl RebaseSheet {
     }
 
     fn render_row(&self, index: usize, cx: &mut Context<Self>) -> SortableRow {
+        let step = &self.steps[index];
+        SortableRow::new(
+            SharedString::from(format!("rebase.row.{}", step.oid)),
+            step.summary().to_owned(),
+            self.row_builder(index, cx),
+        )
+    }
+
+    /// Draws the row of the step at `index`, in the list or as it's dragged.
+    fn row_builder(
+        &self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&mut Window, &mut gpui_kit::App) -> gpui_kit::AnyElement + 'static + use<> {
         let step = self.steps[index].clone();
         let editing = self.editing == Some(index);
         let actions = self.actions();
         let paused = self.paused;
+        let fixed = self.across_merges;
         let this = cx.entity().downgrade();
-        let label = step.summary().to_owned();
         let new_message = self.new_message_of(index);
-        SortableRow::new(
-            SharedString::from(format!("rebase.row.{}", step.oid)),
-            label,
-            move |_, cx| {
+        {
+            move |_: &mut Window, cx: &mut gpui_kit::App| {
                 let theme = UiTheme::read(cx).clone();
                 let c = &theme.colors;
                 let dropped = step.action == RebaseAction::Drop;
@@ -582,12 +629,14 @@ impl RebaseSheet {
                     .px(px(8.))
                     .rounded(px(6.))
                     .when(editing, |this| this.bg(c.accent))
-                    .child(
-                        lucide(LucideIcon::GripVertical)
-                            .size(px(14.))
-                            .flex_none()
-                            .text_color(c.muted_foreground),
-                    )
+                    .when(!fixed, |this| {
+                        this.child(
+                            lucide(LucideIcon::GripVertical)
+                                .size(px(14.))
+                                .flex_none()
+                                .text_color(c.muted_foreground),
+                        )
+                    })
                     .child(
                         div()
                             .flex_none()
@@ -630,13 +679,13 @@ impl RebaseSheet {
                             .child(summary),
                     )
                     .into_any_element()
-            },
-        )
+            }
+        }
     }
 }
 
 impl Render for RebaseSheet {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_message(cx);
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
@@ -668,6 +717,8 @@ impl Render for RebaseSheet {
             }))
             .child(dialog_description("rebase.description", cx).child(if self.paused {
                 "The commits this rebase has still to apply, next at the top. Drag to reorder; Squash and Fixup fold a commit into the one above it, or the last one done. Other steps, such as commands to run, stay after the commit they follow."
+            } else if self.across_merges {
+                "Oldest at the top. Reword changes a commit's message, author or date; Drop takes it out. Your uncommitted changes are set aside and put back."
             } else {
                 "Drag to reorder, oldest at the top. Squash and Fixup fold a commit into the one above it. Your uncommitted changes are set aside and put back."
             }));
@@ -689,34 +740,67 @@ impl Render for RebaseSheet {
                 ));
             }
             Status::Ready => {
-                let rows: Vec<SortableRow> = (0..self.steps.len())
-                    .map(|i| self.render_row(i, cx))
-                    .collect();
                 let this = cx.entity().downgrade();
-                body = body.child(
-                    div()
-                        .id("rebase.list")
-                        .max_h(px(360.))
-                        .overflow_y_scroll()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(c.border)
-                        .p(px(4.))
-                        .child(
-                            Sortable::new("rebase.sortable", "Commits")
-                                .gap(px(2.))
-                                .group(
-                                    SortableGroup::new("rebase.group", "Commits")
-                                        .header(|_, _| div())
-                                        .rows(rows),
-                                )
-                                .on_reorder(move |change, _, cx| {
-                                    let _ = this.update(cx, |sheet, cx| {
-                                        sheet.move_step(change.from.index, change.to.index, cx);
-                                    });
-                                }),
-                        ),
-                );
+                if self.across_merges {
+                    let rows: Vec<_> = (0..self.steps.len())
+                        .map(|i| self.row_builder(i, cx))
+                        .collect();
+                    let rows: Vec<gpui_kit::AnyElement> =
+                        rows.iter().map(|row| row(window, cx)).collect();
+                    body = body.child(
+                        div()
+                            .id("rebase.list")
+                            .max_h(px(360.))
+                            .overflow_y_scroll()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(c.border)
+                            .p(px(4.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .children(rows),
+                    );
+                    body = body.child(callout(
+                        LucideIcon::GitMerge,
+                        c.primary,
+                        &["Merges among these commits are made again after the commits they bring in, and a merge whose branch is all dropped goes too. Commits keep their order and can't be folded together; to squash, start from a commit after the merge."],
+                        &theme,
+                    ));
+                }
+                let rows: Vec<SortableRow> = if self.across_merges {
+                    Vec::new()
+                } else {
+                    (0..self.steps.len())
+                        .map(|i| self.render_row(i, cx))
+                        .collect()
+                };
+                body = body.when(!self.across_merges, |body| {
+                    body.child(
+                        div()
+                            .id("rebase.list")
+                            .max_h(px(360.))
+                            .overflow_y_scroll()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(c.border)
+                            .p(px(4.))
+                            .child(
+                                Sortable::new("rebase.sortable", "Commits")
+                                    .gap(px(2.))
+                                    .group(
+                                        SortableGroup::new("rebase.group", "Commits")
+                                            .header(|_, _| div())
+                                            .rows(rows),
+                                    )
+                                    .on_reorder(move |change, _, cx| {
+                                        let _ = this.update(cx, |sheet, cx| {
+                                            sheet.move_step(change.from.index, change.to.index, cx);
+                                        });
+                                    }),
+                            ),
+                    )
+                });
                 if let Some(index) = self.editing {
                     let short = self.steps[index].oid.short().to_owned();
                     body = body.child(
@@ -985,6 +1069,65 @@ mod tests {
         g.run(&g.command(args.iter().copied()).cwd(dir))
             .unwrap()
             .stdout_lossy()
+    }
+
+    #[gpui_kit::test]
+    fn edits_commits_across_a_merge_in_order(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repository = Repository::init(&Git::locate(None).unwrap(), root, Some("main")).unwrap();
+        for (key, value) in [
+            ("user.name", "Ada Lovelace"),
+            ("user.email", "ada@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        let commit = |name: &str| {
+            std::fs::write(root.join(name), name).unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", name]);
+        };
+        commit("base");
+        commit("one");
+        git(root, &["switch", "-qc", "side"]);
+        commit("side");
+        git(root, &["switch", "-q", "main"]);
+        commit("two");
+        git(
+            root,
+            &["merge", "-q", "--no-ff", "side", "-m", "Merge side"],
+        );
+        let base = Oid::new(git(root, &["rev-parse", "HEAD~1~1~1"]).trim());
+
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        cx.run_until_parked();
+        let (sheet, cx) = cx.add_window_view(|window, cx| {
+            RebaseSheet::new(model.clone(), Some(base), Vec::new(), window, cx)
+        });
+        cx.run_until_parked();
+        sheet.update_in(cx, |sheet, window, cx| {
+            assert!(sheet.across_merges);
+            let names: Vec<&str> = sheet.steps().iter().map(RebaseStep::summary).collect();
+            assert_eq!(names, ["one", "two", "side"]);
+            // Commits stay in order, and none folds into another.
+            sheet.move_step(2, 0, cx);
+            assert_eq!(sheet.steps()[0].summary(), "one");
+            sheet.set_action(2, RebaseAction::Fixup, window, cx);
+            assert!(!sheet.can_confirm(cx));
+            sheet.set_action(2, RebaseAction::Drop, window, cx);
+            assert!(sheet.can_confirm(cx));
+        });
+        sheet.update_in(cx, RebaseSheet::confirm);
+        cx.run_until_parked();
+        assert_eq!(
+            git(root, &["log", "--format=%s", "--topo-order"])
+                .lines()
+                .collect::<Vec<_>>(),
+            // With its only commit dropped, the merge has nothing to bring.
+            ["two", "one", "base"]
+        );
     }
 
     #[gpui_kit::test]

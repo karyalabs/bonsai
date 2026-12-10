@@ -338,6 +338,17 @@ pub fn rebase_todo_running(
     rebase_todo_full(git, steps, dir, run, &[], true)
 }
 
+/// The todo line that runs `run` after a commit, with the variables Git
+/// exports to exec lines unset: a command that runs Git in another
+/// repository, as test suites with Git fixtures do, would otherwise write
+/// into this one (`GIT_DIR` in a linked worktree).
+fn test_line(run: &str) -> String {
+    format!(
+        "exec unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_EDITOR \
+         GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION; {run}\n"
+    )
+}
+
 /// [`rebase_todo_running`], also moving each of `refs` (an object name and
 /// a branch's full ref name pointing at it) along with the commit it
 /// points at, as `rebase --update-refs` does: an `update-ref` line once
@@ -384,14 +395,7 @@ pub fn rebase_todo_full(
     }
     let test = |todo: &mut String| {
         if let Some(run) = run {
-            // Git exports these to exec lines (GIT_DIR in a linked
-            // worktree), and a command that runs Git in another repository,
-            // as test suites with Git fixtures do, would write into this one.
-            let _ = writeln!(
-                todo,
-                "exec unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_EDITOR \
-                 GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION; {run}"
-            );
+            todo.push_str(&test_line(run));
         }
     };
     let io = |source| Error::Io {
@@ -547,7 +551,38 @@ impl Repository {
     /// When Git fails, or the run contains a merge, which an interactive
     /// rebase would flatten.
     pub fn rebase_steps(&self, base: Option<&str>) -> Result<Vec<RebaseStep>> {
-        self.rebase_steps_in(base)
+        self.rebase_steps_in(base, false).map(|(steps, _)| steps)
+    }
+
+    /// Like [`Self::rebase_steps`], but a range with merges is fine: the
+    /// steps are its other commits, and the flag says merges are kept as
+    /// they are, with how many there are. Then [`Self::rebase_interactive`] keeps them, and the
+    /// commits can be reworded, re-authored, re-dated or dropped, though
+    /// not moved or folded together.
+    ///
+    /// # Errors
+    /// When Git fails.
+    pub fn rebase_steps_across_merges(
+        &self,
+        base: Option<&str>,
+    ) -> Result<(Vec<RebaseStep>, usize)> {
+        self.rebase_steps_in(base, true)
+    }
+
+    /// Whether the commits after `base` (`None`: all of them) up to HEAD
+    /// include a merge.
+    ///
+    /// # Errors
+    /// When Git fails.
+    pub fn range_has_merges(&self, base: Option<&str>) -> Result<bool> {
+        let range = base.map_or_else(|| "HEAD".to_owned(), |base| format!("{base}..HEAD"));
+        let output = self.git().run(
+            &self
+                .git()
+                .command(["rev-list", "--min-parents=2", "--count", range.as_str()])
+                .cwd(self.root()),
+        )?;
+        Ok(output.stdout_lossy().trim() != "0")
     }
 
     /// Who new commits here are by, as `Name <email>`: what Git would
@@ -571,7 +606,11 @@ impl Repository {
         Ok(ident[..=end].trim().to_owned())
     }
 
-    fn rebase_steps_in(&self, base: Option<&str>) -> Result<Vec<RebaseStep>> {
+    fn rebase_steps_in(
+        &self,
+        base: Option<&str>,
+        across_merges: bool,
+    ) -> Result<(Vec<RebaseStep>, usize)> {
         let range = base.map_or_else(|| "HEAD".to_owned(), |base| format!("{base}..HEAD"));
         let output = self.git().run(
             &self
@@ -579,6 +618,7 @@ impl Repository {
                 .command([
                     "log",
                     "--reverse",
+                    "--topo-order",
                     "--format=%H%x1f%P%x1f%an <%ae>%x1f%ai%x1f%B%x1e",
                     range.as_str(),
                 ])
@@ -586,6 +626,7 @@ impl Repository {
         )?;
         let text = output.stdout_lossy();
         let mut steps = Vec::new();
+        let mut merges = 0;
         for record in text.split('\u{1e}') {
             let record = record.trim_start_matches('\n');
             let mut fields = record.splitn(5, '\u{1f}');
@@ -599,6 +640,10 @@ impl Repository {
                 continue;
             };
             if parents.split(' ').filter(|p| !p.is_empty()).count() > 1 {
+                if across_merges {
+                    merges += 1;
+                    continue;
+                }
                 return Err(Error::Refused(
                     "These commits include a merge. Editing them would flatten it, so pick a commit after the merge."
                         .to_owned(),
@@ -615,7 +660,7 @@ impl Repository {
                 new_date: None,
             });
         }
-        Ok(steps)
+        Ok((steps, merges))
     }
 
     /// Rewrites the commits after `base` (`None`: from the first commit) as
@@ -735,6 +780,9 @@ impl Repository {
         };
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(io)?;
+        if self.range_has_merges(base)? {
+            return self.edit_commits_keeping_merges(base, steps, &dir, reflog_action, run);
+        }
         let refs = self.stacked_branches(steps)?;
         let todo = rebase_todo_full(
             self.git().program(),
@@ -756,6 +804,203 @@ impl Repository {
             &format!("cp {}", quote(&todo_file.to_string_lossy())),
             reflog_action,
         )
+    }
+
+    /// [`Self::rebase_interactive_as`] for a range with merges: Git plans
+    /// the rebase with `--rebase-merges`, so every merge is made again as
+    /// it was, and each commit's line in that plan is swapped for what
+    /// `steps` says to do with it. Commits keep their order, so a step
+    /// can't move or fold into another. Branches on the commits follow
+    /// when `rebase.updateRefs` asks Git to, as Git plans that itself.
+    fn edit_commits_keeping_merges(
+        &self,
+        base: Option<&str>,
+        steps: &[RebaseStep],
+        dir: &Path,
+        reflog_action: Option<&str>,
+        run: Option<&str>,
+    ) -> Result<Integration> {
+        let io = |source| Error::Io {
+            path: dir.to_path_buf(),
+            source,
+        };
+        let (original, _) = self.rebase_steps_in(base, true)?;
+        if steps
+            .iter()
+            .map(|s| &s.oid)
+            .ne(original.iter().map(|s| &s.oid))
+        {
+            return Err(Error::Refused(
+                "These commits include a merge, which is kept as it is, so commits can't be moved here. Put them back in order, or pick a commit after the merge."
+                    .to_owned(),
+            ));
+        }
+        if let Some(step) = steps.iter().find(|s| s.action.joins()) {
+            return Err(Error::Refused(format!(
+                "\u{201c}{}\u{201d} can't be folded into another commit while merges are kept. Pick a commit after the merge to squash or fix up.",
+                step.summary()
+            )));
+        }
+        let rewrites = |step: &RebaseStep| {
+            step.action != RebaseAction::Pick
+                || step.new_message.is_some()
+                || step.new_author.is_some()
+                || step.new_date.is_some()
+        };
+        let changed: Vec<&str> = steps
+            .iter()
+            .filter(|step| rewrites(step))
+            .map(|step| step.oid.as_str())
+            .collect();
+        if let Some(merge) = self.merge_made_by_hand(base, &changed)? {
+            return Err(Error::Refused(format!(
+                "\u{201c}{merge}\u{201d} has conflicts resolved by hand or changes of its own, which making it again after these edits would lose. Edit only commits after it, or keep the ones before it as they are."
+            )));
+        }
+        let mut map = String::new();
+        for (index, step) in steps.iter().enumerate() {
+            if !rewrites(step) && run.is_none() {
+                continue;
+            }
+            let step_dir = dir.join(format!("step-{index}"));
+            std::fs::create_dir_all(&step_dir).map_err(io)?;
+            let lines = rebase_todo_full(
+                self.git().program(),
+                std::slice::from_ref(step),
+                &step_dir,
+                run,
+                &[],
+                false,
+            )?;
+            let file = step_dir.join("todo");
+            std::fs::write(&file, lines).map_err(io)?;
+            let file = file.to_string_lossy();
+            if file.contains(['\t', '\n']) {
+                return Err(Error::Refused(
+                    "The repository's folder has a tab or line break in its path, which this rebase can't handle.".to_owned(),
+                ));
+            }
+            let _ = writeln!(map, "{}\t{file}", step.oid);
+        }
+        let map_file = dir.join("steps");
+        std::fs::write(&map_file, map).map_err(io)?;
+        // The command to run goes after each merge made again too.
+        let test_file = dir.join("test");
+        let mut test = String::new();
+        if let Some(run) = run.map(str::trim).filter(|run| !run.is_empty()) {
+            test = test_line(run);
+        }
+        std::fs::write(&test_file, test).map_err(io)?;
+        // Swaps each `pick <commit>` line for that commit's lines, matching
+        // Git's short object names, and fails (so Git stops before
+        // changing anything) when the list can't be read or a commit to
+        // change isn't in Git's plan. Paths come through the environment,
+        // as `awk -v` would read backslashes in them as escapes.
+        let script = r#"#!/bin/sh
+awk '
+BEGIN {
+    map = ENVIRON["BONSAI_REBASE_STEPS"]; test = ENVIRON["BONSAI_REBASE_TEST"]
+    while ((got = (getline line < map)) > 0) { t = index(line, "\t"); file[substr(line, 1, t - 1)] = substr(line, t + 1); want++ }
+    if (got < 0) exit 4
+    while ((getline line < test) > 0) after = after line "\n"
+}
+($1 == "pick" || $1 == "p") && length($2) >= 4 {
+    for (oid in file) if (index(oid, $2) == 1) {
+        n = 0
+        while ((r = (getline step < file[oid])) > 0) { print step; n++ }
+        if (r < 0 || n == 0) { bad = 1; exit }
+        close(file[oid]); used++; delete file[oid]; next
+    }
+}
+{ print }
+($1 == "merge" || $1 == "m") && after != "" { printf "%s", after }
+END { if (bad) exit 5; if (used != want) exit 3 }
+' "$1" > "$1.bonsai" && mv "$1.bonsai" "$1"
+"#;
+        let script_file = dir.join("edit-todo.sh");
+        std::fs::write(&script_file, script).map_err(io)?;
+        let mut args: Vec<OsString> = vec![
+            "rebase".into(),
+            "-i".into(),
+            "--autostash".into(),
+            // Git would line up fixup! commits before Bonsai sees the plan.
+            "--no-autosquash".into(),
+            "--rebase-merges=no-rebase-cousins".into(),
+        ];
+        match base {
+            Some(base) => args.push(base.into()),
+            None => args.push("--root".into()),
+        }
+        let editor = format!(
+            "BONSAI_REBASE_STEPS={} BONSAI_REBASE_TEST={} sh {}",
+            quote(&map_file.to_string_lossy()),
+            quote(&test_file.to_string_lossy()),
+            quote(&script_file.to_string_lossy())
+        );
+        match self.integrate_in(args, &editor, reflog_action, true) {
+            Err(Error::Failed { record })
+                if self.in_progress().is_none()
+                    && record.stderr.contains("problem with the editor") =>
+            {
+                Err(Error::Refused(
+                    "Git planned these commits differently than Bonsai expected, so nothing was changed."
+                        .to_owned(),
+                ))
+            }
+            other => other,
+        }
+    }
+
+    /// The summary of a merge after base whose result isn't what Git
+    /// would merge by itself (conflicts resolved by hand, or changes of
+    /// its own) and that a commit in `changed` comes before, so making it
+    /// again would lose that. Needs Git 2.38 for `merge-tree`; older Gits
+    /// can't tell, and find none.
+    fn merge_made_by_hand(&self, base: Option<&str>, changed: &[&str]) -> Result<Option<String>> {
+        if changed.is_empty() || self.git().version() < crate::UPDATE_REFS_SINCE {
+            return Ok(None);
+        }
+        let range = base.map_or_else(|| "HEAD".to_owned(), |base| format!("{base}..HEAD"));
+        let merges = self.git().run(
+            &self
+                .git()
+                .command([
+                    "log",
+                    "--min-parents=2",
+                    "--format=%H%x1f%T%x1f%P%x1f%s",
+                    range.as_str(),
+                ])
+                .cwd(self.root()),
+        )?;
+        for line in merges.stdout_lossy().lines() {
+            let mut fields = line.splitn(4, '\u{1f}');
+            let (Some(oid), Some(tree), Some(parents), Some(subject)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            if !changed.iter().any(|step| self.is_ancestor(step, oid)) {
+                continue;
+            }
+            let parents: Vec<&str> = parents.split(' ').collect();
+            // An octopus merge can't be checked: it may carry changes of
+            // its own that making it again would lose.
+            let [first, second] = parents.as_slice() else {
+                return Ok(Some(subject.to_owned()));
+            };
+            let trial = self.git().run_unchecked(
+                &self
+                    .git()
+                    .command(["merge-tree", "--write-tree", "--no-messages", first, second])
+                    .cwd(self.root()),
+            )?;
+            let by_itself =
+                trial.status.success() && trial.stdout_lossy().lines().next() == Some(tree);
+            if !by_itself {
+                return Ok(Some(subject.to_owned()));
+            }
+        }
+        Ok(None)
     }
 
     /// Other branches on the commits being rewritten, as object name and
