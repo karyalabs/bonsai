@@ -35,6 +35,7 @@ mod join;
 mod lfs;
 mod line_endings;
 mod log;
+mod mailmap;
 mod maintenance;
 mod merge_preview;
 mod merge_rules;
