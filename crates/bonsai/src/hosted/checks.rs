@@ -321,6 +321,7 @@ impl HostedView {
             self.checks_poll = None;
             self.checks_watched = None;
             self.checks_restarted = None;
+            self.unfollow_queue();
             // A list that couldn't be read is read as it shows again.
             self.list_retry = None;
         }
@@ -330,6 +331,10 @@ impl HostedView {
     /// were running when reads stopped are read now.
     pub fn set_in_front(&mut self, in_front: bool, cx: &mut Context<Self>) {
         if self.checks_watch.set_in_front(in_front) {
+            cx.notify();
+        }
+        // So is a queued pull request left unasked about.
+        if self.queue_watch.set_in_front(in_front) {
             cx.notify();
         }
         // A list that couldn't be read while long behind is read as the

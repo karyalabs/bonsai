@@ -319,9 +319,10 @@ impl HostedView {
         cx.notify();
     }
 
-    /// Whether the selected pull request can be checked out: one from a
-    /// fork needs a ref the provider publishes, which Bitbucket and Azure
-    /// DevOps have not.
+    /// Whether the selected pull request can be checked out. One from a
+    /// fork comes from a ref the provider publishes for it, or, on
+    /// Bitbucket and Azure DevOps, which publish none, from the fork
+    /// itself: not from one that is gone.
     pub(super) fn can_check_out(&self, item: &Item) -> bool {
         let (Some(pull), Availability::Ready(target)) = (&item.pull, &self.availability) else {
             return false;
@@ -331,6 +332,24 @@ impl HostedView {
                 target.connected.account.kind,
                 ProviderKind::Bitbucket | ProviderKind::AzureDevOps
             )
+            || pull.head_fork.as_deref() != Some(bonsai_providers::UNKNOWN_FORK)
+    }
+
+    /// [`Self::can_check_out`], for the tests.
+    #[cfg(test)]
+    pub(crate) fn can_check_out_item(&self, item: &Item) -> bool {
+        self.can_check_out(item)
+    }
+
+    /// Says why a fork's pull request can't be checked out: the host has
+    /// no ref for it, and couldn't say where the fork is.
+    fn no_fork_to_check_out(&mut self, number: u64, cx: &mut Context<Self>) {
+        self.action_error = Some((
+            number,
+            "Bonsai can't check this out: its branch is in a fork, and the host didn't say where the fork is. It may be in a project this account can't see."
+                .into(),
+        ));
+        cx.notify();
     }
 
     /// Fetches the selected pull request's branch and switches to it. One
@@ -432,9 +451,8 @@ impl HostedView {
             return;
         }
         let provider = account_provider(&target.connected.account, self.env.client.clone());
-        let Some(source) = provider.pull_request_ref(number) else {
-            return;
-        };
+        // The host's own ref for the pull request, where it has one.
+        let source = provider.pull_request_ref(number);
         if self.waits_for_fork(number, false, cx) {
             return;
         }
@@ -442,7 +460,12 @@ impl HostedView {
         // the branch here follows it: a push from it goes to the pull
         // request, not to a new branch of this repository.
         let head = self.head_branch(&item, cx);
+        if source.is_none() && head.is_none() {
+            self.no_fork_to_check_out(number, cx);
+            return;
+        }
         let local = format!("pr-{number}");
+        let unfetched = unfetched_fork(&pull);
         self.model.update(cx, |model, cx| {
             model.run_network(
                 name,
@@ -457,6 +480,9 @@ impl HostedView {
                     {
                         return Ok(());
                     }
+                    let Some(source) = source else {
+                        return Err(bonsai_git::Error::Refused(unfetched));
+                    };
                     repository.fetch_into_branch(
                         &remote,
                         &format!("refs/{source}"),
@@ -572,15 +598,20 @@ impl HostedView {
             head.as_ref()
                 .map_or_else(|| fetched.clone(), |head| head.local().to_owned())
         };
+        // A fork's comes from the host's own ref for the pull request
+        // when the fork can't be fetched, where the host has one.
         let source = if pull.head_fork.is_none() {
-            format!("refs/heads/{}", pull.head)
+            Some(format!("refs/heads/{}", pull.head))
         } else {
             let provider = account_provider(&target.connected.account, self.env.client.clone());
-            let Some(source) = provider.pull_request_ref(number) else {
+            let source = provider.pull_request_ref(number);
+            if source.is_none() && head.is_none() {
+                self.no_fork_to_check_out(number, cx);
                 return;
-            };
-            format!("refs/{source}")
+            }
+            source.map(|source| format!("refs/{source}"))
         };
+        let unfetched = unfetched_fork(&pull);
         let model = self.model.read(cx);
         let root = model.repository().root().to_path_buf();
         let Some(snapshot) = model.snapshot() else {
@@ -632,9 +663,12 @@ impl HostedView {
                                 );
                             }
                             _ => {
+                                let Some(source) = &source else {
+                                    return Err(bonsai_git::Error::Refused(unfetched));
+                                };
                                 repository.fetch_to_branch(
                                     &remote,
-                                    &source,
+                                    source,
                                     &fetched,
                                     Some(progress),
                                     Some(cancel),
@@ -658,6 +692,16 @@ impl HostedView {
             );
         });
     }
+}
+
+/// Why a fork's pull request wasn't checked out, on a host with no ref
+/// of its own for it to fall back on.
+fn unfetched_fork(pull: &super::PullInfo) -> String {
+    format!(
+        "Couldn't fetch {} from the fork it is in ({}). The fork may be private, or gone, or this account can't read it.",
+        pull.head,
+        pull.known_fork().unwrap_or("its fork")
+    )
 }
 
 /// A branch name for work on an issue, such as `42-crash-on-empty-repo`:

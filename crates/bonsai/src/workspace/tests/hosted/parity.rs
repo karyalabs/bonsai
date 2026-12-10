@@ -6,7 +6,7 @@
 use bonsai_providers::{CheckState, ItemState, ProviderKind, ReviewState, Verdict};
 use gpui_kit::{TestAppContext, VisualTestContext};
 
-use super::hosts::{Fake, api, open_pulls};
+use super::hosts::{Fake, api, open_issues, open_pulls};
 use super::open_requests::{Host, asked, settle};
 use crate::hosted::{Checks, Conversation, HostedView};
 
@@ -66,7 +66,16 @@ fn conversation(
     view: &gpui_kit::Entity<HostedView>,
     cx: &mut VisualTestContext,
 ) -> Vec<(String, String)> {
-    view.read_with(cx, |view, _| match view.conversation(1) {
+    conversation_of(view, cx, 1)
+}
+
+/// The conversation of item `number` as it shows: who said what.
+fn conversation_of(
+    view: &gpui_kit::Entity<HostedView>,
+    cx: &mut VisualTestContext,
+    number: u64,
+) -> Vec<(String, String)> {
+    view.read_with(cx, |view, _| match view.conversation(number) {
         Some(Conversation::Loaded(comments)) => comments
             .iter()
             .map(|c| (c.author.name().to_owned(), c.body.clone()))
@@ -263,6 +272,149 @@ fn approves_with_a_message(cx: &mut TestAppContext, kind: ProviderKind) {
 }
 on_each_host!(approves_with_a_message);
 
+fn requests_changes_with_a_message(cx: &mut TestAppContext, kind: ProviderKind) {
+    let fake = Fake::new(kind);
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    let composer = view.read_with(cx, |view, _| view.composer().cloned().unwrap());
+    // Without saying what to change, nothing is sent.
+    fake.host.take();
+    view.update_in(cx, |view, window, cx| {
+        view.review(Verdict::RequestChanges, window, cx);
+    });
+    let sent = seen(cx, kind, &fake.host);
+    assert!(!fake.world().changes_requested, "{sent:?}");
+    assert_eq!(
+        sent.iter().filter(|s| s.starts_with("POST ")).count(),
+        0,
+        "{sent:?}"
+    );
+    cx.update(|window, cx| {
+        composer.update(cx, |input, cx| input.set_value("Needs a test", window, cx));
+    });
+    settle(cx);
+    fake.host.take();
+    view.update_in(cx, |view, window, cx| {
+        view.review(Verdict::RequestChanges, window, cx);
+    });
+    let sent = seen(cx, kind, &fake.host);
+    assert_no_error(&view, cx);
+    let world = fake.world();
+    assert!(world.changes_requested, "{sent:?}");
+    assert!(!world.approved, "{sent:?}");
+    // The host has what to change once: with the review, or as a comment.
+    let said: Vec<&str> = world
+        .comments
+        .iter()
+        .skip(1)
+        .map(|(_, body)| body.as_str())
+        .chain(world.review_message.as_deref())
+        .collect();
+    assert_eq!(said, ["Needs a test"], "{sent:?}");
+    // The reviewers' row says so without a reload, the conversation has
+    // the message, and the box is empty.
+    let ada = if kind == ProviderKind::AzureDevOps {
+        "ada@fabrikam.com"
+    } else {
+        "ada"
+    };
+    assert_eq!(
+        reviewers(&view, cx),
+        [(ada.to_owned(), ReviewState::ChangesRequested)],
+        "{sent:?}"
+    );
+    let shown = [
+        (shown_as(kind, "Grace"), "Ready for a look".to_owned()),
+        (shown_as(kind, "Ada"), "Needs a test".to_owned()),
+    ];
+    assert_eq!(conversation(&view, cx), shown, "{sent:?}");
+    assert_eq!(
+        composer.read_with(cx, |input, _| input.value().to_string()),
+        ""
+    );
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert_no_error(&view, cx);
+    assert_eq!(
+        reviewers(&view, cx),
+        [(ada.to_owned(), ReviewState::ChangesRequested)]
+    );
+    assert_eq!(conversation(&view, cx), shown);
+}
+on_each_host!(requests_changes_with_a_message);
+
+/// The pull request the badge of branch `feature` names, if any.
+fn badge(
+    workspace: &gpui_kit::Entity<crate::workspace::Workspace>,
+    cx: &mut VisualTestContext,
+) -> Option<u64> {
+    workspace.read_with(cx, |w, cx| {
+        w.tabs[w.active]
+            .branch_pull
+            .read(cx)
+            .badge("feature")
+            .map(|badge| badge.number)
+    })
+}
+
+fn closes_and_reopens_a_pull_request(cx: &mut TestAppContext, kind: ProviderKind) {
+    let fake = Fake::new(kind);
+    let (workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    assert_eq!(badge(&workspace, cx), Some(1));
+    fake.host.take();
+    view.update(cx, HostedView::toggle_open);
+    let sent = seen(cx, kind, &fake.host);
+    assert_no_error(&view, cx);
+    assert_eq!(fake.world().state, "closed", "{sent:?}");
+    assert_eq!(
+        sent.iter().filter(|s| s.starts_with("POST ")).count(),
+        1,
+        "{sent:?}"
+    );
+    // It shows as closed at once, still selected, and the branch's badge
+    // lets go of it.
+    view.read_with(cx, |view, _| {
+        let item = view.selected().expect("it stays selected");
+        assert_eq!((item.number, item.state), (1, ItemState::Closed));
+    });
+    assert_eq!(badge(&workspace, cx), None, "{sent:?}");
+    // Read again, it is still the one shown, as closed.
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert_no_error(&view, cx);
+    view.read_with(cx, |view, _| {
+        let item = view.selected().expect("it stays selected");
+        assert_eq!((item.number, item.state), (1, ItemState::Closed));
+        assert_eq!(view.shown().len(), 1);
+    });
+    // Reopened, where the host can: Bitbucket can't reopen a declined
+    // pull request, and nothing is sent to try.
+    fake.host.take();
+    view.update(cx, HostedView::toggle_open);
+    let sent = seen(cx, kind, &fake.host);
+    assert_no_error(&view, cx);
+    let writes = sent.iter().filter(|s| s.starts_with("POST ")).count();
+    if kind == ProviderKind::Bitbucket {
+        assert_eq!(writes, 0, "{sent:?}");
+        assert_eq!(fake.world().state, "closed");
+        return;
+    }
+    assert_eq!(writes, 1, "{sent:?}");
+    assert_eq!(fake.world().state, "open", "{sent:?}");
+    view.read_with(cx, |view, _| {
+        let item = view.selected().expect("it stays selected");
+        assert_eq!((item.number, item.state), (1, ItemState::Open));
+    });
+    assert_eq!(badge(&workspace, cx), Some(1), "{sent:?}");
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert_no_error(&view, cx);
+    view.read_with(cx, |view, _| {
+        let item = view.selected().expect("it stays selected");
+        assert_eq!((item.number, item.state), (1, ItemState::Open));
+    });
+}
+on_each_host!(closes_and_reopens_a_pull_request);
+
 fn merges_a_pull_request(cx: &mut TestAppContext, kind: ProviderKind) {
     let fake = Fake::new(kind);
     let (workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
@@ -403,6 +555,133 @@ fn a_merge_the_host_refuses_says_why(cx: &mut TestAppContext, kind: ProviderKind
 }
 on_each_host!(a_merge_the_host_refuses_says_why);
 
+/// Pull request 1 as it shows: its title, its labels and who it is
+/// assigned to.
+fn headed(
+    view: &gpui_kit::Entity<HostedView>,
+    cx: &mut VisualTestContext,
+) -> (String, Vec<String>, Vec<String>) {
+    view.read_with(cx, |view, _| {
+        let item = view.selected().expect("it stays selected");
+        (
+            item.title.clone(),
+            item.labels.iter().map(|l| l.name.clone()).collect(),
+            item.assignees.clone(),
+        )
+    })
+}
+
+fn edits_a_title_labels_and_assignees(cx: &mut TestAppContext, kind: ProviderKind) {
+    let fake = Fake::new(kind);
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    // GitHub, GitLab and Gitea have labels and assignees for pull
+    // requests; Bitbucket has neither, and Azure DevOps none Bonsai
+    // sets.
+    let full = matches!(
+        kind,
+        ProviderKind::GitHub | ProviderKind::GitLab | ProviderKind::Gitea
+    );
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.supports_labels(), full);
+        assert_eq!(view.can_assign(), full);
+    });
+    view.update_in(cx, HostedView::start_edit);
+    settle(cx);
+    let title = view.read_with(cx, |view, _| {
+        view.editing().expect("the editor opens").title.clone()
+    });
+    cx.update(|window, cx| {
+        title.update(cx, |input, cx| {
+            input.set_value("Pull 1, faster", window, cx);
+        });
+    });
+    let labels = if full {
+        // The repository's labels are offered.
+        view.read_with(cx, |view, _| match view.repo_labels() {
+            Some(crate::hosted::RepoLabels::Loaded(labels)) => assert_eq!(
+                labels.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+                ["bug", "docs"]
+            ),
+            other => panic!("the labels aren't in: {other:?}"),
+        });
+        view.update(cx, |view, cx| view.toggle_edit_label("docs", cx));
+        vec!["docs".to_owned()]
+    } else {
+        Vec::new()
+    };
+    // Meanwhile someone changes the description on the host.
+    fake.change(|world| world.description = "Edited on the host".to_owned());
+    fake.host.take();
+    view.update(cx, HostedView::save_edit);
+    let sent = seen(cx, kind, &fake.host);
+    assert_no_error(&view, cx);
+    let world = fake.world();
+    assert_eq!(world.title, "Pull 1, faster", "{sent:?}");
+    assert_eq!(world.labels, labels, "{sent:?}");
+    // The description, which wasn't changed here, isn't put back as it
+    // was when the editor opened; nothing else of the pull request
+    // changed.
+    assert_eq!(world.description, "Edited on the host", "{sent:?}");
+    assert_eq!(world.state, "open");
+    // It shows at once, with the editor closed.
+    view.read_with(cx, |view, _| assert!(view.editing().is_none()));
+    assert_eq!(
+        headed(&view, cx),
+        ("Pull 1, faster".to_owned(), labels.clone(), Vec::new()),
+        "{sent:?}"
+    );
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert_no_error(&view, cx);
+    assert_eq!(
+        headed(&view, cx),
+        ("Pull 1, faster".to_owned(), labels.clone(), Vec::new())
+    );
+    if !full {
+        return;
+    }
+    // A second label, then the first taken off.
+    view.update_in(cx, HostedView::start_edit);
+    settle(cx);
+    view.update(cx, |view, cx| {
+        view.toggle_edit_label("bug", cx);
+        view.toggle_edit_label("docs", cx);
+    });
+    view.update(cx, HostedView::save_edit);
+    let sent = seen(cx, kind, &fake.host);
+    assert_no_error(&view, cx);
+    assert_eq!(fake.world().labels, ["bug"], "{sent:?}");
+    assert_eq!(fake.world().title, "Pull 1, faster", "{sent:?}");
+    assert_eq!(headed(&view, cx).1, ["bug"]);
+    // Assigned to Grace, then to Ada as well, then Grace taken off.
+    for (who, assigned) in [
+        ("grace", vec!["grace"]),
+        ("ada", vec!["grace", "ada"]),
+        ("grace", vec!["ada"]),
+    ] {
+        fake.host.take();
+        view.update(cx, |view, cx| view.toggle_assignee(who, cx));
+        let sent = seen(cx, kind, &fake.host);
+        assert_no_error(&view, cx);
+        assert_eq!(fake.world().assignees, assigned, "{sent:?}");
+        assert_eq!(headed(&view, cx).2, assigned, "{sent:?}");
+        // The labels are as they were.
+        assert_eq!(fake.world().labels, ["bug"], "{sent:?}");
+    }
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert_no_error(&view, cx);
+    assert_eq!(
+        headed(&view, cx),
+        (
+            "Pull 1, faster".to_owned(),
+            vec!["bug".to_owned()],
+            vec!["ada".to_owned()]
+        )
+    );
+}
+on_each_host!(edits_a_title_labels_and_assignees);
+
 /// Pull request 1's checks as they show: each one's name and state.
 fn checks(
     view: &gpui_kit::Entity<HostedView>,
@@ -528,3 +807,101 @@ fn lists_ci_runs_and_a_runs_jobs(cx: &mut TestAppContext, kind: ProviderKind) {
     );
 }
 on_each_host!(lists_ci_runs_and_a_runs_jobs);
+
+/// An issue, on the hosts whose issues Bonsai reads the same way: read
+/// with its conversation, commented on, closed and reopened. Bitbucket
+/// Cloud has no issues for Bonsai, and Azure DevOps's are work items,
+/// which have tests of their own.
+fn works_an_issue(cx: &mut TestAppContext, kind: ProviderKind) {
+    let fake = Fake::new(kind);
+    let (_workspace, view, cx, _dir) = open_issues(cx, kind, &fake.host);
+    let shows = |view: &gpui_kit::Entity<HostedView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.error(), None);
+            assert_eq!(view.action_error(2), None);
+            let item = view.selected().expect("the issue is selected");
+            (item.number, item.state)
+        })
+    };
+    view.read_with(cx, |view, _| {
+        let item = view.selected().expect("the list opens on its first row");
+        assert_eq!(item.number, 2);
+        assert_eq!(item.title, "Issue 2");
+        assert_eq!(item.body, "Start it twice.");
+        assert_eq!(item.author.name(), shown_as(kind, "Grace"));
+        assert!(item.pull.is_none());
+    });
+    assert_eq!(shows(&view, cx), (2, ItemState::Open));
+    let first = (shown_as(kind, "Grace"), "It crashes on start".to_owned());
+    assert_eq!(conversation_of(&view, cx, 2), std::slice::from_ref(&first));
+    // A comment.
+    let composer = view.read_with(cx, |view, _| view.composer().cloned().unwrap());
+    cx.update(|window, cx| composer.update(cx, |input, cx| input.focus(window, cx)));
+    settle(cx);
+    cx.simulate_input("Which version?");
+    settle(cx);
+    fake.host.take();
+    cx.simulate_keystrokes(super::flows::SEND);
+    let sent = seen(cx, kind, &fake.host);
+    assert_eq!(shows(&view, cx), (2, ItemState::Open));
+    assert_eq!(
+        sent.iter().filter(|s| s.starts_with("POST ")).count(),
+        1,
+        "{sent:?}"
+    );
+    assert_eq!(
+        fake.world().issue_comments,
+        [
+            ("grace", "It crashes on start".to_owned()),
+            ("ada", "Which version?".to_owned())
+        ],
+        "{sent:?}"
+    );
+    // The pull request of the same repository heard nothing of it.
+    assert_eq!(fake.world().comments.len(), 1, "{sent:?}");
+    let both = [first, (shown_as(kind, "Ada"), "Which version?".to_owned())];
+    assert_eq!(conversation_of(&view, cx, 2), both, "{sent:?}");
+    assert_eq!(
+        composer.read_with(cx, |input, _| input.value().to_string()),
+        ""
+    );
+    // Closed: it shows as closed at once, and after a reload.
+    fake.host.take();
+    view.update(cx, HostedView::toggle_open);
+    let sent = seen(cx, kind, &fake.host);
+    assert_eq!(fake.world().issue_state, "closed", "{sent:?}");
+    assert_eq!(fake.world().state, "open", "{sent:?}");
+    assert_eq!(shows(&view, cx), (2, ItemState::Closed));
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert_eq!(shows(&view, cx), (2, ItemState::Closed));
+    assert_eq!(conversation_of(&view, cx, 2), both);
+    // And reopened.
+    fake.host.take();
+    view.update(cx, HostedView::toggle_open);
+    let sent = seen(cx, kind, &fake.host);
+    assert_eq!(fake.world().issue_state, "open", "{sent:?}");
+    assert_eq!(shows(&view, cx), (2, ItemState::Open));
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert_eq!(shows(&view, cx), (2, ItemState::Open));
+}
+
+mod works_an_issue {
+    use super::*;
+
+    #[gpui_kit::test]
+    fn github(cx: &mut TestAppContext) {
+        super::works_an_issue(cx, ProviderKind::GitHub);
+    }
+
+    #[gpui_kit::test]
+    fn gitlab(cx: &mut TestAppContext) {
+        super::works_an_issue(cx, ProviderKind::GitLab);
+    }
+
+    #[gpui_kit::test]
+    fn gitea(cx: &mut TestAppContext) {
+        super::works_an_issue(cx, ProviderKind::Gitea);
+    }
+}

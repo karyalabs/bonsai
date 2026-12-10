@@ -240,6 +240,40 @@ impl HostedView {
         }));
     }
 
+    /// The host has said how pull request `number`'s base branch takes
+    /// merges: a merge asked for while it hadn't goes now, unless the
+    /// branch has a merge queue or something holds the merge back, which
+    /// the merge box then says.
+    pub(super) fn merge_once_ready(&mut self, number: u64, cx: &mut Context<Self>) {
+        if self.merge_when_ready != Some(number) {
+            return;
+        }
+        self.merge_when_ready = None;
+        if self.selected != Some(number) {
+            return;
+        }
+        let note = match self.merge_readiness(number) {
+            Some(readiness) if readiness.merge_queue.is_some() => {
+                Some(if readiness.merge_queue.as_ref().is_some_and(|q| q.train) {
+                    "This branch merges through its merge train: it wasn't merged. Add it to the train instead."
+                } else {
+                    "This branch merges through its merge queue: it wasn't merged. Add it to the queue instead."
+                })
+            }
+            Some(readiness) if super::merge_blockers::blocks_merge(readiness) => {
+                Some("It can't merge yet: it wasn't merged.")
+            }
+            _ => None,
+        };
+        match note {
+            Some(note) => {
+                self.action_error = Some((number, note.into()));
+                cx.notify();
+            }
+            None => self.merge(cx),
+        }
+    }
+
     /// Merges the selected pull request on the provider, with the chosen
     /// method, then reloads the list.
     pub fn merge(&mut self, cx: &mut Context<Self>) {
@@ -249,6 +283,16 @@ impl HostedView {
         if item.pull.is_none() || item.state != ItemState::Open || self.merging.is_some() {
             return;
         }
+        // Not before the host has said the base branch has no merge
+        // queue, where a plain merge is refused: it is asked, and the
+        // merge goes once it has said a plain one may.
+        if self.merge_waits_for_host(&item) {
+            self.merge_when_ready = Some(item.number);
+            self.load_readiness(cx);
+            cx.notify();
+            return;
+        }
+        self.merge_when_ready = None;
         let (target, api, provider) = match self.session() {
             Ok(session) => session,
             Err(error) => {

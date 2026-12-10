@@ -272,6 +272,9 @@ impl HostedView {
     /// issue under Open, has the list show every state to find it.
     pub fn select(&mut self, number: u64, cx: &mut Context<Self>) {
         self.selected = Some(number);
+        // A merge waiting for the host goes only while nothing else was
+        // selected meanwhile.
+        self.merge_when_ready = None;
         // A Check Out waiting on another pull request's fork is dropped.
         if self
             .check_out_waiting

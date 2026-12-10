@@ -660,6 +660,21 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
+    fn pull_request<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<PullRequest>> {
+        Box::pin(async move {
+            let url = format!("{}/merge_requests/{number}", self.project_url(full_name));
+            let response = self.send(Request::get(url), Some(token)).await?;
+            Ok(self
+                .parse::<MergeRequest>(&response.body)?
+                .into_pull_request())
+        })
+    }
+
     fn issues<'a>(
         &'a self,
         token: &'a str,
@@ -2354,6 +2369,29 @@ impl<C: HttpClient> Provider for GitLab<C> {
             self.send(request, Some(token)).await.map_err(head_moved)?;
             Ok(())
         })
+    }
+
+    fn has_merge_queues(&self) -> bool {
+        true
+    }
+
+    fn enqueue_pull_request<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+        expected_head: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.board_train(token, full_name, number, expected_head))
+    }
+
+    fn dequeue_pull_request<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.leave_train(token, full_name, number))
     }
 
     fn can_update_branch(&self) -> bool {

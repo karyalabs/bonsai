@@ -33,7 +33,7 @@ pub use http::{
 };
 pub use oauth::{Pkce, Tokens};
 pub use rate_gate::RateGate;
-pub use readiness::{Bypass, ForkHead, MergeBlocker, MergeQueue, MergeReadiness};
+pub use readiness::{Bypass, ForkHead, MergeBlocker, MergeQueue, MergeReadiness, QueueEntryState};
 pub use remote_url::hosted_repository;
 pub use run_inputs::{
     BITBUCKET_CUSTOM, InputKind, InputValue, RunInputs, WorkflowInput, bitbucket_custom_pipelines,

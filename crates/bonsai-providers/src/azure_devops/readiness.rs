@@ -4,7 +4,7 @@
 use serde::Deserialize;
 
 use super::{AzureDevOps, VERSION};
-use crate::{Error, HttpClient, MergeBlocker, MergeReadiness, Result, percent_encode};
+use crate::{Error, ForkHead, HttpClient, MergeBlocker, MergeReadiness, Result, percent_encode};
 
 /// The policy types Bonsai names (their ids are the same in every
 /// organization).
@@ -44,7 +44,64 @@ impl<C: HttpClient> AzureDevOps<C> {
             }
             None => Vec::new(),
         };
-        Ok(Some(readiness(&pull, &evaluations)))
+        let mut readiness = readiness(&pull, &evaluations);
+        if let Some(source) = &pull.fork_source {
+            readiness.fork = self.fork(token, full_name, source).await?;
+        }
+        Ok(Some(readiness))
+    }
+
+    /// Where the fork a pull request comes from is, or `None` when it
+    /// can't be read, such as one in a project the viewer can't see. It
+    /// is asked for by its id at the organization, since a fork may be in
+    /// another project.
+    async fn fork(
+        &self,
+        token: &str,
+        full_name: &str,
+        source: &ForkSource,
+    ) -> Result<Option<ForkHead>> {
+        let Some(id) = source
+            .repository
+            .as_ref()
+            .and_then(|r| r.id.as_deref())
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(None);
+        };
+        let (org, _, _) = super::parts(full_name)?;
+        let url = format!(
+            "{}/{}/_apis/git/repositories/{}?{VERSION}",
+            self.instance.base,
+            percent_encode(org),
+            percent_encode(id)
+        );
+        // A fork that is gone, or that the viewer can't see, is left
+        // unknown; trouble reaching the host is said, so what was read
+        // before stays and is asked for again.
+        let fork: ForkRepository = match self.get(token, url).await {
+            Ok(fork) => fork,
+            Err(
+                Error::NotFound
+                | Error::Rejected(_)
+                | Error::Status { status: 403, .. }
+                | Error::Parse { .. },
+            ) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(https_url) = fork.remote_url.filter(|url| !url.is_empty()) else {
+            return Ok(None);
+        };
+        Ok(Some(ForkHead {
+            // A fork is a repository of its own, in a project: its name
+            // is what tells it from the others.
+            owner: fork.name,
+            https_url,
+            ssh_url: fork.ssh_url.filter(|url| !url.is_empty()),
+            // Who may push to a fork's branch is its own permissions'
+            // to say.
+            maintainers_can_push: None,
+        }))
     }
 }
 
@@ -159,6 +216,7 @@ fn readiness(pull: &Pull, evaluations: &[Evaluation]) -> MergeReadiness {
         merge_queue: None,
         fork: None,
         bypass: None,
+        state: None,
     }
 }
 
@@ -172,6 +230,27 @@ struct Pull {
     #[serde(default)]
     reviewers: Vec<Reviewer>,
     repository: Option<Repository>,
+    /// The fork its source branch is in, when it isn't this repository.
+    fork_source: Option<ForkSource>,
+}
+
+#[derive(Deserialize)]
+struct ForkSource {
+    repository: Option<ForkId>,
+}
+
+#[derive(Deserialize)]
+struct ForkId {
+    id: Option<String>,
+}
+
+/// `GET {org}/_apis/git/repositories/{id}`: a fork, as Git reaches it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForkRepository {
+    name: String,
+    remote_url: Option<String>,
+    ssh_url: Option<String>,
 }
 
 #[derive(Deserialize)]

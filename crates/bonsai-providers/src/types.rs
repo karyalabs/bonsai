@@ -2721,6 +2721,22 @@ pub trait Provider: Send + Sync {
         true
     }
 
+    /// Where the fork named `fork`, a pull request's
+    /// [`PullRequest::head_fork`], is, on a host where that follows from
+    /// its name with nothing to ask (Bitbucket). The others say with
+    /// [`Provider::merge_readiness`].
+    fn fork_named(&self, _fork: &str) -> Option<crate::ForkHead> {
+        None
+    }
+
+    /// Whether a base branch on this host may take merges through a
+    /// merge queue (GitHub) or merge train (GitLab), which
+    /// [`Provider::merge_readiness`] then reports: until it has, a plain
+    /// merge may be one the host refuses.
+    fn has_merge_queues(&self) -> bool {
+        false
+    }
+
     /// Adds pull request `number` to its base branch's merge queue, for
     /// `expected_head` when it's given.
     fn enqueue_pull_request<'a>(

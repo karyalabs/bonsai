@@ -170,6 +170,7 @@ fn readiness(
         merge_queue: None,
         fork: None,
         bypass: None,
+        state: None,
     }
 }
 

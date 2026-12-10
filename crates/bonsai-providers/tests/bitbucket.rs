@@ -776,3 +776,21 @@ fn a_workspace_that_could_not_be_reached_is_asked_again() {
     ));
     assert!(client.finished());
 }
+
+#[test]
+fn reads_one_pull_request_as_it_stands_now() {
+    // Read again by itself, as after a merge elsewhere: before,
+    // Bitbucket answered "not found" without asking.
+    let merged = PULL.replace(
+        r#""state":"OPEN""#,
+        r#""state":"MERGED","created_on":"2026-11-10T09:00:00.000000+00:00","updated_on":"2026-11-12T09:00:00.000000+00:00","comment_count":0,"links":{"html":{"href":"https://bitbucket.org/analytical/engine/pull-requests/12"}}"#,
+    );
+    let client = Recorded::new(vec![(Method::Get, PULL_URL, json(200, &merged))]);
+    let pull =
+        block_on(Bitbucket::new(&client).pull_request("t", "analytical/engine", 12)).unwrap();
+    assert_eq!(pull.number, 12);
+    assert_eq!(pull.title, "Faster sync");
+    assert_eq!(pull.state, bonsai_providers::ItemState::Merged);
+    assert_eq!((pull.head.as_str(), pull.base.as_str()), ("sync", "main"));
+    assert!(client.finished());
+}

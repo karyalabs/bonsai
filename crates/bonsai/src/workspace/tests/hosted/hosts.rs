@@ -109,6 +109,31 @@ pub(super) fn open_pulls<'a>(
     (workspace, view, cx, dir)
 }
 
+/// Opens a repository on `kind` with `host` answering, and shows Issues.
+pub(super) fn open_issues<'a>(
+    cx: &'a mut TestAppContext,
+    kind: ProviderKind,
+    host: &Arc<Host>,
+) -> (
+    gpui_kit::Entity<crate::workspace::Workspace>,
+    gpui_kit::Entity<HostedView>,
+    &'a mut VisualTestContext,
+    tempfile::TempDir,
+) {
+    let (workspace, cx, dir) = open_repository_as(
+        cx,
+        remote(kind),
+        |root, store| sign_in(kind, root, store),
+        host,
+    );
+    cx.dispatch_action(commands::ShowIssues);
+    settle(cx);
+    let view = workspace
+        .read_with(cx, |w, _| w.hosted_view())
+        .unwrap_or_else(|| panic!("{kind:?}: Issues shows"));
+    (workspace, view, cx, dir)
+}
+
 /// Pull request 1 as `kind` writes it: Grace's `feature` into `main`, at
 /// `abc1`, in `state` (`open`, `closed` or `merged`).
 pub(super) fn pull(kind: ProviderKind, state: &str) -> String {
@@ -170,6 +195,17 @@ pub(super) fn list(kind: ProviderKind, items: &[String]) -> String {
     }
 }
 
+/// The id of the repository's label `name`, on the hosts that set labels
+/// by id.
+fn label_id(name: &str) -> u64 {
+    if name == "bug" { 7 } else { 8 }
+}
+
+/// The id of `who` (`ada` or `grace`), on the hosts that assign by id.
+fn user_id(who: &str) -> u64 {
+    if who == "ada" { 1 } else { 2 }
+}
+
 /// A base branch's merge queue, as the pull request stands in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Queue {
@@ -179,20 +215,39 @@ pub(super) enum Queue {
     Empty,
     /// The pull request is in it, at this place.
     At(u32),
+    /// Not in it yet: set to join once its checks pass (GitLab: to
+    /// board the merge train when its pipeline succeeds).
+    Boarding,
 }
 
 /// What a fake host holds: pull request 1, its conversation, who
 /// approved it and its checks. What's written to the host changes it, and
 /// the host answers from it from then on, as a real one would.
+// Each flag is one thing a host holds about the pull request.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub(super) struct World {
     pub(super) kind: ProviderKind,
     /// `open`, `closed` or `merged`.
     pub(super) state: &'static str,
+    /// Its title.
+    pub(super) title: String,
+    /// Its labels, of the repository's `bug` and `docs`, on the hosts
+    /// with labels.
+    pub(super) labels: Vec<String>,
+    /// Who it is assigned to, by username, on the hosts that assign.
+    pub(super) assignees: Vec<String>,
     /// Each comment's author (`grace` or `ada`) and words, oldest first.
     pub(super) comments: Vec<(&'static str, String)>,
+    /// Issue 2, Grace's, on the hosts whose issues the flows cover
+    /// (GitHub, GitLab and Gitea): `open` or `closed`.
+    pub(super) issue_state: &'static str,
+    /// Its comments, as the pull request's.
+    pub(super) issue_comments: Vec<(&'static str, String)>,
     /// Whether Ada approved it.
     pub(super) approved: bool,
+    /// Whether Ada asked for changes to it.
+    pub(super) changes_requested: bool,
     /// What Ada said as she approved, on the hosts that keep a review's
     /// message with the review (GitHub and Gitea) and not as a comment.
     pub(super) review_message: Option<String>,
@@ -206,27 +261,58 @@ pub(super) struct World {
     /// Whether that branch is in Grace's fork, `grace/engine`, and not
     /// in the repository itself, and then whether the fork lets
     /// maintainers push to it. Every fake's pull request says it is from
-    /// a fork; GitHub's alone answers the rest about one.
+    /// a fork; GitHub's answers the rest about one, and Azure DevOps's
+    /// says where the fork is while this is `Some(true)`: with
+    /// `Some(false)` its fork can't be read.
     pub(super) fork: Option<bool>,
     /// Whether the fork is gone since: deleted, with the pull request
     /// still open. The host then names no repository for its branch.
     /// Azure DevOps has no such pull request to show.
     pub(super) fork_gone: bool,
     /// The base branch's merge queue, when it has one, and where the
-    /// pull request is in it while it is. GitHub's fake alone has one.
+    /// pull request is in it while it is. GitHub's fake has one, and
+    /// GitLab's, as its project's merge trains.
     pub(super) queue: Queue,
-    /// The GraphQL mutations GitHub's fake was sent, by name.
+    /// What GitHub's queue says it is doing with the pull request
+    /// (`AWAITING_CHECKS`, say), and in how many seconds it reckons to
+    /// merge it.
+    pub(super) queue_entry: Option<(&'static str, Option<u64>)>,
+    /// What was sent to change the queue: the GraphQL mutations GitHub's
+    /// fake was sent, by name, and on GitLab's `board` and `leave`.
     pub(super) mutations: Vec<&'static str>,
     /// Whether the repository deletes branches once they're merged.
     pub(super) deletes_merged_branches: bool,
+    /// Its description.
+    pub(super) description: String,
 }
 
 /// What a write to a fake host asks for.
 enum Write {
+    /// Onto GitLab's merge train: now, or `later`, once its pipeline
+    /// passes.
+    Board {
+        later: bool,
+    },
+    /// Off it.
+    Leave,
     Comment(String),
     /// With the review's message, where the host takes one with it.
     Approve(String),
+    /// With the review's message, where the host takes one with it.
+    RequestChanges(String),
     Merge,
+    Close,
+    Reopen,
+    /// On issue 2.
+    IssueComment(String),
+    IssueClose,
+    IssueReopen,
+    /// A new title, new labels and new assignees: each when it's sent.
+    Edit {
+        title: Option<String>,
+        labels: Option<Vec<String>>,
+        assignees: Option<Vec<String>>,
+    },
 }
 
 impl World {
@@ -234,8 +320,14 @@ impl World {
         Self {
             kind,
             state: "open",
+            title: "Pull 1".to_owned(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
             comments: vec![("grace", "Ready for a look".to_owned())],
+            issue_state: "open",
+            issue_comments: vec![("grace", "It crashes on start".to_owned())],
             approved: false,
+            changes_requested: false,
             review_message: None,
             merged_with: None,
             lint: "failure",
@@ -243,8 +335,10 @@ impl World {
             fork: None,
             fork_gone: false,
             queue: Queue::None,
+            queue_entry: None,
             mutations: Vec::new(),
             deletes_merged_branches: false,
+            description: "About **feature**.".to_owned(),
         }
     }
 
@@ -261,7 +355,12 @@ impl World {
 
     /// Comment `index` as the host writes it.
     fn comment(&self, index: usize) -> String {
-        let (who, body) = &self.comments[index];
+        self.comment_of(&self.comments, index)
+    }
+
+    /// Comment `index` of `comments` as the host writes it.
+    fn comment_of(&self, comments: &[(&'static str, String)], index: usize) -> String {
+        let (who, body) = &comments[index];
         let (username, display) = self.person(who);
         let id = index + 1;
         let at = format!("2026-11-12T1{index}:00:00Z");
@@ -287,11 +386,86 @@ impl World {
 
     /// The pull request as the host writes it now.
     fn pull(&self) -> String {
-        let mut pull = pull(self.kind, self.state);
+        let mut pull = pull(self.kind, self.state).replace(
+            r#""About **feature**.""#,
+            &serde_json::Value::String(self.description.clone()).to_string(),
+        );
+        if self.kind == ProviderKind::GitLab {
+            // Set to board the train once its pipeline passes, and
+            // waiting for it while it runs, on a project with trains.
+            let boarding = self.queue == Queue::Boarding;
+            let status = if self.queue != Queue::None && self.lint == "pending" {
+                "ci_still_running"
+            } else {
+                "mergeable"
+            };
+            pull = pull.replace(
+                r#""detailed_merge_status":"mergeable""#,
+                &format!(
+                    r#""detailed_merge_status":"{status}","merge_when_pipeline_succeeds":{boarding},"auto_merge_strategy":{}"#,
+                    if boarding {
+                        r#""add_to_merge_train_when_checks_pass""#
+                    } else {
+                        "null"
+                    }
+                ),
+            );
+        }
         if self.kind == ProviderKind::GitHub {
             pull = pull.replace(
                 r#""head":{"ref":"feature""#,
                 &format!(r#""head":{{"ref":"{}""#, self.head),
+            );
+        }
+        pull = pull.replace(
+            r#""title":"Pull 1""#,
+            &format!(
+                r#""title":{}"#,
+                serde_json::Value::String(self.title.clone())
+            ),
+        );
+        // Its labels and who it is assigned to, as each host with them
+        // writes them.
+        let labels: Vec<String> = self
+            .labels
+            .iter()
+            .map(|name| match self.kind {
+                ProviderKind::GitLab => format!(r#""{name}""#),
+                _ => format!(
+                    r#"{{"id":{},"name":"{name}","color":"d73a4a"}}"#,
+                    label_id(name)
+                ),
+            })
+            .collect();
+        let assignees: Vec<String> = self
+            .assignees
+            .iter()
+            .map(|who| {
+                let (username, display) = self.person(who);
+                match self.kind {
+                    ProviderKind::GitHub => format!(r#"{{"login":"{username}"}}"#),
+                    ProviderKind::GitLab => format!(
+                        r#"{{"username":"{username}","name":"{display}","avatar_url":null}}"#
+                    ),
+                    _ => format!(
+                        r#"{{"id":{},"login":"{username}","full_name":"{display}"}}"#,
+                        user_id(who)
+                    ),
+                }
+            })
+            .collect();
+        if matches!(
+            self.kind,
+            ProviderKind::GitHub | ProviderKind::GitLab | ProviderKind::Gitea
+        ) {
+            assert!(pull.contains(r#""labels":[]"#), "{pull}");
+            pull = pull.replace(
+                r#""labels":[]"#,
+                &format!(
+                    r#""labels":[{}],"assignees":[{}]"#,
+                    labels.join(","),
+                    assignees.join(",")
+                ),
             );
         }
         if self.fork.is_some() {
@@ -340,26 +514,91 @@ impl World {
             assert!(pull.contains(own), "{pull}");
             pull = pull.replacen(own, fork, 1);
         }
-        if !self.approved {
+        if !self.approved && !self.changes_requested {
             return pull;
         }
-        // Bitbucket and Azure DevOps keep who approved in the pull
-        // request itself.
+        // Bitbucket and Azure DevOps keep who approved, or asked for
+        // changes, in the pull request itself.
+        let approved = self.approved;
         match self.kind {
             ProviderKind::Bitbucket => pull.replace(
                 r#""participants":[]"#,
-                r#""participants":[{"user":{"uuid":"{a-1}","display_name":"Ada","nickname":"ada"},"role":"PARTICIPANT","approved":true,"state":"approved","participated_on":"2026-11-12T15:00:00Z"}]"#,
+                &format!(
+                    r#""participants":[{{"user":{{"uuid":"{{a-1}}","display_name":"Ada","nickname":"ada"}},"role":"PARTICIPANT","approved":{approved},"state":"{}","participated_on":"2026-11-12T15:00:00Z"}}]"#,
+                    if approved {
+                        "approved"
+                    } else {
+                        "changes_requested"
+                    }
+                ),
             ),
             ProviderKind::AzureDevOps => pull.replace(
                 r#""reviewers":[]"#,
-                r#""reviewers":[{"id":"d6245f20","vote":10,"displayName":"Ada","uniqueName":"ada@fabrikam.com"}]"#,
+                &format!(
+                    r#""reviewers":[{{"id":"d6245f20","vote":{},"displayName":"Ada","uniqueName":"ada@fabrikam.com"}}]"#,
+                    if approved { 10 } else { -5 }
+                ),
             ),
             _ => pull,
         }
     }
 
+    /// Issue 2 as the host writes it now, on the hosts whose issues the
+    /// flows cover.
+    fn issue(&self) -> Option<String> {
+        let state = self.issue_state;
+        let comments = self.issue_comments.len();
+        match self.kind {
+            ProviderKind::GitHub => Some(format!(
+                r#"{{"number":2,"title":"Issue 2","body":"Start it twice.","user":{{"login":"grace"}},"state":"{state}","labels":[],"assignees":[],"comments":{comments},"created_at":"2026-11-01T09:00:00Z","updated_at":"2026-11-02T09:00:00Z","html_url":"https://github.com/ada/engine/issues/2"}}"#
+            )),
+            ProviderKind::GitLab => Some(format!(
+                r#"{{"iid":2,"title":"Issue 2","description":"Start it twice.","author":{{"username":"grace","name":"Grace","avatar_url":null}},"state":"{}","labels":[],"assignees":[],"user_notes_count":{comments},"created_at":"2026-11-01T09:00:00Z","updated_at":"2026-11-02T09:00:00Z","web_url":"https://gitlab.com/ada/engine/-/issues/2"}}"#,
+                if state == "open" { "opened" } else { state }
+            )),
+            ProviderKind::Gitea => Some(format!(
+                r#"{{"number":2,"title":"Issue 2","body":"Start it twice.","user":{{"id":2,"login":"grace","full_name":"Grace"}},"state":"{state}","labels":[],"assignees":null,"milestone":null,"comments":{comments},"created_at":"2026-11-01T09:00:00Z","updated_at":"2026-11-02T09:00:00Z","html_url":"https://codeberg.org/ada/engine/issues/2","pull_request":null}}"#
+            )),
+            ProviderKind::Bitbucket | ProviderKind::AzureDevOps => None,
+        }
+    }
+
+    /// Has `host` answer about issue 2 with what this holds.
+    fn publish_issue(&self, host: &Host) {
+        let Some(issue) = self.issue() else {
+            return;
+        };
+        let kind = self.kind;
+        let open: Vec<String> = (self.issue_state == "open")
+            .then(|| issue.clone())
+            .into_iter()
+            .collect();
+        let mut order: Vec<usize> = (0..self.issue_comments.len()).collect();
+        // GitLab's notes are asked for newest first.
+        if kind == ProviderKind::GitLab {
+            order.reverse();
+        }
+        let comments: Vec<String> = order
+            .iter()
+            .map(|i| self.comment_of(&self.issue_comments, *i))
+            .collect();
+        let (open_key, any_key, notes_key) = match kind {
+            ProviderKind::GitLab => ("/issues?state=opened", "/issues?", "/issues/2/notes"),
+            _ => (
+                "/issues?state=open",
+                "/repos/ada/engine/issues?",
+                "/issues/2/comments",
+            ),
+        };
+        host.set(open_key, list(kind, &open));
+        host.set(any_key, list(kind, std::slice::from_ref(&issue)));
+        host.set("/issues/2", issue);
+        host.set(notes_key, list(kind, &comments));
+    }
+
     /// Has `host` answer with what this holds.
     fn publish(&self, host: &Host) {
+        self.publish_issue(host);
         let kind = self.kind;
         let all: Vec<usize> = (0..self.comments.len()).collect();
         let comments = |order: &[usize]| {
@@ -374,6 +613,11 @@ impl World {
         publish_runs(kind, host);
         match kind {
             ProviderKind::GitHub => {
+                host.set(
+                    "/repos/ada/engine/labels",
+                    r#"[{"id":7,"name":"bug","color":"d73a4a"},{"id":8,"name":"docs","color":"0075ca"}]"#
+                        .to_owned(),
+                );
                 host.set("/pulls?state=open", list(kind, &open));
                 host.set("/repos/ada/engine/pulls?", list(kind, &any));
                 host.set("/pulls/1", self.pull());
@@ -382,9 +626,14 @@ impl World {
                     serde_json::Value::String(self.review_message.clone().unwrap_or_default());
                 host.set(
                     "/pulls/1/reviews",
-                    if self.approved {
+                    if self.approved || self.changes_requested {
                         format!(
-                            r#"[{{"id":5,"user":{{"login":"ada","type":"User"}},"body":{message},"state":"APPROVED","commit_id":"abc1","submitted_at":"2026-11-12T15:00:00Z"}}]"#
+                            r#"[{{"id":5,"user":{{"login":"ada","type":"User"}},"body":{message},"state":"{}","commit_id":"abc1","submitted_at":"2026-11-12T15:00:00Z"}}]"#,
+                            if self.approved {
+                                "APPROVED"
+                            } else {
+                                "CHANGES_REQUESTED"
+                            }
                         )
                     } else {
                         "[]".to_owned()
@@ -413,12 +662,67 @@ impl World {
                 );
             }
             ProviderKind::GitLab => {
+                // Before the merge request's own route, which their paths end
+                // with too: the project, with merge trains when it has a queue; the
+                // merge request's car on its branch's train, behind as
+                // many others as its place says.
+                host.set(
+                    "/projects/ada%2Fengine",
+                    format!(
+                        r#"{{"id":1,"path_with_namespace":"ada/engine","merge_trains_enabled":{}}}"#,
+                        self.queue != Queue::None
+                    ),
+                );
+                let car = |id: u32, iid: u32| {
+                    format!(
+                        r#"{{"id":{id},"merge_request":{{"iid":{iid}}},"target_branch":"main","status":"fresh"}}"#
+                    )
+                };
+                host.set("/merge_trains/merge_requests/1", car(500, 1));
+                match self.queue {
+                    Queue::At(position) if self.state == "open" => {
+                        host.set_missing("/merge_trains/merge_requests/1", false);
+                        let mut cars: Vec<String> =
+                            (1..position).map(|ahead| car(ahead, 100 + ahead)).collect();
+                        cars.push(car(500, 1));
+                        host.set("/merge_trains/main", list(kind, &cars));
+                    }
+                    _ => host.set_missing("/merge_trains/merge_requests/1", true),
+                }
+                host.set(
+                    "/projects/ada%2Fengine/labels",
+                    r##"[{"id":7,"name":"bug","color":"#d73a4a"},{"id":8,"name":"docs","color":"#0075ca"}]"##
+                        .to_owned(),
+                );
+                // Who people are, by username: GitLab assigns by id.
+                host.set(
+                    "users?username=grace",
+                    r#"[{"id":2,"username":"grace","name":"Grace"}]"#.to_owned(),
+                );
+                host.set(
+                    "users?username=ada",
+                    r#"[{"id":1,"username":"ada","name":"Ada"}]"#.to_owned(),
+                );
                 host.set("/merge_requests?state=opened", list(kind, &open));
                 host.set("/merge_requests?", list(kind, &any));
                 host.set("/merge_requests/1", self.pull());
                 // Newest first, as they're asked for.
                 let newest: Vec<usize> = all.iter().rev().copied().collect();
                 host.set("/merge_requests/1/notes", comments(&newest));
+                // Requesting changes through the API needs GitLab 19.2.
+                host.set(
+                    "/api/v4/version",
+                    r#"{"version":"19.2.0-ee","revision":"abc"}"#.to_owned(),
+                );
+                host.set(
+                    "/merge_requests/1/reviewers",
+                    if self.changes_requested {
+                        r#"[{"user":{"id":1,"username":"ada","name":"Ada","avatar_url":null},"state":"requested_changes","created_at":"2026-11-12T15:00:00Z"}]"#
+                    } else {
+                        "[]"
+                    }
+                    .to_owned(),
+                );
                 host.set(
                     "/merge_requests/1/approvals",
                     if self.approved {
@@ -472,9 +776,14 @@ impl World {
                     serde_json::Value::String(self.review_message.clone().unwrap_or_default());
                 host.set(
                     "/pulls/1/reviews",
-                    if self.approved {
+                    if self.approved || self.changes_requested {
                         format!(
-                            r#"[{{"id":5,"user":{{"id":1,"login":"ada","full_name":"Ada"}},"body":{message},"state":"APPROVED","dismissed":false,"comments_count":0,"submitted_at":"2026-11-12T15:00:00Z"}}]"#
+                            r#"[{{"id":5,"user":{{"id":1,"login":"ada","full_name":"Ada"}},"body":{message},"state":"{}","official":true,"dismissed":false,"comments_count":0,"submitted_at":"2026-11-12T15:00:00Z"}}]"#,
+                            if self.approved {
+                                "APPROVED"
+                            } else {
+                                "REQUEST_CHANGES"
+                            }
                         )
                     } else {
                         "[]".to_owned()
@@ -496,12 +805,25 @@ impl World {
                     "/branches/main",
                     r#"{"name":"main","protected":false}"#.to_owned(),
                 );
+                host.set(
+                    "/repos/ada/engine/labels",
+                    r#"[{"id":7,"name":"bug","color":"d73a4a"},{"id":8,"name":"docs","color":"0075ca"}]"#
+                        .to_owned(),
+                );
             }
             ProviderKind::AzureDevOps => {
                 host.set("searchCriteria.status=active", list(kind, &open));
                 host.set("/pullrequests?", list(kind, &any));
                 host.set("/pullRequests/1", self.pull());
                 host.set("/pullRequests/1/threads", comments(&all));
+                // Grace's fork, which the pull request names by its id,
+                // while it can be read.
+                host.set(
+                    "/git/repositories/f0f0a1b2",
+                    r#"{"id":"f0f0a1b2","name":"engine-fork","project":{"id":"a7573007","name":"Fiber"},"remoteUrl":"https://fabrikam@dev.azure.com/fabrikam/Fiber/_git/engine-fork","sshUrl":"git@ssh.dev.azure.com:v3/fabrikam/Fiber/engine-fork","isFork":true}"#
+                        .to_owned(),
+                );
+                host.set_missing("/git/repositories/f0f0a1b2", self.fork != Some(true));
                 host.set(
                     "/git/repositories/engine",
                     r#"{"id":"3411ebc1","name":"engine","project":{"id":"a7573007","name":"Fiber"},"defaultBranch":"refs/heads/main","remoteUrl":"https://fabrikam@dev.azure.com/fabrikam/Fiber/_git/engine"}"#
@@ -581,11 +903,30 @@ impl World {
         };
         let (enabled, queued, entry) = match self.queue {
             Queue::None => (false, false, "null".to_owned()),
-            Queue::Empty => (true, false, "null".to_owned()),
-            Queue::At(position) => (true, true, format!(r#"{{"position":{position}}}"#)),
+            Queue::Empty | Queue::Boarding => (true, false, "null".to_owned()),
+            Queue::At(position) => (
+                true,
+                true,
+                match self.queue_entry {
+                    Some((state, estimate)) => format!(
+                        r#"{{"position":{position},"state":"{state}","estimatedTimeToMerge":{}}}"#,
+                        estimate.map_or("null".to_owned(), |e| e.to_string())
+                    ),
+                    None => format!(
+                        r#"{{"position":{position},"state":"QUEUED","estimatedTimeToMerge":null}}"#
+                    ),
+                },
+            ),
         };
+        // The queue holds open pull requests alone.
+        let (queued, entry) = if self.state == "open" {
+            (queued, entry)
+        } else {
+            (false, "null".to_owned())
+        };
+        let state = self.state.to_uppercase();
         format!(
-            r#"{{"data":{{"repository":{{"viewerPermission":"ADMIN","pullRequest":{{"isDraft":false,"viewerCanMergeAsAdmin":false,"isCrossRepository":{cross},"maintainerCanModify":{can_modify},"headRepository":{head},"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"isMergeQueueEnabled":{enabled},"isInMergeQueue":{queued},"mergeQueueEntry":{entry},"baseRefName":"main","baseRef":{{"refUpdateRule":null}},"reviewRequests":{{"nodes":[]}},"latestOpinionatedReviews":{{"nodes":[]}},"reviewThreads":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"statusCheckRollup":null}}}}]}}}}}}}}}}"#
+            r#"{{"data":{{"repository":{{"viewerPermission":"ADMIN","pullRequest":{{"state":"{state}","isDraft":false,"viewerCanMergeAsAdmin":false,"isCrossRepository":{cross},"maintainerCanModify":{can_modify},"headRepository":{head},"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"isMergeQueueEnabled":{enabled},"isInMergeQueue":{queued},"mergeQueueEntry":{entry},"baseRefName":"main","baseRef":{{"refUpdateRule":null}},"reviewRequests":{{"nodes":[]}},"latestOpinionatedReviews":{{"nodes":[]}},"reviewThreads":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"statusCheckRollup":null}}}}]}}}}}}}}}}"#
         )
     }
 
@@ -602,6 +943,56 @@ impl World {
         };
         let post = request.method == Method::Post;
         let put = request.method == Method::Put;
+        let patched = request.method == Method::Patch;
+        let title = sent
+            .get("title")
+            .and_then(|t| t.as_str())
+            .map(str::to_owned);
+        let names = |pointer: &str| -> Option<Vec<String>> {
+            sent.pointer(pointer).and_then(|v| v.as_array()).map(|all| {
+                all.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+        };
+        // By the ids the fake's labels and people have.
+        let by_id = |pointer: &str, names: [&str; 2], first: u64| -> Option<Vec<String>> {
+            sent.pointer(pointer).and_then(|v| v.as_array()).map(|all| {
+                all.iter()
+                    .filter_map(serde_json::Value::as_u64)
+                    .map(|id| names[usize::from(id != first)].to_owned())
+                    .collect()
+            })
+        };
+        // Issue 2, written to much as the pull request is.
+        let issue = match self.kind {
+            ProviderKind::GitHub | ProviderKind::Gitea => {
+                if post && path.ends_with("/issues/2/comments") {
+                    Some(Write::IssueComment(text("/body")))
+                } else if patched && path.ends_with("/issues/2") && text("/state") == "closed" {
+                    Some(Write::IssueClose)
+                } else if patched && path.ends_with("/issues/2") && text("/state") == "open" {
+                    Some(Write::IssueReopen)
+                } else {
+                    None
+                }
+            }
+            ProviderKind::GitLab => {
+                if post && path.ends_with("/issues/2/notes") {
+                    Some(Write::IssueComment(text("/body")))
+                } else if put && path.ends_with("/issues/2") && text("/state_event") == "close" {
+                    Some(Write::IssueClose)
+                } else if put && path.ends_with("/issues/2") && text("/state_event") == "reopen" {
+                    Some(Write::IssueReopen)
+                } else {
+                    None
+                }
+            }
+            ProviderKind::Bitbucket | ProviderKind::AzureDevOps => None,
+        };
+        if issue.is_some() {
+            return issue;
+        }
         match self.kind {
             ProviderKind::GitHub => {
                 if post && path.ends_with("/issues/1/comments") {
@@ -609,8 +1000,23 @@ impl World {
                 } else if post && path.ends_with("/pulls/1/reviews") && text("/event") == "APPROVE"
                 {
                     Some(Write::Approve(text("/body")))
+                } else if post
+                    && path.ends_with("/pulls/1/reviews")
+                    && text("/event") == "REQUEST_CHANGES"
+                {
+                    Some(Write::RequestChanges(text("/body")))
                 } else if put && path.ends_with("/pulls/1/merge") {
                     Some(Write::Merge)
+                } else if patched && path.ends_with("/issues/1") && text("/state") == "closed" {
+                    Some(Write::Close)
+                } else if patched && path.ends_with("/issues/1") && text("/state") == "open" {
+                    Some(Write::Reopen)
+                } else if patched && path.ends_with("/issues/1") {
+                    Some(Write::Edit {
+                        title,
+                        labels: names("/labels"),
+                        assignees: names("/assignees"),
+                    })
                 } else {
                     None
                 }
@@ -622,6 +1028,41 @@ impl World {
                     Some(Write::Approve(String::new()))
                 } else if put && path.ends_with("/merge_requests/1/merge") {
                     Some(Write::Merge)
+                } else if post
+                    && path.ends_with("/merge_requests/1/draft_notes/bulk_publish")
+                    && text("/reviewer_state") == "requested_changes"
+                {
+                    Some(Write::RequestChanges(text("/note")))
+                } else if put
+                    && path.ends_with("/merge_requests/1")
+                    && text("/state_event") == "close"
+                {
+                    Some(Write::Close)
+                } else if put
+                    && path.ends_with("/merge_requests/1")
+                    && text("/state_event") == "reopen"
+                {
+                    Some(Write::Reopen)
+                } else if put && path.ends_with("/merge_requests/1") {
+                    Some(Write::Edit {
+                        title,
+                        // One string, the names between commas.
+                        labels: sent.get("labels").and_then(|l| l.as_str()).map(|all| {
+                            all.split(',')
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_owned)
+                                .collect()
+                        }),
+                        assignees: by_id("/assignee_ids", ["ada", "grace"], 1),
+                    })
+                } else if post && path.ends_with("/merge_trains/merge_requests/1") {
+                    Some(Write::Board {
+                        later: sent.get("auto_merge") == Some(&serde_json::Value::Bool(true)),
+                    })
+                } else if post
+                    && path.ends_with("/merge_requests/1/cancel_merge_when_pipeline_succeeds")
+                {
+                    Some(Write::Leave)
                 } else {
                     None
                 }
@@ -631,8 +1072,18 @@ impl World {
                     Some(Write::Comment(text("/content/raw")))
                 } else if post && path.ends_with("/pullrequests/1/approve") {
                     Some(Write::Approve(String::new()))
+                } else if post && path.ends_with("/pullrequests/1/request-changes") {
+                    Some(Write::RequestChanges(String::new()))
+                } else if post && path.ends_with("/pullrequests/1/decline") {
+                    Some(Write::Close)
                 } else if post && path.ends_with("/pullrequests/1/merge") {
                     Some(Write::Merge)
+                } else if put && path.ends_with("/pullrequests/1") {
+                    Some(Write::Edit {
+                        title,
+                        labels: None,
+                        assignees: None,
+                    })
                 } else {
                     None
                 }
@@ -643,8 +1094,29 @@ impl World {
                 } else if post && path.ends_with("/pulls/1/reviews") && text("/event") == "APPROVED"
                 {
                     Some(Write::Approve(text("/body")))
+                } else if post
+                    && path.ends_with("/pulls/1/reviews")
+                    && text("/event") == "REQUEST_CHANGES"
+                {
+                    Some(Write::RequestChanges(text("/body")))
+                } else if patched && path.ends_with("/pulls/1") && text("/state") == "closed" {
+                    Some(Write::Close)
+                } else if patched && path.ends_with("/pulls/1") && text("/state") == "open" {
+                    Some(Write::Reopen)
                 } else if post && path.ends_with("/pulls/1/merge") {
                     Some(Write::Merge)
+                } else if patched && path.ends_with("/issues/1") {
+                    Some(Write::Edit {
+                        title,
+                        labels: None,
+                        assignees: names("/assignees"),
+                    })
+                } else if put && path.ends_with("/issues/1/labels") {
+                    Some(Write::Edit {
+                        title: None,
+                        labels: by_id("/labels", ["bug", "docs"], 7),
+                        assignees: None,
+                    })
                 } else {
                     None
                 }
@@ -657,11 +1129,32 @@ impl World {
                     && sent["vote"] == 10
                 {
                     Some(Write::Approve(String::new()))
-                } else if request.method == Method::Patch
+                } else if put
+                    && path.ends_with("/pullRequests/1/reviewers/d6245f20")
+                    && sent["vote"] == -5
+                {
+                    Some(Write::RequestChanges(String::new()))
+                } else if patched
+                    && path.ends_with("/pullRequests/1")
+                    && text("/status") == "abandoned"
+                {
+                    Some(Write::Close)
+                } else if patched
+                    && path.ends_with("/pullRequests/1")
+                    && text("/status") == "active"
+                {
+                    Some(Write::Reopen)
+                } else if patched
                     && path.ends_with("/pullRequests/1")
                     && text("/status") == "completed"
                 {
                     Some(Write::Merge)
+                } else if patched && path.ends_with("/pullRequests/1") && title.is_some() {
+                    Some(Write::Edit {
+                        title,
+                        labels: None,
+                        assignees: None,
+                    })
                 } else {
                     None
                 }
@@ -687,10 +1180,38 @@ impl Fake {
         host.on_write(move |host, request| {
             let mut world = written.lock().unwrap();
             if world.kind == ProviderKind::GitHub && request.url.ends_with("/graphql") {
-                return Some(world.graphql(request));
+                return Some((200, world.graphql(request)));
             }
             let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            let mut status = 200;
             let answer = match world.write(request)? {
+                // While its pipeline runs no way onto the train is open
+                // now; asked to board once it passes, GitLab accepts
+                // that for later.
+                Write::Board { later: false } if world.lint == "pending" => {
+                    status = 400;
+                    Some(
+                        r#"{"message":"400 Bad request - No available merge train strategy"}"#
+                            .to_owned(),
+                    )
+                }
+                Write::Board { later } => {
+                    if later && world.lint == "pending" {
+                        world.mutations.push("board when its pipeline passes");
+                        world.queue = Queue::Boarding;
+                        status = 202;
+                    } else {
+                        world.mutations.push("board");
+                        world.queue = Queue::At(1);
+                        status = 201;
+                    }
+                    Some("[]".to_owned())
+                }
+                Write::Leave => {
+                    world.mutations.push("leave");
+                    world.queue = Queue::Empty;
+                    Some(world.pull())
+                }
                 Write::Comment(body) => {
                     world.comments.push(("ada", body));
                     Some(world.comment(world.comments.len() - 1))
@@ -703,6 +1224,66 @@ impl Fake {
                     (world.kind == ProviderKind::GitHub)
                         .then(|| r#"{"id":5,"state":"APPROVED"}"#.to_owned())
                 }
+                Write::RequestChanges(message) => {
+                    world.changes_requested = true;
+                    world.approved = false;
+                    if !message.is_empty() {
+                        // GitLab posts a review's summary as a note.
+                        if world.kind == ProviderKind::GitLab {
+                            world.comments.push(("ada", message));
+                        } else {
+                            world.review_message = Some(message);
+                        }
+                    }
+                    (world.kind == ProviderKind::GitHub)
+                        .then(|| r#"{"id":5,"state":"CHANGES_REQUESTED"}"#.to_owned())
+                }
+                Write::Edit {
+                    title,
+                    labels,
+                    assignees,
+                } => {
+                    // GitHub and Gitea call it the body; the others the
+                    // description.
+                    if let Some(description) = sent
+                        .get("body")
+                        .or_else(|| sent.get("description"))
+                        .and_then(|d| d.as_str())
+                    {
+                        world.description = description.to_owned();
+                    }
+                    if let Some(title) = title {
+                        world.title = title;
+                    }
+                    if let Some(labels) = labels {
+                        world.labels = labels;
+                    }
+                    if let Some(assignees) = assignees {
+                        world.assignees = assignees;
+                    }
+                    Some(world.pull())
+                }
+                Write::IssueComment(body) => {
+                    world.issue_comments.push(("ada", body));
+                    let comments = world.issue_comments.clone();
+                    Some(world.comment_of(&comments, comments.len() - 1))
+                }
+                Write::IssueClose => {
+                    world.issue_state = "closed";
+                    world.issue()
+                }
+                Write::IssueReopen => {
+                    world.issue_state = "open";
+                    world.issue()
+                }
+                Write::Close => {
+                    world.state = "closed";
+                    Some(world.pull())
+                }
+                Write::Reopen => {
+                    world.state = "open";
+                    Some(world.pull())
+                }
                 Write::Merge => {
                     world.state = "merged";
                     world.merged_with = Some(sent);
@@ -714,7 +1295,7 @@ impl Fake {
                 }
             };
             world.publish(host);
-            answer
+            answer.map(|answer| (status, answer))
         });
         Self { host, world }
     }

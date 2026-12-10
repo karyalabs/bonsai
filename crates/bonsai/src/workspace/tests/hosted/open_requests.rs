@@ -52,8 +52,9 @@ pub(super) struct Host {
 }
 
 /// What a [`Host`] does about a request that isn't a GET, and what it
-/// answers it with when that isn't what its routes say.
-type OnWrite = Box<dyn Fn(&Host, &Request) -> Option<String> + Send + Sync>;
+/// answers it with, and with which status, when that isn't what its
+/// routes say.
+type OnWrite = Box<dyn Fn(&Host, &Request) -> Option<(u16, String)> + Send + Sync>;
 
 /// An error a path is answered with.
 struct Failing {
@@ -67,6 +68,8 @@ struct Failing {
     body: Option<String>,
     /// Whether only requests that aren't GETs get it.
     writes_only: bool,
+    /// Whether only GETs get it.
+    reads_only: bool,
 }
 
 impl Host {
@@ -111,7 +114,7 @@ impl Host {
     /// and answer the request itself.
     pub(super) fn on_write(
         &self,
-        on_write: impl Fn(&Host, &Request) -> Option<String> + Send + Sync + 'static,
+        on_write: impl Fn(&Host, &Request) -> Option<(u16, String)> + Send + Sync + 'static,
     ) {
         *self.on_write.lock().unwrap() = Some(Box::new(on_write));
     }
@@ -141,7 +144,26 @@ impl Host {
                 .collect(),
             body: None,
             writes_only: false,
+            reads_only: false,
         });
+    }
+
+    /// Answers every GET whose path ends with `path` with 404 from
+    /// now on while `missing`, and as it's set up to once it isn't.
+    pub(super) fn set_missing(&self, path: &'static str, missing: bool) {
+        let mut failing = self.failing.lock().unwrap();
+        failing.retain(|f| !(f.path == path && f.status == 404 && f.times > usize::MAX / 2));
+        if missing {
+            failing.push(Failing {
+                path,
+                times: usize::MAX,
+                status: 404,
+                headers: Vec::new(),
+                body: Some(r#"{"message":"404 Not Found"}"#.to_owned()),
+                writes_only: false,
+                reads_only: true,
+            });
+        }
     }
 
     /// Refuses the next request that isn't a GET and whose path ends
@@ -154,6 +176,7 @@ impl Host {
             headers: Vec::new(),
             body: Some(body.to_owned()),
             writes_only: true,
+            reads_only: false,
         });
     }
 
@@ -188,7 +211,9 @@ impl HttpClient for Host {
         let failed = {
             let mut failing = self.failing.lock().unwrap();
             let found = failing.iter().position(|f| {
-                path.ends_with(f.path) && !(f.writes_only && request.method == Method::Get)
+                path.ends_with(f.path)
+                    && !(f.writes_only && request.method == Method::Get)
+                    && !(f.reads_only && request.method != Method::Get)
             });
             found.map(|i| {
                 failing[i].times -= 1;
@@ -246,7 +271,8 @@ impl HttpClient for Host {
                 },
                 |(_, body)| body.clone(),
             );
-        let body = answered.or(written).unwrap_or(body);
+        let status = answered.as_ref().map_or(200, |(status, _)| *status);
+        let body = answered.map(|(_, body)| body).or(written).unwrap_or(body);
         let etag = format!("\"{:x}\"", {
             use std::hash::{Hash as _, Hasher as _};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -284,7 +310,7 @@ impl HttpClient for Host {
                     .map(|(_, link)| ("Link".to_owned(), link.clone())),
             );
             Response {
-                status: if not_modified { 304 } else { 200 },
+                status: if not_modified { 304 } else { status },
                 headers,
                 body: if not_modified {
                     Vec::new()
@@ -664,10 +690,12 @@ fn opening_a_gitlab_merge_request(cx: &mut TestAppContext) {
         Some(5)
     );
     // Twelve before: the list again (a 304), the members and milestones
-    // for menus that aren't open, and the diffs for the code owners.
+    // for menus that aren't open, and the diffs for the code owners. The
+    // project itself is read for whether it merges through merge trains.
     assert_eq!(
         asked(&listing, api),
         [
+            "GET ",
             "GET /merge_requests/5",
             "GET /merge_requests/5/approvals",
             "GET /merge_requests/5/notes",
@@ -683,10 +711,12 @@ fn opening_a_gitlab_merge_request(cx: &mut TestAppContext) {
     // Eleven at first: the merge request was read twice (for its merge
     // and its branch setting) and the discussions for the Files tab;
     // then nine, with the diffs for the reviewer menu.
-    // Both have the same head, so its statuses haven't changed.
+    // Both have the same head, so its statuses haven't changed; nor has
+    // the project, read for its merge trains.
     assert_eq!(
         asked(&host.take(), api),
         [
+            "GET  304",
             "GET /merge_requests/4",
             "GET /merge_requests/4/approvals",
             "GET /merge_requests/4/notes",

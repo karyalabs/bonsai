@@ -1500,3 +1500,21 @@ fn completes_with_a_message_keeping_the_pull_requests_own_options() {
     );
     assert!(client.finished());
 }
+
+#[test]
+fn reads_one_pull_request_as_it_stands_now() {
+    // Read again by itself, as after a merge elsewhere: before, Azure
+    // DevOps answered "not found" without asking.
+    let client = Recorded::new(vec![(
+        Method::Get,
+        &api("/pullRequests/22?api-version=7.1"),
+        json(200, &pull(22, "Faster sync", "completed", false)),
+    )]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let pull = block_on(azure.pull_request("t", FULL, 22)).unwrap();
+    assert_eq!(pull.number, 22);
+    assert_eq!(pull.title, "Faster sync");
+    assert_eq!(pull.state, ItemState::Merged);
+    assert_eq!(pull.head, "npaulk/my_work");
+    assert!(client.finished());
+}

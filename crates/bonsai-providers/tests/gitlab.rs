@@ -217,3 +217,23 @@ fn forks_into_the_account() {
     assert_eq!(fork.full_name, "ada/engine");
     assert!(client.finished());
 }
+
+#[test]
+fn reads_one_merge_request_as_it_stands_now() {
+    // Read again by itself, as after a merge train merged it: before,
+    // GitLab answered "not found" without asking.
+    let client = Recorded::new(vec![(
+        Method::Get,
+        "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/4",
+        json(
+            200,
+            r#"{"iid":4,"title":"Speed up","description":"Faster.","author":{"username":"grace","name":"Grace","avatar_url":null},"state":"merged","draft":false,"source_branch":"fast","target_branch":"main","source_project_id":3,"target_project_id":3,"sha":"abc1","detailed_merge_status":"not_open","labels":[],"user_notes_count":0,"created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","web_url":"https://gitlab.com/team/engine/-/merge_requests/4"}"#,
+        ),
+    )]);
+    let pull = block_on(GitLab::new(&client).pull_request("t", "team/engine", 4)).unwrap();
+    assert_eq!(pull.number, 4);
+    assert_eq!(pull.title, "Speed up");
+    assert_eq!(pull.state, bonsai_providers::ItemState::Merged);
+    assert_eq!((pull.head.as_str(), pull.base.as_str()), ("fast", "main"));
+    assert!(client.finished());
+}

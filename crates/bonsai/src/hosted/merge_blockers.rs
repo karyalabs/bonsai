@@ -56,6 +56,7 @@ impl HostedView {
         }
         let number = item.number;
         if self.readiness.contains_key(&number) {
+            self.resume_queue(number, cx);
             return;
         }
         self.readiness.insert(number, Readiness::Loading);
@@ -143,6 +144,12 @@ impl HostedView {
         };
         self.readiness_asked = Some((number, cx.background_executor().now()));
         let gitea = target.connected.account.kind == ProviderKind::Gitea;
+        // Where its fork is, on a host where the fork's name says.
+        let named_fork = self
+            .item(number)
+            .and_then(|item| item.pull.as_ref())
+            .and_then(super::PullInfo::known_fork)
+            .and_then(|fork| provider.fork_named(fork));
         self.tasks.push(cx.spawn(async move |this, cx| {
             // A host that can't say leaves the merge box as it was.
             let (mut result, error) = match provider
@@ -152,15 +159,34 @@ impl HostedView {
                 Ok(result) => (result, None),
                 Err(error) => (None, Some(error)),
             };
+            if let (Some(fork), None) = (named_fork, &error)
+                && result.as_ref().is_none_or(|r| r.fork.is_none())
+            {
+                result.get_or_insert_default().fork = Some(fork);
+            }
             let checking = this
                 .update(cx, |this, cx| {
-                    match &error {
-                        Some(error) => this.readiness_failed(number, error, cx),
-                        None => {
-                            if this.readiness_retried == Some(number) {
-                                this.readiness_retried = None;
-                            }
+                    let again = if let Some(error) = &error {
+                        this.readiness_failed(number, error, cx)
+                    } else {
+                        if this.readiness_retried == Some(number) {
+                            this.readiness_retried = None;
                         }
+                        false
+                    };
+                    // What the host said before stays when asking again
+                    // failed and may work later: a pull request in a
+                    // queue goes on showing as queued, not with a plain
+                    // merge button.
+                    if again
+                        && matches!(
+                            this.readiness.get(&number),
+                            Some(Readiness::Loaded(Some(_)))
+                        )
+                    {
+                        this.follow_queue(number, error.as_ref(), cx);
+                        this.resume_check_out(number, cx);
+                        return false;
                     }
                     if let Some(readiness) = &mut result
                         && gitea
@@ -178,9 +204,15 @@ impl HostedView {
                     let checking = result
                         .as_ref()
                         .is_some_and(|r| r.blockers.contains(&MergeBlocker::Checking));
+                    if let Some(readiness) = &result {
+                        this.note_queue_base(number, readiness);
+                        this.settled_elsewhere(number, readiness, cx);
+                    }
                     this.readiness.insert(number, Readiness::Loaded(result));
+                    this.follow_queue(number, error.as_ref(), cx);
                     cx.notify();
                     this.resume_check_out(number, cx);
+                    this.merge_once_ready(number, cx);
                     checking
                 })
                 .unwrap_or(false);
@@ -204,17 +236,18 @@ impl HostedView {
     /// rate limit) it doesn't count as asked, so the next read of its
     /// checks asks again; when none will be read (they're all done, or
     /// it isn't watched), it's asked once more by itself, after the wait
-    /// a failed read of the checks would have.
+    /// a failed read of the checks would have. Returns whether asking
+    /// again may work.
     fn readiness_failed(
         &mut self,
         number: u64,
         error: &bonsai_providers::Error,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let now = cx.background_executor().now();
         let mut watch = Watch::default();
         if !watch.failed(error, CHECKS_POLL, epoch_now(), now) {
-            return;
+            return false;
         }
         if self
             .readiness_asked
@@ -222,9 +255,11 @@ impl HostedView {
         {
             self.readiness_asked = None;
         }
-        let polled = self.checks_watched == Some(number) && self.checks_running(number);
+        // A queued pull request is asked about again by the queue's reads.
+        let polled = (self.checks_watched == Some(number) && self.checks_running(number))
+            || self.queue_followed(number);
         if polled || self.readiness_retried == Some(number) {
-            return;
+            return true;
         }
         self.readiness_retried = Some(number);
         let wait = watch.wait(CHECKS_POLL);
@@ -236,6 +271,7 @@ impl HostedView {
                 }
             });
         }));
+        true
     }
 
     /// Switches to the selected pull request's branch and merges its base
@@ -346,10 +382,21 @@ impl HostedView {
     pub fn fork_push_note(&self, item: &Item) -> Option<String> {
         item.pull.as_ref()?.head_fork.as_ref()?;
         let fork = self.merge_readiness(item.number)?.fork.as_ref()?;
+        if self.forks_are_named() {
+            return Some(format!("From the fork {}.", fork.owner));
+        }
         let mine = self
             .me()
             .is_some_and(|me| me.eq_ignore_ascii_case(&fork.owner));
         Some(fork_push_note(fork, mine))
+    }
+
+    /// Whether a fork on this host is a repository with a name of its
+    /// own (Azure DevOps), where [`ForkHead::owner`] is that name and not
+    /// a person's or a group's.
+    fn forks_are_named(&self) -> bool {
+        matches!(&self.availability, Availability::Ready(target)
+            if target.connected.account.kind == ProviderKind::AzureDevOps)
     }
 
     /// The merge box's queue button and note for pull request `number`:
@@ -413,7 +460,14 @@ impl HostedView {
             let _ = this.update(cx, |this, cx| {
                 this.merging = None;
                 match result {
-                    Ok(()) => this.fetch_readiness(number, cx),
+                    Ok(()) => {
+                        this.fetch_readiness(number, cx);
+                        // Joining or leaving can set or clear its
+                        // auto-merge, as boarding a merge train once its
+                        // pipeline passes does: the pull request is read
+                        // again for it.
+                        this.reread_pull(number, false, cx);
+                    }
                     Err(error) => {
                         // A refusal often means the queue isn't as it was
                         // when the button was pressed (someone else took
@@ -962,25 +1016,25 @@ pub fn fork_note(fork: &ForkHead, mine: bool) -> (String, bool) {
 pub fn queue_label(readiness: &MergeReadiness, busy: bool) -> Option<String> {
     let queue = readiness.merge_queue.as_ref()?;
     Some(
-        match (busy, queue.queued) {
-            (true, false) => "Adding…",
-            (true, true) => "Removing…",
-            (false, false) => "Add to Merge Queue",
-            (false, true) => "Remove from Queue",
+        match (busy, queue.queued, queue.train) {
+            (true, false, _) => "Adding…",
+            (true, true, _) => "Removing…",
+            (false, false, false) => "Add to Merge Queue",
+            (false, false, true) => "Add to Merge Train",
+            (false, true, false) => "Remove from Queue",
+            (false, true, true) => "Remove from Train",
         }
         .to_owned(),
     )
 }
 
 /// What the merge box says of a pull request that is in its base
-/// branch's merge queue, with its place when the host gives one.
+/// branch's merge queue: its place, what the queue is doing with it and
+/// how long until it merges, as far as the host says.
 #[must_use]
 pub fn queue_note(readiness: &MergeReadiness) -> Option<String> {
     let queue = readiness.merge_queue.as_ref().filter(|q| q.queued)?;
-    Some(match queue.position {
-        Some(position) => format!("In the merge queue, #{position} in line"),
-        None => "In the merge queue".to_owned(),
-    })
+    Some(super::queue::note(queue))
 }
 
 /// The merge box's line for a pull request the host won't merge yet.
@@ -1215,6 +1269,15 @@ pub fn render(view: &Entity<HostedView>, item: &Item, cx: &App) -> Option<AnyEle
         .as_ref()
         .filter(|_| pull.head_fork.is_some())
         .map(|fork| {
+            if this.forks_are_named() {
+                return (
+                    format!(
+                        "Its branch is in the fork {}. Pushing the resolution needs permission to push to that fork.",
+                        fork.owner
+                    ),
+                    false,
+                );
+            }
             let mine = this
                 .me()
                 .is_some_and(|me| me.eq_ignore_ascii_case(&fork.owner));
@@ -2056,6 +2119,7 @@ mod tests {
             merge_queue: None,
             fork: None,
             bypass: None,
+            state: None,
         };
         assert_eq!(
             summary(&readiness).as_deref(),
@@ -2100,6 +2164,7 @@ mod tests {
         readiness.merge_queue = Some(MergeQueue {
             queued: true,
             position: Some(2),
+            ..MergeQueue::default()
         });
         assert_eq!(
             queue_label(&readiness, false).as_deref(),
@@ -2114,6 +2179,7 @@ mod tests {
         readiness.merge_queue = Some(MergeQueue {
             queued: true,
             position: None,
+            ..MergeQueue::default()
         });
         assert_eq!(
             queue_label(&readiness, false).as_deref(),
@@ -2138,6 +2204,7 @@ mod tests {
         let mut readiness = MergeReadiness {
             blockers: vec![approvals(), MergeBlocker::UnresolvedConversations(Some(1))],
             bypass: Some(Bypass::Admin),
+            state: None,
             ..MergeReadiness::default()
         };
         assert!(!blocks_merge(&readiness));
