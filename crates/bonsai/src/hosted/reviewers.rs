@@ -135,14 +135,35 @@ impl HostedView {
                 .insert(number, ReviewerStates::Loaded(None));
             return;
         };
+        let read = {
+            let reads = self.reviewer_reads.entry(number).or_default();
+            *reads += 1;
+            *reads
+        };
         self.tasks.push(cx.spawn(async move |this, cx| {
-            // A host that won't say leaves the reviewers as asked.
-            let states = provider
+            let result = provider
                 .reviewer_states(&api, &target.full_name, number)
-                .await
-                .ok()
-                .flatten();
+                .await;
             let _ = this.update(cx, |this, cx| {
+                // Asked again since: that answer is the one to take.
+                if this.reviewer_reads.get(&number) != Some(&read) {
+                    return;
+                }
+                let states = match result {
+                    Ok(states) => states,
+                    // What was shown stays. Before, a failed read went
+                    // back to the reviewers as asked.
+                    Err(_)
+                        if matches!(
+                            this.reviewer_states.get(&number),
+                            Some(ReviewerStates::Loaded(_))
+                        ) =>
+                    {
+                        return;
+                    }
+                    // A host that won't say leaves the reviewers as asked.
+                    Err(_) => None,
+                };
                 this.reviewer_states
                     .insert(number, ReviewerStates::Loaded(states));
                 cx.notify();
@@ -399,8 +420,7 @@ impl HostedView {
                 match result {
                     Ok(()) => {
                         done(this, number);
-                        this.fetch_reviewer_states(number, cx);
-                        this.refresh_readiness(number, cx);
+                        this.changed_here(number, cx);
                     }
                     Err(error) => {
                         this.action_error =
@@ -544,8 +564,7 @@ impl HostedView {
                 match result {
                     Ok(()) => {
                         this.dismissing = None;
-                        this.fetch_reviewer_states(number, cx);
-                        this.refresh_readiness(number, cx);
+                        this.changed_here(number, cx);
                     }
                     Err(error) => {
                         if let Some(dismissing) = this.dismissing.as_mut() {

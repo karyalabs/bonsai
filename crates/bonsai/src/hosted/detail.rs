@@ -166,7 +166,10 @@ impl HostedView {
             DetailSection::Conversation
         };
         let rows = this.detail_rows(number, section, window, cx);
-        let state = this.detail_list.show((number, section), &rows);
+        let covered = this.action_error(number).is_some();
+        let state = this
+            .detail_list
+            .show_covered((number, section), &rows, covered);
         let rows: Rc<Vec<DetailRow>> = Rc::new(rows.into_iter().map(|row| row.row).collect());
         let last = rows.len().saturating_sub(1);
         let row_view = view.clone();
@@ -189,7 +192,65 @@ impl HostedView {
                 .into_any_element()
         })
         .size_full();
-        let pane = div().id("hosted.detail").size_full().child(body);
+        // Why the last thing done to the item failed, over the rows, so
+        // it shows wherever the pane is scrolled to: the reply box is a
+        // conversation away from the merge box, and a thread deep in the
+        // files further still.
+        let failed = this.action_error(number).map(|error| {
+            let c = &UiTheme::read(cx).colors;
+            let dismiss = view.clone();
+            div()
+                .debug_selector(|| "hosted.action-error".into())
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .px(px(PANE_PADDING))
+                .py(px(6.))
+                .border_b_1()
+                .border_color(c.border)
+                .bg(gpui_kit::Hsla::from(c.destructive).opacity(0.08))
+                .text_xs()
+                .child(
+                    div().pt(px(1.)).child(
+                        lucide(LucideIcon::CircleX)
+                            .size(px(13.))
+                            .text_color(c.destructive),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_color(c.foreground)
+                        .child(error.to_owned()),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "hosted.action-error.dismiss".into())
+                        .child(
+                            Button::new("hosted.action-error.dismiss")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::IconSm)
+                                .aria_label("Dismiss")
+                                .child(
+                                    lucide(LucideIcon::X)
+                                        .size(px(13.))
+                                        .text_color(c.muted_foreground),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    dismiss.update(cx, Self::dismiss_action_error);
+                                }),
+                        ),
+                )
+        });
+        let pane = div()
+            .id("hosted.detail")
+            .size_full()
+            .flex()
+            .flex_col()
+            .children(failed)
+            .child(div().flex_1().min_h_0().child(body));
         if section != DetailSection::Files {
             return pane.into_any_element();
         }
@@ -237,6 +298,13 @@ impl HostedView {
     #[cfg(test)]
     pub(crate) fn detail_offset(&self) -> f32 {
         self.detail_list.top_offset()
+    }
+
+    /// Whether row `at` of the detail pane was wholly on screen when
+    /// last drawn.
+    #[cfg(test)]
+    pub(crate) fn detail_row_shows(&self, at: usize) -> bool {
+        self.detail_list.shows(at)
     }
 
     /// Scrolls the detail pane to `offset` into its row `row`.
@@ -801,11 +869,6 @@ impl HostedView {
         let setting_base = this.setting_base();
         let merging = this.merging == Some(item.number);
         let merge_method = this.merge_method;
-        let action_error = this
-            .action_error
-            .as_ref()
-            .filter(|(n, _)| *n == item.number)
-            .map(|(_, e)| e.clone());
         let base = item.pull.as_ref().map_or("", |p| p.base.as_str());
         let preview = this.merge_preview();
         let conflicts = preview.map_or(&[][..], |p| p.conflicts.as_slice());
@@ -1403,9 +1466,6 @@ impl HostedView {
             .children(blockers_box)
             .children(merge_row)
             .children(merged_here)
-            .when_some(action_error, |this, error| {
-                this.child(div().text_xs().text_color(c.destructive).child(error))
-            })
             .child(div().h(px(1.)).bg(c.border))
             // The editor holds the description while it is edited.
             .when(!editing, |this| this.child(body))

@@ -118,7 +118,8 @@ impl HostedView {
         if self.composer.is_none() {
             let comment_box = cx.new(|cx| {
                 let mut state = ComposerState::new(12, window, cx);
-                state.set_placeholder("Leave a comment (Markdown)", window, cx);
+                let placeholder = super::keys::placeholder(cx);
+                state.set_placeholder(placeholder, window, cx);
                 state.set_triggers(['@', '#'], cx);
                 state.set_submit_on_enter(false);
                 state
@@ -180,7 +181,7 @@ impl HostedView {
                 // Grows to show a suggested change on several lines.
                 TextareaState::new(window, cx)
                     .auto_grow(2, 12)
-                    .placeholder("Leave a comment (Markdown)")
+                    .placeholder(super::keys::placeholder(cx))
             });
             cx.observe(&composer, |_, _, cx| cx.notify()).detach();
             self.line_composer = Some(composer);

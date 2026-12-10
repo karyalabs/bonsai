@@ -28,7 +28,8 @@ use crate::{
 
 pub enum NewIssueEvent {
     Dismissed,
-    Created(u64),
+    /// The issue is open: as the host answered.
+    Created(Box<Issue>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,6 +244,14 @@ impl NewIssueSheet {
         cx.notify();
     }
 
+    /// ⌘Enter in the sheet's boxes opens the issue, as Create Issue does
+    /// when it can be pressed; it never reaches the app's Commit.
+    fn on_send_key(&mut self, _: &crate::commands::Commit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.can_submit(cx) {
+            self.submit(cx);
+        }
+    }
+
     pub fn submit(&mut self, cx: &mut Context<Self>) {
         if !self.can_submit(cx) {
             return;
@@ -267,8 +276,9 @@ impl NewIssueSheet {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(issue) => {
-                        cx.emit(NewIssueEvent::Created(issue.number));
-                        this.phase = Phase::Done(Box::new(issue));
+                        let issue = Box::new(issue);
+                        cx.emit(NewIssueEvent::Created(issue.clone()));
+                        this.phase = Phase::Done(issue);
                     }
                     Err(error) => {
                         this.error = Some(error.to_string().into());
@@ -323,6 +333,7 @@ impl Render for NewIssueSheet {
             .flex()
             .flex_col()
             .gap(px(10.))
+            .on_action(cx.listener(Self::on_send_key))
             .child(dialog_title("new-issue.title", cx).child("New Issue"))
             .child(
                 dialog_description("new-issue.description", cx)

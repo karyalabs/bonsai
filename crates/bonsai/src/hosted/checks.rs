@@ -25,6 +25,15 @@ pub(super) const READINESS_EVERY: Duration = Duration::from_mins(5);
 /// queued them by then.
 pub(super) const RERUN_SETTLE: Duration = Duration::from_secs(3);
 
+/// How long after that read they are read again, and again, while the
+/// host still lists none as running: it may queue them later than that,
+/// and checks of which none runs aren't read again by themselves.
+const RERUN_AGAIN: [Duration; 3] = [
+    Duration::from_secs(6),
+    Duration::from_secs(12),
+    Duration::from_secs(24),
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Checks {
     Loading,
@@ -141,9 +150,23 @@ impl HostedView {
         // Asked for anew: reads that failed before don't hold this one up,
         // and another pull request's wait for its next is over.
         self.checks_watch.succeeded();
+        if let Some(waiting) = self.checks_watched.filter(|watched| *watched != number) {
+            self.forget_restarted(waiting);
+        }
         self.checks_poll = None;
         self.checks_watched = Some(number);
         self.fetch_checks(number, sha, cx);
+    }
+
+    /// Checks started again on pull request `number` are no longer
+    /// followed until the host lists them as running: it isn't shown, or
+    /// its head moved on. Before, the follow-up reads waited, and came
+    /// with whatever next read its checks.
+    fn forget_restarted(&mut self, number: u64) {
+        self.checks_restarted = self
+            .checks_restarted
+            .take()
+            .filter(|(restarted, ..)| *restarted != number);
     }
 
     /// Whether some of the checks shown for pull request `number` are
@@ -167,6 +190,7 @@ impl HostedView {
                 // The head moved on meanwhile: these are another commit's
                 // checks, and the new head's are read on their own.
                 if this.head_of(number).is_some_and(|head| head != sha) {
+                    this.forget_restarted(number);
                     return;
                 }
                 let watched = this.checks_watched == Some(number);
@@ -233,12 +257,28 @@ impl HostedView {
                 {
                     this.fetch_readiness(number, cx);
                 }
-                if again
-                    && this.shown
-                    && this.selected == Some(number)
-                    && this.checks_running(number)
-                {
+                let showing = this.shown && this.selected == Some(number);
+                // Started again from here, and not listed as running yet.
+                // Only the commit whose checks were started: a newer head's
+                // weren't.
+                let awaited = this
+                    .checks_restarted
+                    .as_ref()
+                    .filter(|(restarted, of, _)| *restarted == number && *of == sha)
+                    .and_then(|(.., read)| RERUN_AGAIN.get(*read).copied());
+                if this.checks_running(number) || !showing || awaited.is_none() {
+                    this.forget_restarted(number);
+                }
+                if again && showing && this.checks_running(number) {
                     let wait = this.checks_watch.wait(CHECKS_POLL);
+                    this.poll_checks(number, sha, wait, cx);
+                } else if again
+                    && showing
+                    && let Some(wait) = awaited
+                {
+                    if let Some((.., read)) = &mut this.checks_restarted {
+                        *read += 1;
+                    }
                     this.poll_checks(number, sha, wait, cx);
                 } else if again {
                     // Done, or not shown: read as they next show.
@@ -259,6 +299,7 @@ impl HostedView {
                 }
                 if !this.shown || this.selected != Some(number) || !this.checks_watch.due(after) {
                     this.checks_watched = None;
+                    this.forget_restarted(number);
                     return;
                 }
                 this.fetch_checks(number, sha, cx);
@@ -279,6 +320,7 @@ impl HostedView {
         } else {
             self.checks_poll = None;
             self.checks_watched = None;
+            self.checks_restarted = None;
             // A list that couldn't be read is read as it shows again.
             self.list_retry = None;
         }
@@ -335,7 +377,10 @@ impl HostedView {
             let _ = this.update(cx, |this, cx| {
                 this.rerunning = None;
                 match result {
-                    Ok(_) => this.poll_checks(number, sha, RERUN_SETTLE, cx),
+                    Ok(_) => {
+                        this.checks_restarted = Some((number, sha.clone(), 0));
+                        this.poll_checks(number, sha, RERUN_SETTLE, cx);
+                    }
                     Err(error) => this.action_error = Some((number, error.to_string().into())),
                 }
                 cx.notify();

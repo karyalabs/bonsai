@@ -185,7 +185,12 @@ impl HostedView {
             return;
         };
         let number = item.number;
-        let stamp = format!("{} {}", item.updated_at, self.freshness);
+        let rereads = self
+            .events_rereads
+            .get(&number)
+            .copied()
+            .unwrap_or_default();
+        let stamp = format!("{} {} {rereads}", item.updated_at, self.freshness);
         if self
             .events
             .get(&number)
@@ -202,13 +207,19 @@ impl HostedView {
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = provider.events(&api, &target.full_name, kind, number).await;
             let _ = this.update(cx, |this, cx| {
-                if this
-                    .events
-                    .get(&number)
-                    .is_some_and(|(read, _)| *read == stamp)
-                {
-                    this.events
-                        .insert(number, (stamp, Some(result.unwrap_or_default())));
+                let Some((read, events)) = this.events.get_mut(&number) else {
+                    return;
+                };
+                if *read != stamp {
+                    return;
+                }
+                // What was shown stays should the read fail, and it is
+                // read again with the list's next read, or once something
+                // is done to the item here. Before, the timeline went
+                // empty. (Read again as it next drew, a host that kept
+                // failing was asked with every frame.)
+                if let Ok(read_now) = result {
+                    *events = Some(read_now);
                     cx.notify();
                 }
             });

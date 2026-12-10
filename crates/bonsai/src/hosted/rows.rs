@@ -2,7 +2,7 @@
 //! with what it lists as that's rendered.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     hash::{DefaultHasher, Hash, Hasher as _},
     ops::Range,
 };
@@ -115,6 +115,8 @@ pub(crate) fn focused_of(
 pub(crate) struct Rows<K> {
     state: ListState,
     shown: RefCell<Option<(K, Vec<Mark>)>>,
+    /// Whether something is drawn over the list, taking from its height.
+    covered: Cell<bool>,
 }
 
 impl<K: PartialEq> Rows<K> {
@@ -122,6 +124,7 @@ impl<K: PartialEq> Rows<K> {
         Self {
             state: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
             shown: RefCell::new(None),
+            covered: Cell::new(false),
         }
     }
 
@@ -133,14 +136,39 @@ impl<K: PartialEq> Rows<K> {
     /// rest, those with another stamp are measured again and keep their
     /// place.
     pub(crate) fn show<R>(&self, key: K, rows: &[Row<R>]) -> ListState {
+        self.show_rows(key, rows, None)
+    }
+
+    /// [`show`](Self::show), with whether something is drawn over the
+    /// list and takes from its height: a line saying why something
+    /// failed. Scrolled down to its last row, the list keeps that row's
+    /// bottom at the pane's bottom as that line comes and goes, and as
+    /// rows grow or shrink with none coming or going: the box just
+    /// written in, and its buttons, stay in view.
+    pub(crate) fn show_covered<R>(&self, key: K, rows: &[Row<R>], covered: bool) -> ListState {
+        self.show_rows(key, rows, Some(covered))
+    }
+
+    fn show_rows<R>(&self, key: K, rows: &[Row<R>], covered: Option<bool>) -> ListState {
+        // Where the list was, before anything changes how it measures.
+        let at_end = covered.is_some() && self.at_end();
+        let cover_changed = covered.is_some_and(|covered| self.covered.replace(covered) != covered);
         let mut shown = self.shown.borrow_mut();
         let marks = || rows.iter().map(|row| row.mark.clone()).collect::<Vec<_>>();
         match &mut *shown {
             Some((old_key, old)) if *old_key == key => {
                 let new = marks();
-                if *old != new || new.iter().any(|mark| mark.restless) {
+                let changed = *old != new || new.iter().any(|mark| mark.restless);
+                // Rows that come or go (comments read, Load More) are
+                // shown from where the pane is, not skipped past.
+                let same =
+                    old.len() == new.len() && old.iter().zip(&new).all(|(a, b)| a.id == b.id);
+                if changed {
                     self.update(old, &new);
                     *old = new;
+                }
+                if at_end && (cover_changed || (changed && same)) {
+                    self.state.scroll_to_end();
                 }
             }
             _ => {
@@ -245,6 +273,21 @@ impl<K: PartialEq> Rows<K> {
                 }),
             }
         }
+    }
+
+    /// Whether the list, scrolled down from its top, was last drawn with
+    /// its last row's bottom at the pane's bottom.
+    fn at_end(&self) -> bool {
+        let top = self.state.logical_scroll_top();
+        if top.item_ix == 0 && top.offset_in_item == Pixels::ZERO {
+            return false;
+        }
+        let Some(last) = self.state.item_count().checked_sub(1) else {
+            return false;
+        };
+        self.state
+            .bounds_for_item(last)
+            .is_some_and(|row| row.bottom() <= self.state.viewport_bounds().bottom() + px(1.))
     }
 
     /// The first row on screen, counted from 0.

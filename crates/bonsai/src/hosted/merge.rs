@@ -226,6 +226,7 @@ impl HostedView {
                         if let Some(pull) = this.item_mut(number).and_then(|i| i.pull.as_mut()) {
                             pull.auto_merge = on;
                         }
+                        this.reread_events(number, cx);
                     }
                     Err(error) => {
                         if matches!(error, bonsai_providers::Error::HeadMoved) {
@@ -284,6 +285,10 @@ impl HostedView {
                         if let Some(item) = this.item_mut(number) {
                             item.state = ItemState::Merged;
                         }
+                        // Its timeline says who merged it; the badges
+                        // follow the fetch below.
+                        this.reread_events(number, cx);
+                        this.fetch_reviewer_states(number, cx);
                         // Fetch so the merge shows in History.
                         let remote = target.remote.clone();
                         this.model.update(cx, |model, cx| {

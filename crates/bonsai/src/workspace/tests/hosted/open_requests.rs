@@ -33,6 +33,9 @@ pub(super) struct Seen {
 /// `ETag` of the body, and 304 when the request names that `ETag`.
 pub(super) struct Host {
     routes: Mutex<Vec<(&'static str, String)>>,
+    /// What a request that isn't a GET is answered with, by the end of
+    /// its path; `{}` without one.
+    writes: Mutex<Vec<(&'static str, String)>>,
     /// Paths answered with an error the next times they're asked for.
     failing: Mutex<Vec<Failing>>,
     /// Paths whose next answer waits until the test lets it through.
@@ -56,6 +59,7 @@ impl Host {
     pub(super) fn new(routes: Vec<(&'static str, String)>) -> Arc<Self> {
         Arc::new(Self {
             routes: Mutex::new(routes),
+            writes: Mutex::new(Vec::new()),
             failing: Mutex::new(Vec::new()),
             held: Mutex::new(Vec::new()),
             links: Mutex::new(Vec::new()),
@@ -70,6 +74,12 @@ impl Host {
             Some(route) => route.1 = body,
             None => routes.push((key, body)),
         }
+    }
+
+    /// Answers each request that isn't a GET and whose path ends with
+    /// `key` with `body` from now on.
+    pub(super) fn answer_writes(&self, key: &'static str, body: String) {
+        self.writes.lock().unwrap().push((key, body));
     }
 
     /// Answers the next request whose path ends with `path` with an error.
@@ -128,11 +138,21 @@ impl HttpClient for Host {
         let path = request.url.split('?').next().unwrap_or_default();
         // A key ending in `?` is a list, matched with its query; any other
         // is the end of the path.
+        let written = (request.method != Method::Get)
+            .then(|| {
+                let writes = self.writes.lock().unwrap();
+                writes
+                    .iter()
+                    .find(|(key, _)| path.ends_with(key))
+                    .map(|(_, body)| body.clone())
+            })
+            .flatten();
         let body = self
             .routes
             .lock()
             .unwrap()
             .iter()
+            .filter(|_| written.is_none())
             .find(|(key, _)| {
                 if key.ends_with('?') {
                     request.url.contains(key)
@@ -150,6 +170,7 @@ impl HttpClient for Host {
                 },
                 |(_, body)| body.clone(),
             );
+        let body = written.unwrap_or(body);
         let etag = format!("\"{:x}\"", {
             use std::hash::{Hash as _, Hasher as _};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();

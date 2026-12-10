@@ -568,6 +568,7 @@ impl HostedView {
                         if let Some(pull) = this.item_mut(number).and_then(|i| i.pull.as_mut()) {
                             pull.base = base;
                         }
+                        this.reread_events(number, cx);
                         // Another base: other rules, checks and commits.
                         this.merge_preview = None;
                         this.refresh_pull(number, cx);
@@ -589,6 +590,12 @@ impl HostedView {
             .as_ref()
             .filter(|(n, _)| *n == number)
             .map(|(_, error)| error.as_ref())
+    }
+
+    /// Stops saying why the last action failed.
+    pub fn dismiss_action_error(&mut self, cx: &mut Context<Self>) {
+        self.action_error = None;
+        cx.notify();
     }
 
     /// Whether the selected pull request's base is being changed.

@@ -63,6 +63,13 @@ impl HostedView {
         self.line_composer.as_ref()
     }
 
+    /// Whether a box is open under a line of a diff, for a new comment
+    /// or a reply.
+    #[must_use]
+    pub fn has_line_box(&self) -> bool {
+        self.line_target.is_some() || self.reply_thread.is_some()
+    }
+
     /// Opens a comment box under a line of the selected pull request's diff,
     /// or closes it with `None`.
     pub fn set_line_target(&mut self, target: Option<LineTarget>, cx: &mut Context<Self>) {
@@ -190,6 +197,21 @@ impl HostedView {
         self.line_selection = None;
         self.action_error = None;
         cx.notify();
+    }
+
+    /// Whether threads can be resolved and reopened from here, asked
+    /// without reading the account's token, since it is shown on every
+    /// frame. Not on Gitea and Forgejo, whose API has no way to: the
+    /// button was there, and every press of it failed.
+    #[must_use]
+    pub fn can_resolve_threads(&self) -> bool {
+        match &self.availability {
+            Availability::Ready(target) => {
+                account_provider(&target.connected.account, self.env.client.clone())
+                    .can_resolve_threads()
+            }
+            _ => false,
+        }
     }
 
     /// Shows a resolved thread in full, or folds it again.
@@ -549,6 +571,7 @@ impl HostedView {
                 threads.push(&comment.thread);
             }
         }
+        let can_resolve = this.can_resolve_threads();
         let mut out = Vec::new();
         for thread in threads {
             let in_thread: Vec<&&LineComment> =
@@ -660,22 +683,24 @@ impl HostedView {
                                     });
                                 }),
                         )
-                        .child(
-                            Button::new(SharedString::from(format!("hosted.resolve.{thread}")))
-                                .variant(ButtonVariant::Ghost)
-                                .size(ButtonSize::Sm)
-                                .label(match (resolved, resolving) {
-                                    (_, true) => "Saving…",
-                                    (true, false) => "Unresolve",
-                                    (false, false) => "Resolve",
-                                })
-                                .disabled(resolving)
-                                .on_click(move |_, _, cx| {
-                                    resolve.update(cx, |this, cx| {
-                                        this.toggle_thread_resolved(&resolve_id, cx);
-                                    });
-                                }),
-                        )
+                        .when(can_resolve, |row| {
+                            row.child(
+                                Button::new(SharedString::from(format!("hosted.resolve.{thread}")))
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .label(match (resolved, resolving) {
+                                        (_, true) => "Saving…",
+                                        (true, false) => "Unresolve",
+                                        (false, false) => "Resolve",
+                                    })
+                                    .disabled(resolving)
+                                    .on_click(move |_, _, cx| {
+                                        resolve.update(cx, |this, cx| {
+                                            this.toggle_thread_resolved(&resolve_id, cx);
+                                        });
+                                    }),
+                            )
+                        })
                         .when_some(apply, |row, change| {
                             row.child(
                                 Button::new(SharedString::from(format!(
@@ -709,13 +734,6 @@ impl HostedView {
         let empty = composer.read(cx).value().trim().is_empty();
         let posting = this.posting_line.is_some();
         let replying = this.reply_thread.is_some();
-        let error = this
-            .line_target
-            .as_ref()
-            .map(|(n, _)| *n)
-            .or(this.reply_thread.as_ref().map(|(n, _)| *n))
-            .and_then(|n| this.action_error.as_ref().filter(|(e, _)| *e == n))
-            .map(|(_, e)| e.clone());
         let c = &theme.colors;
         let cancel = view.clone();
         let send = view.clone();
@@ -761,9 +779,6 @@ impl HostedView {
                             )
                         })
                         .child(Textarea::new(&composer).aria_label("Line comment"))
-                        .when_some(error, |this, error| {
-                            this.child(div().text_xs().text_color(c.destructive).child(error))
-                        })
                         .child(
                             div()
                                 .flex()

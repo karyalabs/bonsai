@@ -189,6 +189,18 @@ impl HostedView {
         cx.notify();
     }
 
+    /// Whose items the list shows.
+    #[must_use]
+    pub fn involves(&self) -> Involves {
+        self.involves
+    }
+
+    /// The search field, once drawn.
+    #[must_use]
+    pub fn search_input(&self) -> Option<&Entity<InputState>> {
+        self.search.as_ref()
+    }
+
     /// Shows everyone's items, only the account's own, or the pull requests
     /// it is asked to review.
     pub fn set_involves(&mut self, involves: Involves, cx: &mut Context<Self>) {
@@ -272,6 +284,38 @@ impl HostedView {
         cx.notify();
     }
 
+    /// Shows a pull request or issue just opened from here: selected, and
+    /// listed first at once, then the list is read again. The filter
+    /// stays as it is where it lists open ones; Closed gives way to Open.
+    /// (Selecting it by number, before the host's list holds it, widened
+    /// the filter to All, as for a closed issue looked for under Open.)
+    /// The search and who items involve give way, so it is listed.
+    pub fn show_created(&mut self, item: Item, cx: &mut Context<Self>) {
+        let number = item.number;
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.search_cleared = true;
+        }
+        self.involves = Involves::Everyone;
+        if self.filter == StateFilter::Closed {
+            self.filter = StateFilter::Open;
+            self.items.clear();
+            self.kept_shown = None;
+            self.list_stale = None;
+            self.next = None;
+        }
+        if !self.lists(number) {
+            self.items.insert(0, item);
+        }
+        self.relist();
+        self.selected = Some(number);
+        self.seeking = None;
+        self.readiness.remove(&number);
+        self.reviewer_states.remove(&number);
+        self.reload(cx);
+        cx.notify();
+    }
+
     /// Widens the list to every state when the item being looked for
     /// isn't in it.
     fn seek(&mut self, cx: &mut Context<Self>) {
@@ -288,6 +332,9 @@ impl HostedView {
     fn ensure_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
         let hint = search_hint(self.kind, self.provider_kind());
         if let Some(search) = &self.search {
+            if std::mem::take(&mut self.search_cleared) {
+                search.update(cx, |search, cx| search.set_value("", window, cx));
+            }
             // The host is known only once the account is.
             if self.search_hint != hint {
                 self.search_hint = hint;
@@ -795,6 +842,7 @@ impl Render for HostedView {
         self.update_milestone_menu(cx);
         self.update_base_menu(cx);
         self.ensure_composer(window, cx);
+        self.watch_keys(window, cx);
         self.swap_unsent(window, cx);
         let search = self.ensure_search(window, cx);
         let theme = UiTheme::read(cx).clone();

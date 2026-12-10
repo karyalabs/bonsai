@@ -155,30 +155,26 @@ impl HostedView {
                         if let Some(verdict) = verdict {
                             this.reviewed.insert(number, verdict);
                         }
-                        this.refresh_readiness(number, cx);
-                        if !drafts.is_empty() {
-                            // Only the ones sent go: one added meanwhile
-                            // stays, whatever the head is by now.
-                            if let Some(held) = this.drafts.get_mut(&number) {
-                                for sent in &sent {
-                                    if let Some(at) = held.iter().position(|d| d == sent) {
-                                        held.remove(at);
-                                    }
-                                }
-                                if held.is_empty() {
-                                    this.drafts.remove(&number);
-                                }
-                            }
-                            this.keep_unsent_now(number, cx);
-                            // Read the line comments again, now with these.
-                            this.invalidate(number, fresh::Part::Review);
-                            this.load_files(cx);
-                        }
+                        // The reviewers' row says where your review
+                        // stands now, as the merge box does.
+                        this.changed_here(number, cx);
+                        this.drop_sent(number, &sent, cx);
                         if !body.is_empty() {
                             // The review's message joins the conversation.
                             this.invalidate(number, fresh::Part::Conversation);
                             this.clear_sent(number, window, cx);
                         }
+                    }
+                    // Sent in parts, and stopped part-way: the comments
+                    // that went leave the review, so sending the rest
+                    // doesn't post them a second time.
+                    Err(bonsai_providers::Error::PartlySent { sent: count, error }) => {
+                        let gone = &sent[..count.min(sent.len())];
+                        this.drop_sent(number, gone, cx);
+                        this.action_error = Some((
+                            number,
+                            partly_sent_note(gone.len(), sent.len(), &error.to_string()).into(),
+                        ));
                     }
                     Err(error) => this.action_error = Some((number, error.to_string().into())),
                 }
@@ -186,6 +182,25 @@ impl HostedView {
             });
         }));
         cx.notify();
+    }
+
+    /// Takes the line comments `sent` out of the review held back for
+    /// pull request `number`, and reads its line comments again, now with
+    /// these. Only the ones sent go: one added meanwhile stays, whatever
+    /// the head is by now.
+    fn drop_sent(&mut self, number: u64, sent: &[HeldComment], cx: &mut Context<Self>) {
+        if sent.is_empty() {
+            return;
+        }
+        if let Some(held) = self.drafts.get_mut(&number) {
+            drop_held(held, sent);
+            if held.is_empty() {
+                self.drafts.remove(&number);
+            }
+        }
+        self.keep_unsent_now(number, cx);
+        self.invalidate(number, fresh::Part::Review);
+        self.load_files(cx);
     }
 
     /// The line comments held back for a review on one line of a diff.
@@ -405,5 +420,92 @@ impl HostedView {
                 .children(older)
                 .into_any_element(),
         )
+    }
+}
+
+/// Takes each of `sent` out of `held`, once: two comments alike on one
+/// line are two comments.
+fn drop_held(held: &mut Vec<HeldComment>, sent: &[HeldComment]) {
+    for sent in sent {
+        if let Some(at) = held.iter().position(|d| d == sent) {
+            held.remove(at);
+        }
+    }
+}
+
+/// What to say when a review sent in parts stopped with `error` after
+/// `sent` of its `of` line comments had gone.
+fn partly_sent_note(sent: usize, of: usize, error: &str) -> String {
+    let left = of.saturating_sub(sent);
+    match (sent, left) {
+        (0, _) => error.to_owned(),
+        (1, 0) => format!("Your line comment was sent, but the review wasn't: {error}"),
+        (n, 0) => format!("Your {n} line comments were sent, but the review wasn't: {error}"),
+        (n, 1) => format!(
+            "{n} of {of} line comments {} sent. The other waits in your review: {error}",
+            if n == 1 { "was" } else { "were" }
+        ),
+        (n, left) => format!(
+            "{n} of {of} line comments {} sent. The other {left} wait in your review: {error}",
+            if n == 1 { "was" } else { "were" }
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bonsai_providers::{DraftComment, LineTarget};
+
+    use super::*;
+
+    fn held(line: u32, body: &str) -> HeldComment {
+        HeldComment {
+            draft: DraftComment {
+                target: LineTarget {
+                    path: "src/sync.rs".into(),
+                    old_path: None,
+                    old_line: None,
+                    new_line: Some(line),
+                    start: None,
+                },
+                body: body.into(),
+            },
+            head: Some("abc7".into()),
+        }
+    }
+
+    #[test]
+    fn a_review_stopped_part_way_keeps_only_what_was_not_sent() {
+        let sent = vec![held(3, "Name this"), held(7, "Why?"), held(9, "And this")];
+        // One written while the review was being sent stays too.
+        let mut review = sent.clone();
+        review.push(held(12, "Later"));
+        drop_held(&mut review, &sent[..1]);
+        assert_eq!(
+            review,
+            [held(7, "Why?"), held(9, "And this"), held(12, "Later")]
+        );
+        // Two alike are two: one sent takes one out.
+        let mut twins = vec![held(3, "Same"), held(3, "Same")];
+        drop_held(&mut twins, &[held(3, "Same")]);
+        assert_eq!(twins, [held(3, "Same")]);
+    }
+
+    #[test]
+    fn says_how_far_a_review_sent_in_parts_got() {
+        let why = "Line 7 is not in the diff.";
+        assert_eq!(
+            partly_sent_note(1, 3, why),
+            "1 of 3 line comments was sent. The other 2 wait in your review: Line 7 is not in the diff."
+        );
+        assert_eq!(
+            partly_sent_note(2, 3, why),
+            "2 of 3 line comments were sent. The other waits in your review: Line 7 is not in the diff."
+        );
+        assert_eq!(
+            partly_sent_note(2, 2, "You already approved this pull request."),
+            "Your 2 line comments were sent, but the review wasn't: You already approved this pull request."
+        );
+        assert_eq!(partly_sent_note(0, 2, why), why);
     }
 }

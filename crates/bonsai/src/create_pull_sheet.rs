@@ -40,7 +40,9 @@ use crate::{
 pub enum CreatePullEvent {
     Dismissed,
     /// Created; the list shows it.
-    Created(u64),
+    /// The pull request is open: as the host answered. Sent again once
+    /// what didn't apply at first has been set again.
+    Created(Box<PullRequest>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1134,6 +1136,12 @@ impl CreatePullSheet {
         input.read(cx).value().trim().to_owned()
     }
 
+    /// The title's box.
+    #[must_use]
+    pub fn title_input(&self) -> &Entity<InputState> {
+        &self.title
+    }
+
     #[must_use]
     pub fn can_submit(&self, cx: &gpui_kit::App) -> bool {
         let base = Self::value(&self.base, cx);
@@ -1213,6 +1221,14 @@ impl CreatePullSheet {
         let body = self.body.clone();
         attach::finish_in(&body, &finished.placeholder, with, window, cx);
         cx.notify();
+    }
+
+    /// ⌘Enter in the sheet's boxes opens the pull request, as its button
+    /// does when it can be pressed; it never reaches the app's Commit.
+    fn on_send_key(&mut self, _: &crate::commands::Commit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.can_submit(cx) {
+            self.submit(cx);
+        }
     }
 
     /// Pushes the branch when the remote lacks commits, then creates the
@@ -1354,8 +1370,9 @@ impl CreatePullSheet {
                     .into_iter()
                     .map(|(part, error)| (part, error.into()))
                     .collect();
-                cx.emit(CreatePullEvent::Created(pull.number));
-                this.phase = Phase::Done(Box::new(pull));
+                let pull = Box::new(pull);
+                cx.emit(CreatePullEvent::Created(pull.clone()));
+                this.phase = Phase::Done(pull);
                 cx.notify();
             });
         }));
@@ -1374,6 +1391,7 @@ impl CreatePullSheet {
             return;
         };
         let number = pull.number;
+        let created = pull.clone();
         let parts: Vec<Extra> = self.unapplied.iter().map(|(part, _)| *part).collect();
         let extras = self.extras.only(&parts);
         let full_name = self.target.full_name.clone();
@@ -1387,7 +1405,7 @@ impl CreatePullSheet {
                     .into_iter()
                     .map(|(part, error)| (part, error.into()))
                     .collect();
-                cx.emit(CreatePullEvent::Created(number));
+                cx.emit(CreatePullEvent::Created(created));
                 cx.notify();
             });
         }));
@@ -1570,6 +1588,7 @@ impl CreatePullSheet {
             .flex()
             .flex_col()
             .gap(px(10.))
+            .on_action(cx.listener(Self::on_send_key))
             .child(dialog_title("create-pull.title", cx).child("New Pull Request"))
             .child(dialog_description("create-pull.description", cx).child(description))
             .child(
