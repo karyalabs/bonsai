@@ -1168,7 +1168,7 @@ fn github_says_what_the_queue_is_doing_with_a_pull_request_and_when_it_merges() 
     );
     // A queue that doesn't say what it holds: as GitHub gives it.
     for queue in [
-        r#"null"#,
+        "null",
         r#"{"entries":null}"#,
         r#"{"entries":{"nodes":[]}}"#,
         r#"{"entries":{"nodes":[null]}}"#,

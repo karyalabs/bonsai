@@ -1532,21 +1532,30 @@ impl<C: HttpClient> Provider for GitLab<C> {
         number: u64,
     ) -> BoxFuture<'a, Result<ChangedFiles>> {
         Box::pin(async move {
-            let mut url = Some(format!(
+            let first = format!(
                 "{}/merge_requests/{number}/diffs?per_page=100",
                 self.project_url(full_name)
-            ));
+            );
+            let mut url = Some(first.clone());
             // 100 a page, every page up to the most that are read.
             let mut diffs: Vec<MergeRequestDiff> = Vec::new();
             while let Some(this) = url.take() {
                 let response = self.send(Request::get(this), Some(token)).await?;
                 let page: Vec<MergeRequestDiff> = self.parse(&response.body)?;
-                // Only on this account's API, so the token never goes to
-                // another host.
+                // The next page is the `Link` header's, on this
+                // account's API only, so the token never goes to another
+                // host; or, when that names another address than the one
+                // signed in to, the one `X-Next-Page` numbers.
                 url = response
                     .header("link")
                     .and_then(next_link)
                     .filter(|next| next.starts_with(&format!("{}/", self.api)))
+                    .or_else(|| {
+                        response
+                            .header("x-next-page")
+                            .and_then(|page| page.trim().parse::<u32>().ok())
+                            .map(|page| format!("{first}&page={page}"))
+                    })
                     .filter(|_| !page.is_empty());
                 diffs.extend(page);
                 if diffs.len() >= crate::MOST_CHANGED_FILES {

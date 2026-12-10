@@ -172,7 +172,7 @@ impl HostedView {
                             |this| &mut this.reviewer_retries,
                             number,
                             &error,
-                            |this, number, cx| this.fetch_reviewer_states(number, cx),
+                            Self::fetch_reviewer_states,
                             cx,
                         );
                         if !again {

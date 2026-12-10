@@ -154,6 +154,28 @@ fn azure_devops_stops_at_the_most_files_and_says_there_are_more() {
     assert_eq!((listed.files.len(), listed.more), (3, false));
 }
 
+/// Answers every blob with its own name as its one line.
+struct Blobs<'a>(&'a Recorded, std::sync::atomic::AtomicUsize);
+impl bonsai_providers::HttpClient for &Blobs<'_> {
+    fn send(
+        &self,
+        request: bonsai_providers::Request,
+    ) -> bonsai_providers::BoxFuture<'_, Result<Response, String>> {
+        if let Some((_, id)) = request.url.split_once("/blobs/") {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = format!("{}\n", id.split('?').next().unwrap_or_default());
+            return Box::pin(async move {
+                Ok(Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: body.into_bytes(),
+                })
+            });
+        }
+        self.0.send(request)
+    }
+}
+
 /// Only the first files' lines are made, two blobs read for each: the
 /// ones after are listed without.
 #[test]
@@ -173,27 +195,6 @@ fn azure_devops_makes_the_lines_of_the_first_files_only() {
         };
         json(200, &format!(r#"{{"changeEntries":{entries}{paging}}}"#))
     };
-    /// Answers every blob with its own name as its one line.
-    struct Blobs<'a>(&'a Recorded, std::sync::atomic::AtomicUsize);
-    impl bonsai_providers::HttpClient for &Blobs<'_> {
-        fn send(
-            &self,
-            request: bonsai_providers::Request,
-        ) -> bonsai_providers::BoxFuture<'_, Result<Response, String>> {
-            if let Some((_, id)) = request.url.split_once("/blobs/") {
-                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let body = format!("{}\n", id.split('?').next().unwrap_or_default());
-                return Box::pin(async move {
-                    Ok(Response {
-                        status: 200,
-                        headers: Vec::new(),
-                        body: body.into_bytes(),
-                    })
-                });
-            }
-            self.0.send(request)
-        }
-    }
     let script = vec![
         azure_iterations(),
         get(azure_changes_url(0), edits(0..100, true)),
@@ -322,16 +323,28 @@ fn gitlab_reads_every_page_of_the_changed_files() {
     assert!(client.finished());
 
     // A next page somewhere else isn't followed: the token stays here.
-    let script = vec![get(
-        first,
-        next(
-            gitlab_diffs(0..100),
-            "https://elsewhere.test/api/v4/diffs?page=2",
-        ),
-    )];
+    let elsewhere = "https://elsewhere.test/api/v4/diffs?page=2";
+    let script = vec![get(first.clone(), next(gitlab_diffs(0..100), elsewhere))];
     let client = recorded(&script);
     let listed = block_on(GitLab::new(&client).changed_file_list("t", "team/engine", 4)).unwrap();
     assert_eq!(listed.files.len(), 100);
+    assert!(client.finished());
+
+    // A server whose links name another address than the one signed in
+    // to still numbers its next page: that one is asked for here.
+    let script = vec![
+        get(
+            first.clone(),
+            with_header(next(gitlab_diffs(0..100), elsewhere), "X-Next-Page", "2"),
+        ),
+        get(
+            format!("{first}&page=2"),
+            with_header(gitlab_diffs(100..105), "X-Next-Page", ""),
+        ),
+    ];
+    let client = recorded(&script);
+    let listed = block_on(GitLab::new(&client).changed_file_list("t", "team/engine", 4)).unwrap();
+    assert_eq!((listed.files.len(), listed.more), (105, false));
     assert!(client.finished());
 }
 
