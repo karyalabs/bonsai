@@ -56,6 +56,14 @@ fn scope_name(scope: ConfigScope) -> &'static str {
     }
 }
 
+/// What a change does, so only its own state is cleared when it's done.
+#[derive(Clone, Copy)]
+enum Action {
+    Edit,
+    Remove,
+    Add,
+}
+
 pub struct GitSettingsSheet {
     model: Entity<RepositoryModel>,
     entries: Vec<ConfigEntry>,
@@ -161,21 +169,11 @@ impl GitSettingsSheet {
                 match entries {
                     Ok(entries) => {
                         this.entries = entries;
-                        // A line that's gone can't be edited or removed.
-                        if this
-                            .editing
-                            .as_ref()
-                            .is_some_and(|e| !this.entries.contains(e))
-                        {
-                            this.editing = None;
-                        }
-                        if this
-                            .confirm_remove
-                            .as_ref()
-                            .is_some_and(|e| !this.entries.contains(e))
-                        {
-                            this.confirm_remove = None;
-                        }
+                        // Follow the line being edited or removed into the
+                        // new list; one that's gone can't be.
+                        this.editing = this.editing.take().and_then(|e| this.find(&e));
+                        this.confirm_remove =
+                            this.confirm_remove.take().and_then(|e| this.find(&e));
                     }
                     Err(error) => this.error = Some(error.to_string().into()),
                 }
@@ -185,9 +183,18 @@ impl GitSettingsSheet {
         .detach();
     }
 
+    /// The line in the list that `entry` stands for.
+    fn find(&self, entry: &ConfigEntry) -> Option<ConfigEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.file == entry.file && e.key == entry.key && e.value == entry.value)
+            .cloned()
+    }
+
     /// Runs `change` on the repository, then reads the settings again.
     fn change(
         &mut self,
+        action: Action,
         change: impl FnOnce(&Repository) -> bonsai_git::Result<()> + Send + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -205,13 +212,15 @@ impl GitSettingsSheet {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
-                    Ok(()) => {
-                        this.editing = None;
-                        this.confirm_remove = None;
-                        for input in [&this.new_key, &this.new_value] {
-                            input.update(cx, |input, cx| input.set_value("", window, cx));
+                    Ok(()) => match action {
+                        Action::Edit => this.editing = None,
+                        Action::Remove => this.confirm_remove = None,
+                        Action::Add => {
+                            for input in [&this.new_key, &this.new_value] {
+                                input.update(cx, |input, cx| input.set_value("", window, cx));
+                            }
                         }
-                    }
+                    },
                     Err(error) => this.error = Some(error.to_string().into()),
                 }
                 this.reload(cx);
@@ -247,7 +256,7 @@ impl GitSettingsSheet {
             .filter(|(_, entry)| self.filter.shows(entry.scope))
             .filter(|(_, entry)| {
                 query.is_empty()
-                    || entry.key.to_lowercase().contains(&query)
+                    || entry.shown_key().to_lowercase().contains(&query)
                     || entry.shown_value().to_lowercase().contains(&query)
             })
             .map(|(index, _)| index)
@@ -275,6 +284,7 @@ impl GitSettingsSheet {
         };
         let value = self.edit_value.read(cx).value().to_string();
         self.change(
+            Action::Edit,
             move |repository| repository.change_config_entry(&entry, &value),
             window,
             cx,
@@ -292,6 +302,7 @@ impl GitSettingsSheet {
             return;
         }
         self.change(
+            Action::Remove,
             move |repository| repository.remove_config_entry(&entry),
             window,
             cx,
@@ -311,6 +322,7 @@ impl GitSettingsSheet {
         let value = self.new_value.read(cx).value().to_string();
         let scope = self.new_scope;
         self.change(
+            Action::Add,
             move |repository| repository.add_config_entry(scope, &key, &value),
             window,
             cx,
@@ -435,6 +447,7 @@ impl GitSettingsSheet {
                                 .label("Cancel")
                                 .on_click(cx.listener(|sheet, _, _, cx| {
                                     sheet.editing = None;
+                                    sheet.error = None;
                                     cx.notify();
                                 })),
                         )

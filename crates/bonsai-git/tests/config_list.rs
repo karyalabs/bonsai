@@ -89,3 +89,41 @@ fn edits_the_exact_line_in_its_own_file() {
             .is_err()
     );
 }
+
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<bonsai_git::CommandRecord>>);
+
+impl bonsai_git::CommandLog for Recorder {
+    fn record(&self, record: &bonsai_git::CommandRecord) {
+        self.0.lock().unwrap().push(record.clone());
+    }
+}
+
+#[test]
+fn keeps_values_out_of_the_activity_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    run(root, &["init", "-q", "-b", "main"]);
+    run(
+        root,
+        &["config", "http.extraheader", "-Authorization: Bearer abc"],
+    );
+    let log = std::sync::Arc::new(Recorder::default());
+    let git = Git::locate(None).unwrap().with_log(log.clone());
+    let repository = Repository::open(&git, root).unwrap();
+    let entries = repository.config_entries().unwrap();
+    let header = entries
+        .iter()
+        .find(|e| e.key == "http.extraheader")
+        .unwrap();
+    repository.change_config_entry(header, "--tok=abc").unwrap();
+    repository
+        .add_config_entry(NewSettingScope::Local, "x.y", "-secret")
+        .unwrap();
+    let records = log.0.lock().unwrap();
+    assert!(!records.is_empty());
+    for record in records.iter() {
+        let text = format!("{:?} {}", record.args, record.stdout);
+        assert!(!text.contains("abc") && !text.contains("secret"), "{text}");
+    }
+}

@@ -63,10 +63,18 @@ impl ConfigEntry {
                 None => "***".to_owned(),
             };
         }
-        if ["pass", "token", "secret", "apikey", "privatekey"]
-            .iter()
-            .any(|word| name.contains(word))
-        {
+        let secret = [
+            "password",
+            "passwd",
+            "passphrase",
+            "token",
+            "secret",
+            "apikey",
+        ]
+        .iter()
+        .any(|word| name.contains(word))
+            || (name.ends_with("pass") && name != "askpass");
+        if secret {
             return "***".to_owned();
         }
         crate::redact::redact(value)
@@ -121,13 +129,14 @@ impl ConfigEntry {
             "sequence" => name == "editor",
             "pager" => !boolean,
             "browser" | "instaweb" => matches!(name, "cmd" | "path" | "httpd" | "browser"),
+            "web" => name == "browser",
             "uploadpack" => name == "packobjectshook",
             "interactive" => name == "difffilter",
             "remote" => matches!(name, "uploadpack" | "receivepack" | "vcs"),
-            "sendemail" => matches!(
-                name,
-                "sendmailcmd" | "tocmd" | "cccmd" | "headercmd" | "smtpserver"
-            ),
+            "sendemail" => {
+                matches!(name, "sendmailcmd" | "tocmd" | "cccmd" | "headercmd")
+                    || (name == "smtpserver" && value.starts_with('/'))
+            }
             "imap" => name == "tunnel",
             "trailer" | "tar" => matches!(name, "command" | "cmd"),
             "submodule" => name == "update" && value.trim_start().starts_with('!'),
@@ -322,9 +331,16 @@ impl Repository {
             // `--fixed-value` replaces only lines with exactly this value.
             Some(old) => self.config_file_git(
                 file,
-                &["--fixed-value", "--replace-all", &entry.key, value, old],
+                &[
+                    "--fixed-value",
+                    "--replace-all",
+                    "--",
+                    &entry.key,
+                    value,
+                    old,
+                ],
             ),
-            None => self.config_file_git(file, &["--replace-all", &entry.key, value]),
+            None => self.config_file_git(file, &["--replace-all", "--", &entry.key, value]),
         }
     }
 
@@ -339,10 +355,11 @@ impl Repository {
             return Err(not_editable(entry, file));
         }
         match &entry.value {
-            Some(old) => {
-                self.config_file_git(file, &["--fixed-value", "--unset-all", &entry.key, old])
-            }
-            None => self.config_file_git(file, &["--unset-all", &entry.key]),
+            Some(old) => self.config_file_git(
+                file,
+                &["--fixed-value", "--unset-all", "--", &entry.key, old],
+            ),
+            None => self.config_file_git(file, &["--unset-all", "--", &entry.key]),
         }
     }
 
@@ -360,7 +377,7 @@ impl Repository {
             NewSettingScope::Global => "--global",
         };
         let output = git.run_unchecked(
-            &git.command(["config", scope, "--add", key, value])
+            &git.command(["config", scope, "--add", "--", key, value])
                 .cwd(self.root())
                 .private(),
         )?;
@@ -432,6 +449,8 @@ command\0command line:\0core.pager\ncat\0";
         assert!(!entry("pager.log", "false").runs_program());
         assert!(entry("pager.log", "less -S").runs_program());
         assert_eq!(entry("sendemail.smtppass", "x").shown_value(), "***");
+        assert_eq!(entry("core.askpass", "/bin/ask").shown_value(), "/bin/ask");
+        assert_eq!(entry("imap.pass", "x").shown_value(), "***");
         assert_eq!(
             entry("url.https://me:tok@x.com/.insteadof", "gh:").shown_key(),
             "url.https://***@x.com/.insteadof"

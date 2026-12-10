@@ -345,12 +345,24 @@ impl Git {
         let record = CommandRecord {
             args: if command.private {
                 let mut subcommand = false;
+                // After `--`, everything is a value.
+                let mut values = false;
                 command
                     .args
                     .iter()
                     .map(|arg| {
                         let arg = arg.to_string_lossy();
-                        if arg.starts_with('-') || !subcommand {
+                        // Only plain flags show: a value can start with a dash.
+                        let flag = arg.starts_with('-')
+                            && arg
+                                .trim_start_matches('-')
+                                .starts_with(|c: char| c.is_ascii_alphabetic())
+                            && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+                        if arg == "--" && subcommand && !values {
+                            values = true;
+                            return arg.into_owned();
+                        }
+                        if !values && (flag || !subcommand) {
                             subcommand |= !arg.starts_with('-');
                             redact(&arg)
                         } else {
@@ -687,7 +699,8 @@ impl GitCommand {
 
     /// Records only the command's options and subcommand in the activity
     /// log: its other arguments and its output may hold secrets, such as
-    /// settings read or written by `git config`.
+    /// settings read or written by `git config`. Put values after `--`: a
+    /// value can look like an option. Streamed commands ignore this.
     #[must_use]
     pub fn private(mut self) -> Self {
         self.private = true;
