@@ -28,9 +28,21 @@ fn identity(thread: &Thread, name: &str) -> Option<String> {
         .filter(|n| !n.is_empty())
 }
 
+/// Whom a thread names: by the identity property `name`, or else by the
+/// first of the display-name properties `older` holds, which is how Azure
+/// DevOps Server records it.
+fn person(thread: &Thread, name: &str, older: &[&str]) -> Option<String> {
+    identity(thread, name).or_else(|| {
+        older
+            .iter()
+            .filter_map(|o| property(thread, o))
+            .find(|n| !n.is_empty())
+    })
+}
+
 /// The event a system thread records, where it is one Bonsai shows.
 fn event(thread: &Thread) -> Option<TimelineEvent> {
-    let (kind, by) = match property(thread, "CodeReviewThreadType")?.as_str() {
+    let (kind, by, older) = match property(thread, "CodeReviewThreadType")?.as_str() {
         "VoteUpdate" => {
             let vote: i32 = property(thread, "CodeReviewVoteResult")?
                 .trim()
@@ -44,7 +56,11 @@ fn event(thread: &Thread) -> Option<TimelineEvent> {
                 // A vote taken back.
                 _ => return None,
             };
-            (kind, "CodeReviewVotedByIdentity")
+            (
+                kind,
+                "CodeReviewVotedByIdentity",
+                &["CodeReviewVotedByDisplayName"][..],
+            )
         }
         "StatusUpdate" => {
             let kind = match property(thread, "CodeReviewStatus")?.as_str() {
@@ -53,7 +69,7 @@ fn event(thread: &Thread) -> Option<TimelineEvent> {
                 "Active" => EventKind::Reopened,
                 _ => return None,
             };
-            (kind, "CodeReviewStatusUpdatedByIdentity")
+            (kind, "CodeReviewStatusUpdatedByIdentity", &[][..])
         }
         "ReviewersUpdate" => {
             let added = property(thread, "CodeReviewReviewersUpdatedNumAdded")?
@@ -63,11 +79,17 @@ fn event(thread: &Thread) -> Option<TimelineEvent> {
                 return None;
             }
             (
-                EventKind::ReviewRequested(identity(
+                EventKind::ReviewRequested(person(
                     thread,
                     "CodeReviewReviewersUpdatedAddedIdentity",
+                    &["CodeReviewReviewersUpdatedAddedDisplayName"],
                 )?),
                 "CodeReviewReviewersUpdatedByIdentity",
+                // Lower-case n, as Microsoft's sample has it.
+                &[
+                    "CodeReviewReviewersUpdatedByDisplayname",
+                    "CodeReviewReviewersUpdatedByDisplayName",
+                ][..],
             )
         }
         _ => return None,
@@ -77,9 +99,9 @@ fn event(thread: &Thread) -> Option<TimelineEvent> {
         .map(|c| c.published_date.clone())
         .filter(|at| !at.is_empty())
         .or_else(|| thread.published_date.clone())?;
-    // Without the identities, whoever the note is by, unless that is the
-    // service itself.
-    let actor = identity(thread, by)
+    // Without the identities or a display name, whoever the note is by,
+    // unless that is the service itself.
+    let actor = person(thread, by, older)
         .or_else(|| {
             note.filter(|c| !c.author.is_container).and_then(|c| {
                 c.author

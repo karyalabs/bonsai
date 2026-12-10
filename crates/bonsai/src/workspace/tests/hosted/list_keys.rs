@@ -68,7 +68,6 @@ fn the_arrow_keys_move_through_ci_runs(cx: &mut TestAppContext) {
     assert_eq!(selected(cx), Some(40));
     // End goes to the last run, far below: the list scrolls to it.
     assert!(view.read_with(cx, |view, _| view.list_scrolled()) < 1.);
-    assert!(view.read_with(cx, |view, _| view.list_scrolled()) < 1.);
     cx.simulate_keystrokes("end");
     settle(cx);
     assert_eq!(selected(cx), Some(1));
@@ -234,4 +233,32 @@ fn the_apps_commands_work_after_a_list_had_the_keyboard(cx: &mut TestAppContext)
         settle(cx);
         assert_eq!(section(cx), Section::Changes, "after {show:?}");
     }
+}
+
+/// The host's account is gone while a list has the keyboard: "Connect an
+/// account" takes the list's place, and the workspace takes the keyboard
+/// back, or GPUI would drop every command from then on.
+#[gpui_kit::test]
+fn the_apps_commands_work_after_connect_an_account_replaced_a_list(cx: &mut TestAppContext) {
+    use super::Section;
+    let host = forty_runs();
+    let (workspace, cx, dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.dispatch_action(commands::ShowRuns);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
+    assert!(cx.update(|window, cx| view.read(cx).list_focused(window)));
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::remove_file(crate::accounts::accounts_path(&root)).unwrap();
+    workspace.update(cx, |w, cx| {
+        *w.connected.borrow_mut() = None;
+        cx.notify();
+    });
+    settle(cx);
+    assert!(!cx.update(|window, cx| view.read(cx).list_focused(window)));
+    cx.dispatch_action(commands::ShowChanges);
+    settle(cx);
+    assert_eq!(
+        workspace.read_with(cx, |w, _| w.section()),
+        Section::Changes
+    );
 }

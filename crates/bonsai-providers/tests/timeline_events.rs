@@ -253,6 +253,61 @@ fn bitbucket_reads_a_declined_pull_request() {
     assert_eq!(lines(&events), vec!["Ada Lovelace closed this"]);
 }
 
+/// A whole log starts from an open pull request, so a first entry that
+/// merges it is still shown.
+#[test]
+fn bitbucket_shows_a_merge_that_is_the_whole_log() {
+    let ada = bb_user("Ada Lovelace", "ada");
+    let body = format!(
+        r#"{{"pagelen":50,"values":[{}]}}"#,
+        bb_update(
+            "MERGED",
+            "Fix",
+            "000000000000",
+            &ada,
+            "2026-12-01T10:00:00.000000+00:00"
+        ),
+    );
+    let client = Recorded::new(vec![(
+        Method::Get,
+        "https://api.bitbucket.org/2.0/repositories/ada/engine/pullrequests/5/activity?pagelen=50",
+        json(200, &body),
+    )]);
+    let events =
+        block_on(Bitbucket::new(&client).events("t", "ada/engine", ItemKind::PullRequest, 5))
+            .unwrap();
+    assert_eq!(lines(&events), vec!["Ada Lovelace merged this"]);
+}
+
+/// Changes Bitbucket dates the same keep the order they were listed in.
+#[test]
+fn bitbucket_keeps_the_order_of_updates_at_the_same_time() {
+    let ada = bb_user("Ada Lovelace", "ada");
+    let at = "2026-12-01T10:00:00.000000+00:00";
+    // Newest first: opened, renamed, then merged, all at once.
+    let body = format!(
+        r#"{{"pagelen":50,"values":[{},{},{}]}}"#,
+        bb_update("MERGED", "Fix the spacing", "000000000000", &ada, at),
+        bb_update("OPEN", "Fix the spacing", "000000000000", &ada, at),
+        bb_update("OPEN", "Fix", "000000000000", &ada, at),
+    );
+    let client = Recorded::new(vec![(
+        Method::Get,
+        "https://api.bitbucket.org/2.0/repositories/ada/engine/pullrequests/5/activity?pagelen=50",
+        json(200, &body),
+    )]);
+    let events =
+        block_on(Bitbucket::new(&client).events("t", "ada/engine", ItemKind::PullRequest, 5))
+            .unwrap();
+    assert_eq!(
+        lines(&events),
+        vec![
+            "Ada Lovelace changed the title from \u{201c}Fix\u{201d} to \u{201c}Fix the spacing\u{201d}",
+            "Ada Lovelace merged this",
+        ]
+    );
+}
+
 /// A long log is read only so far, and what the oldest page read shows is
 /// where the pull request stood, not something that happened.
 #[test]
@@ -272,12 +327,19 @@ fn bitbucket_stops_after_a_few_pages_of_activity() {
     let script: Vec<(Method, &str, _)> = (0..4)
         .map(|i| {
             let state = if i == 0 { "MERGED" } else { "OPEN" };
+            // The oldest read is declined and named otherwise: where the
+            // pull request stood, not a change to show.
+            let (state, title) = if i == 3 {
+                ("DECLINED", "Old")
+            } else {
+                (state, "Fix")
+            };
             let body = format!(
                 r#"{{"pagelen":50,"next":"{base}&ctx={}","values":[{}]}}"#,
                 i + 1,
                 bb_update(
                     state,
-                    "Fix",
+                    title,
                     "000000000000",
                     &ada,
                     &format!("2026-12-01T09:0{}:00.000000+00:00", 9 - i)
@@ -290,7 +352,21 @@ fn bitbucket_stops_after_a_few_pages_of_activity() {
     let events =
         block_on(Bitbucket::new(&client).events("t", "ada/engine", ItemKind::PullRequest, 5))
             .unwrap();
-    assert_eq!(lines(&events), vec!["Ada Lovelace merged this"]);
+    // From the declined and renamed oldest entry, the reopening and the
+    // rename of the next one are shown; nothing for that entry itself.
+    assert_eq!(
+        lines(&events),
+        vec![
+            "Ada Lovelace changed the title from \u{201c}Old\u{201d} to \u{201c}Fix\u{201d}",
+            "Ada Lovelace reopened this",
+            "Ada Lovelace merged this",
+        ]
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| e.created_at != "2026-12-01T09:06:00.000000+00:00")
+    );
     assert!(client.finished());
 }
 
@@ -447,6 +523,87 @@ fn azure_devops_names_the_comments_author_without_identities() {
         block_on(azure.events("pat", "fabrikam/Fiber Cloud/app", ItemKind::PullRequest, 22))
             .unwrap();
     assert_eq!(lines(&events), vec!["Johnnie McLeod approved this"]);
+}
+
+/// Azure DevOps Server, and Microsoft's own sample, name people by display
+/// name rather than by identity.
+#[test]
+fn azure_devops_reads_the_older_display_name_properties() {
+    let threads = [
+        az_thread(
+            156,
+            "2026-11-01T16:50:00.5Z",
+            "Normal Paulk voted 10",
+            &format!(
+                r#"{{"CodeReviewThreadType":{},"CodeReviewVoteResult":{},"CodeReviewVotedByDisplayName":{}}}"#,
+                az_string("VoteUpdate"),
+                az_string("10"),
+                az_string("Normal Paulk")
+            ),
+            "null",
+        ),
+        // As in Microsoft's sample: `Displayname`, with a lower-case n.
+        az_thread(
+            152,
+            "2026-11-01T16:35:00.5Z",
+            "Normal Paulk added Johnnie McLeod as a reviewer",
+            &format!(
+                r#"{{"CodeReviewThreadType":{},"CodeReviewReviewersUpdatedNumAdded":{{"$type":"System.Int32","$value":1}},"CodeReviewReviewersUpdatedNumChanged":{{"$type":"System.Int32","$value":0}},"CodeReviewReviewersUpdatedNumDeclined":{{"$type":"System.Int32","$value":0}},"CodeReviewReviewersUpdatedNumRemoved":{{"$type":"System.Int32","$value":0}},"CodeReviewReviewersUpdatedAddedDisplayName":{},"CodeReviewReviewersUpdatedByDisplayname":{}}}"#,
+                az_string("ReviewersUpdate"),
+                az_string("Johnnie McLeod"),
+                az_string("Normal Paulk")
+            ),
+            "null",
+        ),
+        // And with a capital N.
+        az_thread(
+            151,
+            "2026-11-01T16:30:00.5Z",
+            "Grace Hopper added Ada Lovelace as a reviewer",
+            &format!(
+                r#"{{"CodeReviewThreadType":{},"CodeReviewReviewersUpdatedNumAdded":{{"$type":"System.Int32","$value":1}},"CodeReviewReviewersUpdatedAddedDisplayName":{},"CodeReviewReviewersUpdatedByDisplayName":{}}}"#,
+                az_string("ReviewersUpdate"),
+                az_string("Ada Lovelace"),
+                az_string("Grace Hopper")
+            ),
+            "null",
+        ),
+        // A status change without its identity keeps to the note's author.
+        az_thread(
+            160,
+            "2026-11-01T17:10:00.5Z",
+            "Johnnie McLeod updated the pull request status to Completed",
+            &format!(
+                r#"{{"CodeReviewThreadType":{},"CodeReviewStatus":{}}}"#,
+                az_string("StatusUpdate"),
+                az_string("Completed")
+            ),
+            "null",
+        ),
+    ];
+    let body = format!(
+        r#"{{"value":[{}],"count":{}}}"#,
+        threads.join(","),
+        threads.len()
+    );
+    let client = Recorded::new(vec![(
+        Method::Get,
+        "https://dev.azure.com/fabrikam/Fiber%20Cloud/_apis/git/repositories/app/pullRequests/22/threads?api-version=7.1",
+        json(200, &body),
+    )]);
+    let azure = AzureDevOps::new(&client, "dev.azure.com");
+    let events =
+        block_on(azure.events("pat", "fabrikam/Fiber Cloud/app", ItemKind::PullRequest, 22))
+            .unwrap();
+    assert_eq!(
+        lines(&events),
+        vec![
+            "Grace Hopper requested a review from Ada Lovelace",
+            "Normal Paulk requested a review from Johnnie McLeod",
+            "Normal Paulk approved this",
+            "Johnnie McLeod merged this",
+        ]
+    );
 }
 
 #[test]

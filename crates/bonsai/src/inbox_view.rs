@@ -418,6 +418,12 @@ impl InboxView {
         self.select(&id, cx);
     }
 
+    /// Whether the keyboard is on this repository's own list, not
+    /// Everywhere's, which every tab shares.
+    pub(crate) fn own_list_focused(&self, window: &Window) -> bool {
+        self.list_keys.is_focused(window)
+    }
+
     /// Whether the keyboard is on the list.
     pub(crate) fn list_focused(&self, window: &Window, cx: &App) -> bool {
         self.list_keys.is_focused(window)
@@ -434,6 +440,25 @@ impl InboxView {
         {
             everywhere.update(cx, |view, cx| view.focus_list(window, cx));
         } else {
+            self.list_keys.focus(window, cx);
+        }
+    }
+
+    /// Keeps the keyboard on the list that draws, when the scope changes
+    /// by itself: a repository's inbox found readable, or not, shows its
+    /// own list or Everywhere's in place of the other. GPUI drops the
+    /// app's commands while the keyboard is on something not drawn.
+    fn keep_list_focus(&self, scope: InboxScope, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(everywhere) = self.everywhere().cloned() else {
+            return;
+        };
+        if scope == InboxScope::Everywhere {
+            // Its own pane holds Everywhere's list, whose keys it would
+            // take for the repository's.
+            if self.list_keys.is_focused(window) {
+                everywhere.update(cx, |view, cx| view.focus_list(window, cx));
+            }
+        } else if everywhere.read(cx).list_focused(window) {
             self.list_keys.focus(window, cx);
         }
     }
@@ -766,10 +791,11 @@ pub(crate) fn subject_text(notification: &Notification) -> String {
 }
 
 impl Render for InboxView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let scope = self.scope();
+        self.keep_list_focus(scope, window, cx);
         let everywhere = (scope == InboxScope::Everywhere)
             .then(|| self.everywhere().cloned())
             .flatten();

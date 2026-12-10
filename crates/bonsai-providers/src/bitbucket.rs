@@ -867,6 +867,8 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 repo_url(full_name)?
             );
             let mut activity = Vec::new();
+            // Whether the last page read was the log's last.
+            let mut complete = false;
             // Newest first, so a long log keeps its latest entries.
             for _ in 0..ACTIVITY_PAGES {
                 let response = self.send(Request::get(url), Some(token)).await?;
@@ -874,10 +876,14 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 activity.extend(page.values);
                 match page.next {
                     Some(next) if is_api_url(&next) => url = next,
-                    _ => break,
+                    Some(_) => break,
+                    None => {
+                        complete = true;
+                        break;
+                    }
                 }
             }
-            Ok(activity_events(activity))
+            Ok(activity_events(activity, complete))
         })
     }
 
@@ -2217,10 +2223,15 @@ fn actor_name(who: Option<Participant>) -> String {
         .unwrap_or_default()
 }
 
-/// The events an activity log holds, oldest first.
-fn activity_events(activity: Vec<Activity>) -> Vec<TimelineEvent> {
+/// The events an activity log holds, oldest first. `activity` is newest
+/// first, as Bitbucket lists it; `complete` is whether it reaches back to
+/// the start of the log.
+fn activity_events(mut activity: Vec<Activity>, complete: bool) -> Vec<TimelineEvent> {
     let mut events = Vec::new();
     let mut updates = Vec::new();
+    // Oldest first, so the stable sorts below keep entries with the same
+    // date in the order they happened.
+    activity.reverse();
     for entry in activity {
         for (vote, kind) in [
             (entry.approval, EventKind::Approved),
@@ -2245,9 +2256,11 @@ fn activity_events(activity: Vec<Activity>) -> Vec<TimelineEvent> {
         }
     }
     updates.sort_by(|a, b| a.date.cmp(&b.date));
-    // The oldest read is how the pull request was opened, or where it
-    // stood before the pages read: either way nothing to show.
-    let mut before: Option<(Option<String>, Option<String>)> = None;
+    // A whole log starts from an open pull request, so even its first
+    // entry can be a merge. Of a log read only so far, the oldest entry
+    // read is where the pull request stood before: nothing to show.
+    let mut before: Option<(Option<String>, Option<String>)> =
+        complete.then(|| (Some("OPEN".to_owned()), None));
     for update in updates {
         let Some(date) = update.date else { continue };
         let actor = actor_name(update.author);

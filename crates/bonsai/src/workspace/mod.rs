@@ -4025,24 +4025,35 @@ impl Workspace {
         let shown = (!self.welcome).then(|| self.hosted_view()).flatten();
         // In one of its boxes, or on its list.
         let showing = self.hosted_showing(cx);
-        let left = self.tabs.iter().any(|tab| {
-            let hidden = |section| showing != Some((tab.id, section));
-            [&tab.pulls, &tab.issues]
-                .into_iter()
-                .flatten()
-                .any(|(view, _)| {
-                    let view_read = view.read(cx);
-                    Some(view) != shown.as_ref()
-                        && (view_read.has_focus(window, cx) || view_read.list_focused(window))
-                })
-                || tab.runs.as_ref().is_some_and(|(view, _)| {
-                    hidden(Section::Runs) && view.read(cx).list_focused(window)
-                })
-                || tab.releases.as_ref().is_some_and(|(view, _)| {
-                    hidden(Section::Releases) && view.read(cx).list_focused(window)
-                })
-                || (hidden(Section::Inbox) && tab.inbox.read(cx).list_focused(window, cx))
+        // Everywhere's list is one view every tab's Inbox shares: it's
+        // left only when no tab shown draws it.
+        let everywhere_drawn = self.tabs.iter().any(|tab| {
+            showing == Some((tab.id, Section::Inbox))
+                && tab.inbox.read(cx).scope() == InboxScope::Everywhere
         });
+        let everywhere_left = !everywhere_drawn
+            && self
+                .everywhere_view()
+                .is_some_and(|view| view.read(cx).list_focused(window));
+        let left = everywhere_left
+            || self.tabs.iter().any(|tab| {
+                let hidden = |section| showing != Some((tab.id, section));
+                [&tab.pulls, &tab.issues]
+                    .into_iter()
+                    .flatten()
+                    .any(|(view, _)| {
+                        let view_read = view.read(cx);
+                        Some(view) != shown.as_ref()
+                            && (view_read.has_focus(window, cx) || view_read.list_focused(window))
+                    })
+                    || tab.runs.as_ref().is_some_and(|(view, _)| {
+                        hidden(Section::Runs) && view.read(cx).list_focused(window)
+                    })
+                    || tab.releases.as_ref().is_some_and(|(view, _)| {
+                        hidden(Section::Releases) && view.read(cx).list_focused(window)
+                    })
+                    || (hidden(Section::Inbox) && tab.inbox.read(cx).own_list_focused(window))
+            });
         // Or on nothing: what had it is gone with a tab that closed.
         if left || window.focused(cx).is_none() {
             window.focus(&self.focus, cx);

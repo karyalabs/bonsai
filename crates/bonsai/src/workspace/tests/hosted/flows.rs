@@ -1301,11 +1301,21 @@ fn selected(view: &gpui_kit::Entity<HostedView>, cx: &mut VisualTestContext) -> 
 #[gpui_kit::test]
 fn the_arrow_keys_move_through_the_list(cx: &mut TestAppContext) {
     let host = host();
-    let (_workspace, view, cx, _dir) = open(cx, &host);
-    // A click on a row gives the list the keyboard.
+    let (workspace, view, cx, _dir) = open(cx, &host);
+    // The keyboard starts away from the list,
+    cx.update(|window, cx| {
+        let handle = workspace.read(cx).focus.clone();
+        window.focus(&handle, cx);
+    });
+    settle(cx);
+    let focused =
+        |cx: &mut VisualTestContext| cx.update(|window, cx| view.read(cx).list_focused(window));
+    assert!(!focused(cx));
+    // and a click on a row gives the list the keyboard.
     let row = cx.debug_bounds("hosted.row.1").unwrap();
     cx.simulate_click(row.center(), gpui_kit::Modifiers::default());
     settle(cx);
+    assert!(focused(cx));
     assert_eq!(selected(&view, cx), Some(1));
     // Before, no key moved the selection: only clicks did.
     cx.simulate_keystrokes("down");
