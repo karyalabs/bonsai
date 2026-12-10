@@ -2366,8 +2366,42 @@ impl Workspace {
         self.save_bundle(false, cx);
     }
 
-    /// Saves a copy of the history with everything in it replaced, for a
-    /// bug report about Bonsai or Git that needs the history's shape.
+    /// Shows what the person changed while resolving conflicts: the work
+    /// tree against Git's own automatic merge, conflict markers and all.
+    fn on_review_resolution(
+        &mut self,
+        _: &commands::ReviewResolution,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(self.active).filter(|_| !self.welcome) else {
+            return;
+        };
+        let repository = tab.model.read(cx).repository().clone();
+        let (diff, conflict) = (tab.diff.downgrade(), tab.conflict.downgrade());
+        let task = cx.background_spawn(async move { repository.auto_merge() });
+        cx.spawn(async move |this, cx| {
+            let auto_merge = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(tree) = auto_merge else {
+                    this.message = Some(
+                        "Nothing to compare with. Git keeps its own merge only while conflicts are waiting (Git 2.33 or later, with its usual merge strategy).".into(),
+                    );
+                    cx.notify();
+                    return;
+                };
+                this.set_section(Section::Changes, cx);
+                let _ = conflict.update(cx, |conflict, cx| {
+                    conflict.hide();
+                    cx.notify();
+                });
+                let _ = diff.update(cx, |diff, cx| diff.show_resolution(tree, cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Copies the `git request-pull` summary for the current branch.
     fn on_request_pull(
         &mut self,
@@ -2417,6 +2451,8 @@ impl Workspace {
         });
     }
 
+    /// Saves a copy of the history with everything in it replaced, for a
+    /// bug report about Bonsai or Git that needs the history's shape.
     fn on_anonymized_copy(
         &mut self,
         _: &commands::AnonymizedCopy,
@@ -6870,6 +6906,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_save_bundle_since))
             .on_action(cx.listener(Self::on_anonymized_copy))
             .on_action(cx.listener(Self::on_request_pull))
+            .on_action(cx.listener(Self::on_review_resolution))
             .on_action(cx.listener(Self::on_fetch_all))
             .on_action(cx.listener(Self::on_fetch_bundle))
             .on_action(cx.listener(Self::on_split_folder))

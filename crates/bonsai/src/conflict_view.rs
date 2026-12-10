@@ -908,16 +908,40 @@ impl Render for ConflictView {
                     }),
             )
             .child(
-                Button::new("conflict.merge-tool")
-                    .variant(ButtonVariant::Outline)
-                    .size(ButtonSize::Sm)
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .flex_shrink_0()
                     .child(
-                        lucide(LucideIcon::SquareArrowUpRightExit)
-                            .size(px(13.))
-                            .text_color(c.foreground),
+                        Button::new("conflict.review")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm)
+                            .child(
+                                lucide(LucideIcon::FileDiff)
+                                    .size(px(13.))
+                                    .text_color(c.foreground),
+                            )
+                            .label("Review Resolution")
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(crate::commands::ReviewResolution),
+                                    cx,
+                                );
+                            }),
                     )
-                    .label("Open in Merge Tool")
-                    .on_click(cx.listener(|this, _, _, cx| this.open_merge_tool(cx))),
+                    .child(
+                        Button::new("conflict.merge-tool")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .child(
+                                lucide(LucideIcon::SquareArrowUpRightExit)
+                                    .size(px(13.))
+                                    .text_color(c.foreground),
+                            )
+                            .label("Open in Merge Tool")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_merge_tool(cx))),
+                    ),
             );
         let body = match &self.status {
             Status::Idle | Status::Loading => div()

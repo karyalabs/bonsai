@@ -297,6 +297,61 @@ impl Repository {
     }
 }
 
+impl crate::Repository {
+    /// The tree Git's automatic merge gave, conflict markers and all, while
+    /// a merge, rebase, cherry-pick or revert waits on conflicts
+    /// (`AUTO_MERGE`, written by Git 2.33 and later with its default
+    /// `ort` strategy). The work tree against it is exactly what the
+    /// person changed in resolving. `None` when there's none, such as with
+    /// the `recursive` or `octopus` strategy, or when nothing is paused on
+    /// conflicts. Git also writes it for a stash or `checkout -m` and may
+    /// leave it, so it must be as new as what paused.
+    #[must_use]
+    pub fn auto_merge(&self) -> Option<crate::Oid> {
+        use crate::InProgress;
+        let dir = self.git_dir();
+        // What Git writes when it stops on conflicts.
+        let paused = match self.in_progress()? {
+            InProgress::Merge => dir.join("MERGE_HEAD"),
+            InProgress::CherryPick => dir.join("CHERRY_PICK_HEAD"),
+            InProgress::Revert => dir.join("REVERT_HEAD"),
+            // `rebase --apply` merges another way; an `exec` or `break`
+            // stop has no REBASE_HEAD.
+            InProgress::Rebase if dir.join("rebase-merge").is_dir() => dir.join("REBASE_HEAD"),
+            _ => return None,
+        };
+        let modified = |path: &std::path::Path| std::fs::metadata(path).and_then(|m| m.modified());
+        let git = self.git();
+        match (modified(&dir.join("AUTO_MERGE")), modified(&paused)) {
+            // Written by the same command, moments apart.
+            (Ok(auto), Ok(paused)) => {
+                if auto + std::time::Duration::from_secs(5) < paused {
+                    return None;
+                }
+            }
+            // Refs in a reftable, not files (Git 2.45 and later): only
+            // while conflicts are still waiting.
+            (Err(_), _) => {
+                let unmerged = git
+                    .run(&git.command(["ls-files", "-u"]).cwd(self.root()))
+                    .ok()?;
+                if unmerged.stdout_lossy().trim().is_empty() {
+                    return None;
+                }
+            }
+            (Ok(_), Err(_)) => return None,
+        }
+        let output = git
+            .run_unchecked(
+                &git.command(["rev-parse", "-q", "--verify", "AUTO_MERGE^{tree}"])
+                    .cwd(self.root()),
+            )
+            .ok()?;
+        let oid = output.stdout_lossy().trim().to_owned();
+        (output.status.success() && !oid.is_empty()).then(|| crate::Oid::new(oid))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

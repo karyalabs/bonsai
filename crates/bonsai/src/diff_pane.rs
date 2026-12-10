@@ -254,6 +254,9 @@ fn versions(target: &DiffTarget) -> (Option<FileVersion>, FileVersion) {
     }
 }
 
+/// The title of a conflict resolution review.
+pub const RESOLUTION_TITLE: &str = "Your changes to Git's merge";
+
 /// The whole-hunk ranges of every file in `patch`, for the gutter buttons.
 /// One pass over the patch, however many files it has. A file whose type
 /// changed is listed twice under one path, and its ranges are added once.
@@ -340,6 +343,10 @@ pub enum PaneStatus {
 #[allow(clippy::struct_excessive_bools, reason = "independent view options")]
 pub struct DiffPane {
     model: Entity<RepositoryModel>,
+    /// The shown diff is a conflict resolution against Git's own merge:
+    /// it follows that merge as the operation moves on, and goes when it
+    /// ends.
+    resolution: bool,
     /// The algorithm the shown diff was lined up with.
     algorithm: bonsai_git::DiffAlgorithm,
     /// Whether the shown diff includes the whole function around each change.
@@ -552,7 +559,10 @@ impl DiffPane {
                 RepositoryEvent::SnapshotChanged => matches!(
                     this.target,
                     Some(
-                        DiffTarget::Unstaged(_) | DiffTarget::Staged(_) | DiffTarget::Untracked(_)
+                        DiffTarget::Unstaged(_)
+                            | DiffTarget::Staged(_)
+                            | DiffTarget::Untracked(_)
+                            | DiffTarget::WorkTreeSince { .. }
                     )
                 ),
                 RepositoryEvent::OperationFinished {
@@ -566,6 +576,9 @@ impl DiffPane {
             if reload {
                 this.load(false, cx);
             }
+            if matches!(event, RepositoryEvent::SnapshotChanged) && this.resolution {
+                this.follow_resolution(cx);
+            }
             // Remotes are known once the first snapshot is read.
             if let (RepositoryEvent::SnapshotChanged, Some(DiffTarget::Commit(oid))) =
                 (event, this.target.clone())
@@ -574,6 +587,7 @@ impl DiffPane {
             }
         });
         Self {
+            resolution: false,
             algorithm: crate::settings::get(cx).diff_algorithm,
             function_context: crate::settings::get(cx).diff_function_context,
             remerge: false,
@@ -1074,6 +1088,45 @@ impl DiffPane {
         self.target.as_ref()
     }
 
+    /// Shows what was changed in resolving conflicts: the work tree
+    /// against `tree`, Git's own merge for this stop.
+    pub fn show_resolution(&mut self, tree: bonsai_git::Oid, cx: &mut Context<Self>) {
+        self.show(
+            Some(DiffTarget::WorkTreeSince {
+                from: tree,
+                paths: Vec::new(),
+            }),
+            RESOLUTION_TITLE.into(),
+            cx,
+        );
+        self.resolution = true;
+    }
+
+    /// Moves a resolution review on to the merge for the next stop, or
+    /// leaves it once nothing waits on conflicts.
+    fn follow_resolution(&mut self, cx: &mut Context<Self>) {
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn(async move { repository.auto_merge() });
+        cx.spawn(async move |this, cx| {
+            let tree = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.resolution {
+                    return;
+                }
+                let shown = match &this.target {
+                    Some(DiffTarget::WorkTreeSince { from, .. }) => Some(from.clone()),
+                    _ => None,
+                };
+                match tree {
+                    Some(tree) if Some(&tree) == shown.as_ref() => {}
+                    Some(tree) => this.show_resolution(tree, cx),
+                    None => this.show(None, SharedString::default(), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Shows `target`, or the empty state for `None`.
     pub fn show(
         &mut self,
@@ -1093,6 +1146,7 @@ impl DiffPane {
         nothing: Option<Nothing>,
         cx: &mut Context<Self>,
     ) {
+        self.resolution = false;
         if self.nothing != nothing {
             self.nothing = nothing;
             cx.notify();

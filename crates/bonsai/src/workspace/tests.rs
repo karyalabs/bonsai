@@ -561,6 +561,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.save-bundle",
         "repository.anonymized-copy",
         "repository.request-pull",
+        "repository.review-resolution",
         "app.fetch-all",
         "repository.save-bundle-since",
         "repository.fetch-bundle",
@@ -7750,5 +7751,63 @@ fn go_to_file_opens_the_picked_file_in_files(cx: &mut TestAppContext) {
             }
             _ => panic!("shows the text"),
         }
+    });
+}
+
+#[gpui_kit::test]
+fn reviews_a_conflict_resolution_against_gits_merge(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path(), "engine");
+    let git = |args: &[&str]| {
+        let git = Git::locate(None).unwrap();
+        let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+        full.extend_from_slice(args);
+        git.run_unchecked(&git.command(full).cwd(&path)).unwrap()
+    };
+    let write = |text: &str| std::fs::write(path.join("app.rs"), text).unwrap();
+    write("start\n");
+    git(&["add", "."]);
+    git(&["commit", "-qm", "Start"]);
+    let session = Session {
+        tabs: vec![path.clone()],
+        ..Session::default()
+    };
+    let (workspace, cx) = setup(cx, session, None);
+
+    // Nothing paused: says why.
+    cx.dispatch_action(commands::ReviewResolution);
+    cx.run_until_parked();
+    workspace.read_with(cx, |w, _| assert!(w.message.is_some()));
+
+    git(&["switch", "-qc", "feature"]);
+    write("feature\n");
+    git(&["commit", "-qam", "Feature"]);
+    git(&["switch", "-q", "-"]);
+    write("main\n");
+    git(&["commit", "-qam", "Main"]);
+    assert!(!git(&["merge", "-q", "feature"]).status.success());
+    if Git::locate(None).unwrap().version() < bonsai_git::GitVersion::new(2, 33, 0) {
+        return;
+    }
+    write("both\n");
+    cx.dispatch_action(commands::ReviewResolution);
+    cx.run_until_parked();
+    workspace.read_with(cx, |w, cx| {
+        assert_eq!(w.section(), Section::Changes);
+        let diff = w.tabs[w.active].diff.read(cx);
+        assert!(matches!(
+            diff.target(),
+            Some(bonsai_git::DiffTarget::WorkTreeSince { paths, .. }) if paths.is_empty()
+        ));
+    });
+
+    // Done: the review goes.
+    git(&["add", "app.rs"]);
+    assert!(git(&["commit", "-q", "--no-edit"]).status.success());
+    let model = workspace.read_with(cx, |w, _| w.active_model().unwrap().clone());
+    model.update(cx, crate::repository::RepositoryModel::refresh);
+    cx.run_until_parked();
+    workspace.read_with(cx, |w, cx| {
+        assert_eq!(w.tabs[w.active].diff.read(cx).target(), None);
     });
 }

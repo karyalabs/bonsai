@@ -82,3 +82,66 @@ fn resolves_a_real_merge_one_conflict_at_a_time() {
         "resolved"
     );
 }
+
+#[test]
+fn compares_a_resolution_with_gits_own_merge() {
+    use bonsai_git::DiffTarget;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    run(root, &["config", "user.name", "Ada Lovelace"]);
+    run(root, &["config", "user.email", "ada@example.com"]);
+    commit(root, "start\nshared\n", "Start");
+    assert_eq!(repository.auto_merge(), None, "nothing paused");
+    run(root, &["checkout", "-q", "-b", "feature"]);
+    commit(root, "feature\nshared\n", "Feature");
+    run(root, &["checkout", "-q", "main"]);
+    commit(root, "main\nshared\n", "Main");
+    let merge = git()
+        .run_unchecked(
+            &git()
+                .command(["-c", "merge.conflictStyle=merge", "merge", "-q", "feature"])
+                .cwd(root),
+        )
+        .unwrap();
+    assert!(!merge.status.success(), "conflicts");
+    if git().version() < bonsai_git::GitVersion::new(2, 33, 0) {
+        return;
+    }
+    let auto = repository.auto_merge().expect("Git's merge is kept");
+    // One left from an earlier command (a stash, say) isn't this merge's.
+    let auto_file = root.join(".git/AUTO_MERGE");
+    let written = std::fs::metadata(&auto_file).unwrap().modified().unwrap();
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&auto_file)
+        .unwrap();
+    file.set_modified(written - std::time::Duration::from_secs(3600))
+        .unwrap();
+    assert_eq!(repository.auto_merge(), None);
+    file.set_modified(written).unwrap();
+    assert_eq!(repository.auto_merge(), Some(auto.clone()));
+    // Resolved by hand, with an extra edit Git didn't make.
+    std::fs::write(root.join("app.rs"), "main and feature\nshared\nextra\n").unwrap();
+    let bonsai_git::DiffOutput::Patch(patch) = repository
+        .diff(
+            &DiffTarget::WorkTreeSince {
+                from: auto,
+                paths: Vec::new(),
+            },
+            bonsai_git::DiffOptions::default(),
+        )
+        .unwrap()
+    else {
+        panic!("a small patch");
+    };
+    assert!(patch.contains("-<<<<<<< HEAD"), "{patch}");
+    assert!(patch.contains("+main and feature"), "{patch}");
+    assert!(patch.contains("+extra"), "{patch}");
+    assert!(!patch.contains("-shared"), "{patch}");
+
+    // Done: nothing to compare with.
+    run(root, &["add", "app.rs"]);
+    run(root, &["commit", "-q", "--no-edit"]);
+    assert_eq!(repository.auto_merge(), None);
+}
