@@ -105,16 +105,51 @@ fn summarizes_a_pushed_branch_for_maintainers() {
     let text = repository.request_pull("solo", None, None).unwrap();
     assert!(text.contains("Solo work"), "{text}");
 
-    // A remote that can't be reached says so, not "push first".
+    // Made from a release branch and tracking it: that is the base, not
+    // origin's default branch.
+    git(root, &["switch", "-qc", "release-1.x", "main"]);
+    commit(root, "r.txt", "Release only fix");
+    git(root, &["push", "-q", "origin", "release-1.x"]);
+    git(root, &["switch", "-qc", "backport", "release-1.x"]);
+    git(
+        root,
+        &["branch", "-q", "--set-upstream-to=origin/release-1.x"],
+    );
+    commit(root, "f.txt", "Backport the fix");
+    git(root, &["push", "-q", "origin", "backport"]);
+    git(root, &["remote", "set-head", "origin", "main"]);
+    let text = repository.request_pull("backport", None, None).unwrap();
+    assert!(text.contains("Backport the fix"), "{text}");
+    assert!(text.contains("since commit") && text.contains("Ada (1):"), "{text}");
+
+    // A pushRemote that names no remote.
+    git(root, &["config", "branch.backport.pushRemote", "nowhere"]);
+    let error = repository.request_pull("backport", None, None).unwrap_err();
+    assert!(error.to_string().contains("isn't a remote here"), "{error}");
+    git(root, &["config", "--unset", "branch.backport.pushRemote"]);
+
+    // An address with credentials in it, rewritten by insteadOf: they
+    // stay out of the summary.
+    let secret = "https://ada:secret-token@example.com/press.git";
     git(
         root,
         &[
-            "remote",
-            "set-url",
-            "origin",
-            dir.path().join("gone.git").to_str().unwrap(),
+            "config",
+            &format!("url.{}.insteadOf", origin.to_str().unwrap()),
+            secret,
         ],
     );
+    git(root, &["remote", "set-url", "origin", secret]);
+    let text = repository.request_pull("solo", None, None).unwrap();
+    assert!(text.contains("Solo work"), "{text}");
+    assert!(!text.contains("secret-token"), "{text}");
+
+    // A remote that can't be reached says why, not "push first".
+    let gone = dir.path().join("gone.git");
+    git(
+        root,
+        &["remote", "set-url", "origin", gone.to_str().unwrap()],
+    );
     let error = repository.request_pull("solo", None, None).unwrap_err();
-    assert!(!error.to_string().contains("Push"), "{error}");
+    assert!(error.to_string().starts_with("fatal:"), "{error}");
 }

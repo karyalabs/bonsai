@@ -34,12 +34,13 @@ impl Repository {
         let config = |key: &str| read(&["config", "--get", key]);
         let fields = read(&[
             "for-each-ref",
-            "--format=%(push:remoteref)%00%(upstream:short)%00%(upstream:remotename)%00%(upstream:remoteref)",
+            "--format=%(push:remoteref)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream:short)",
             &full,
         ])?;
         let mut fields = fields.split('\0');
         let mut next = || fields.next().unwrap_or_default().to_owned();
-        let (push_ref, upstream, upstream_remote, upstream_ref) = (next(), next(), next(), next());
+        let (push_ref, upstream, upstream_remote, upstream_ref, upstream_short) =
+            (next(), next(), next(), next(), next());
         // Where `git push` sends it, as Git picks the remote: Git's own
         // %(push) is empty for a fork under the default push.default.
         let remotes = read(&["remote"])?;
@@ -54,8 +55,7 @@ impl Repository {
         .or_else(|| match remotes.as_slice() {
             [only] => Some((*only).to_owned()),
             _ => remotes.contains(&"origin").then(|| "origin".to_owned()),
-        })
-        .filter(|remote| remotes.contains(&remote.as_str()));
+        });
         let not_pushed = || {
             crate::Error::Refused(format!(
                 "Push {branch} first, so there's something to pull."
@@ -64,12 +64,17 @@ impl Repository {
         let Some(remote) = remote else {
             return Err(not_pushed());
         };
+        if !remotes.contains(&remote.as_str()) {
+            return Err(crate::Error::Refused(format!(
+                "{branch} pushes to {remote}, which isn't a remote here."
+            )));
+        }
         // Its name there: a push refspec's, the upstream's when
         // push.default is upstream, else its own.
         let remote_branch = if let Some(name) = push_ref.strip_prefix("refs/heads/") {
             name.to_owned()
         } else if remote == upstream_remote
-            && config("push.default")? == "upstream"
+            && matches!(config("push.default")?.as_str(), "upstream" | "tracking")
             && let Some(name) = upstream_ref.strip_prefix("refs/heads/")
         {
             name.to_owned()
@@ -96,11 +101,13 @@ impl Repository {
             ])?
             .is_empty())
         };
-        let base = match base {
-            Some(base) => base.to_owned(),
+        // Full names, so a local branch called origin/main can't be taken
+        // for the remote one; the short one for people.
+        let (base, base_name) = match base {
+            Some(base) => (base.to_owned(), base.to_owned()),
             // A fork: what it merges into is the upstream.
             None if !upstream.is_empty() && upstream_remote != remote && upstream_remote != "." => {
-                upstream
+                (upstream, upstream_short)
             }
             None => {
                 let head = read(&[
@@ -112,15 +119,17 @@ impl Repository {
                 let same_remote_upstream = (!upstream.is_empty()
                     && upstream_remote == remote
                     && upstream_ref != format!("refs/heads/{remote_branch}"))
-                .then_some(upstream);
+                .then_some(upstream_short);
                 let mut found = None;
-                for candidate in [Some(head), same_remote_upstream]
+                // What it tracks there first: a branch made from a
+                // release branch merges back into that.
+                for candidate in [same_remote_upstream, Some(head)]
                     .into_iter()
                     .flatten()
                     .chain(["main", "master"].map(|name| format!("{remote}/{name}")))
                 {
                     if !candidate.is_empty() && exists(&candidate)? {
-                        found = Some(candidate);
+                        found = Some((format!("refs/remotes/{candidate}"), candidate));
                         break;
                     }
                 }
@@ -134,7 +143,7 @@ impl Repository {
         let new_commits = read(&["rev-list", "--count", &format!("{base}..{full}")])?;
         if new_commits.is_empty() || new_commits == "0" {
             return Err(crate::Error::Refused(format!(
-                "{branch} has nothing {base} doesn't have, so there's nothing to pull."
+                "{branch} has nothing {base_name} doesn't have, so there's nothing to pull."
             )));
         }
         // The address people pull from, not a push-only one.
@@ -180,8 +189,15 @@ impl Repository {
                 stderr.trim(),
             )));
         }
-        Ok(output
-            .stdout_lossy()
-            .replace(&url, &crate::redact::strip_userinfo(&url)))
+        // request-pull rewrites the address again (insteadOf) before
+        // printing it.
+        let printed = read(&["ls-remote", "--get-url", &url])?;
+        let mut text = output.stdout_lossy();
+        for address in [printed, url] {
+            if !address.is_empty() {
+                text = text.replace(&address, &crate::redact::strip_userinfo(&address));
+            }
+        }
+        Ok(text)
     }
 }
