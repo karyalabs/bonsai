@@ -120,7 +120,10 @@ fn summarizes_a_pushed_branch_for_maintainers() {
     git(root, &["remote", "set-head", "origin", "main"]);
     let text = repository.request_pull("backport", None, None).unwrap();
     assert!(text.contains("Backport the fix"), "{text}");
-    assert!(text.contains("since commit") && text.contains("Ada (1):"), "{text}");
+    assert!(
+        text.contains("since commit") && text.contains("Ada (1):"),
+        "{text}"
+    );
 
     // A pushRemote that names no remote.
     git(root, &["config", "branch.backport.pushRemote", "nowhere"]);
