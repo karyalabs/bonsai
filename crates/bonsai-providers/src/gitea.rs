@@ -601,23 +601,40 @@ impl<C: HttpClient> Provider for Gitea<C> {
         &'a self,
         token: &'a str,
         full_name: &'a str,
-        _: ItemKind,
+        kind: ItemKind,
         number: u64,
     ) -> BoxFuture<'a, Result<Vec<Comment>>> {
         Box::pin(async move {
-            let comments: Vec<CommentBody> = self
-                .newest_pages(
-                    token,
-                    format!(
-                        "{}/issues/{number}/comments?limit=100",
-                        self.repo_url(full_name)?
+            let listed = self.newest_pages::<CommentBody>(
+                token,
+                format!(
+                    "{}/issues/{number}/comments?limit=100",
+                    self.repo_url(full_name)?
+                ),
+            );
+            // What a reviewer wrote as they approved, asked for changes or
+            // commented is kept with the review: the comments list leaves
+            // it out.
+            let (comments, messages) = if kind == ItemKind::PullRequest {
+                let (comments, reviews) = futures::join!(
+                    listed,
+                    // As the reviewers' row asks, so both are one request.
+                    self.newest_pages::<ReviewMessage>(
+                        token,
+                        format!(
+                            "{}/pulls/{number}/reviews?limit=50",
+                            self.repo_url(full_name)?
+                        ),
                     ),
-                )
-                .await?;
+                );
+                (comments?, reviews?)
+            } else {
+                (listed.await?, Vec::new())
+            };
             // Comments don't carry their reactions; each one's are read on
             // its own, and a comment whose reactions can't be read shows
             // none.
-            Ok(
+            let mut comments: Vec<Comment> =
                 stream::iter(comments.into_iter().map(CommentBody::into_comment))
                     .map(|mut comment| async move {
                         if !comment.id.is_empty()
@@ -632,8 +649,13 @@ impl<C: HttpClient> Provider for Gitea<C> {
                     })
                     .buffered(REACTIONS_AT_ONCE)
                     .collect()
-                    .await,
-            )
+                    .await;
+            if !messages.is_empty() {
+                comments.extend(messages.into_iter().filter_map(ReviewMessage::into_comment));
+                // Both are oldest first.
+                comments.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+            }
+            Ok(comments)
         })
     }
 
@@ -2740,6 +2762,36 @@ struct CommentBody {
     created_at: String,
 }
 
+/// A review, for the message written with it.
+#[derive(Deserialize)]
+struct ReviewMessage {
+    user: Option<User>,
+    body: Option<String>,
+    #[serde(default)]
+    state: String,
+    submitted_at: Option<String>,
+}
+
+impl ReviewMessage {
+    /// The review's message as a comment; `None` for a review without
+    /// words, or one still being written or only asked for. It has no
+    /// id: a review's message isn't edited, deleted or reacted to as a
+    /// comment is.
+    fn into_comment(self) -> Option<Comment> {
+        let body = self.body.filter(|body| !body.trim().is_empty())?;
+        if matches!(self.state.as_str(), "PENDING" | "REQUEST_REVIEW") {
+            return None;
+        }
+        Some(Comment {
+            id: String::new(),
+            author: self.user?.into_person(),
+            body,
+            created_at: self.submitted_at?,
+            reactions: Vec::new(),
+        })
+    }
+}
+
 impl CommentBody {
     fn into_comment(self) -> Comment {
         Comment {
@@ -2956,6 +3008,9 @@ struct PullRef {
     name: String,
     sha: Option<String>,
     repo: Option<FullName>,
+    /// The branch's name again: unlike GitHub's, Gitea's label has no
+    /// `owner:` in front, so it doesn't say whose fork a gone one was.
+    label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3022,11 +3077,12 @@ impl Pull {
             body: self.body.unwrap_or_default(),
             author: self.user.map_or_default(User::into_person),
             state,
-            head_fork: self
-                .head
-                .repo
-                .map(|r| r.full_name)
-                .filter(|r| !r.eq_ignore_ascii_case(full_name)),
+            // No repository is a fork that is gone: still a fork, whose
+            // branch isn't this repository's branch of the same name.
+            head_fork: match self.head.repo {
+                Some(repo) => Some(repo.full_name).filter(|r| !r.eq_ignore_ascii_case(full_name)),
+                None => Some(crate::types::fork_from_label(self.head.label.as_deref())),
+            },
             head: self.head.name,
             head_sha: self.head.sha,
             base: self.base.name,

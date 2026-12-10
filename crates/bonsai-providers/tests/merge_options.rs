@@ -459,6 +459,11 @@ fn a_long_conversation_keeps_its_first_page_and_newest() {
             json(200, &format!("[{}]", github_comment(n as u64))),
         ));
     }
+    script.push((
+        Method::Get,
+        "https://api.github.com/repos/ada/engine/pulls/7/reviews?per_page=100".to_owned(),
+        json(200, "[]"),
+    ));
     let script: Vec<(Method, &str, _)> = script
         .iter()
         .map(|(m, u, r)| (*m, u.as_str(), r.clone()))
@@ -666,4 +671,73 @@ fn a_fork_merge_leaves_its_authors_delete_branch_choice_alone() {
         .unwrap();
     assert!(body(&client, 1).get("close_source_branch").is_none());
     assert!(client.finished());
+}
+
+#[test]
+fn says_why_github_and_gitlab_refuse_a_merge() {
+    let merge = |status: u16, body: &str| {
+        let client = Recorded::new(vec![(
+            Method::Put,
+            "https://api.github.com/repos/ada/engine/pulls/7/merge",
+            json(status, body),
+        )]);
+        block_on(GitHub::new(&client).merge_pull_request(
+            "t",
+            "ada/engine",
+            7,
+            &MergeOptions::new(MergeMethod::Merge),
+        ))
+        .unwrap_err()
+    };
+    // GitHub refuses with 405 and says why.
+    assert_eq!(
+        merge(405, r#"{"message":"Pull Request is not mergeable"}"#),
+        Error::Rejected("Pull Request is not mergeable".into())
+    );
+    assert_eq!(
+        merge(
+            405,
+            r#"{"message":"At least 1 approving review is required by reviewers with write access."}"#
+        ),
+        Error::Rejected(
+            "At least 1 approving review is required by reviewers with write access.".into()
+        )
+    );
+    assert!(matches!(merge(405, ""), Error::Status { status: 405, .. }));
+
+    let merge = |status: u16, body: &str| {
+        let client = Recorded::new(vec![(
+            Method::Put,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/4/merge",
+            json(status, body),
+        )]);
+        block_on(GitLab::new(&client).merge_pull_request(
+            "t",
+            "team/engine",
+            4,
+            &MergeOptions::new(MergeMethod::Merge),
+        ))
+        .unwrap_err()
+    };
+    // GitLab puts the status in front of what it says.
+    assert_eq!(
+        merge(406, r#"{"message":"406 Branch cannot be merged"}"#),
+        Error::Rejected("Branch cannot be merged".into())
+    );
+    // A bare 405 is every other reason it can't merge yet.
+    assert!(matches!(
+        merge(405, r#"{"message":"405 Method Not Allowed"}"#),
+        Error::Rejected(why) if why.starts_with("GitLab won't merge this merge request as it is")
+    ));
+    assert_eq!(
+        merge(422, r#"{"message":"Branch cannot be merged"}"#),
+        Error::Rejected("Branch cannot be merged".into())
+    );
+    assert_eq!(
+        merge(
+            409,
+            r#"{"message":"SHA does not match HEAD of source branch"}"#
+        ),
+        Error::HeadMoved
+    );
 }

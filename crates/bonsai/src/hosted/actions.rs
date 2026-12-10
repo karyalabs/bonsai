@@ -320,12 +320,17 @@ impl HostedView {
     }
 
     /// Whether the selected pull request can be checked out: one from a
-    /// fork needs a ref the provider publishes, which Bitbucket has not.
+    /// fork needs a ref the provider publishes, which Bitbucket and Azure
+    /// DevOps have not.
     pub(super) fn can_check_out(&self, item: &Item) -> bool {
         let (Some(pull), Availability::Ready(target)) = (&item.pull, &self.availability) else {
             return false;
         };
-        pull.head_fork.is_none() || target.connected.account.kind != ProviderKind::Bitbucket
+        pull.head_fork.is_none()
+            || !matches!(
+                target.connected.account.kind,
+                ProviderKind::Bitbucket | ProviderKind::AzureDevOps
+            )
     }
 
     /// Fetches the selected pull request's branch and switches to it. One
@@ -430,11 +435,28 @@ impl HostedView {
         let Some(source) = provider.pull_request_ref(number) else {
             return;
         };
+        if self.waits_for_fork(number, false, cx) {
+            return;
+        }
+        // The fork's own branch when the host said where the fork is, so
+        // the branch here follows it: a push from it goes to the pull
+        // request, not to a new branch of this repository.
+        let head = self.head_branch(&item, cx);
         let local = format!("pr-{number}");
         self.model.update(cx, |model, cx| {
             model.run_network(
                 name,
                 move |repository, progress, cancel| {
+                    if let Some(head) = &head
+                        && super::merge_blockers::check_out_fork_head(
+                            repository,
+                            head,
+                            progress.clone(),
+                            cancel.clone(),
+                        )?
+                    {
+                        return Ok(());
+                    }
                     repository.fetch_into_branch(
                         &remote,
                         &format!("refs/{source}"),
@@ -495,7 +517,7 @@ impl HostedView {
 
     /// Whether the selected pull request's branch is the one checked out
     /// here, so its suggested changes can be applied to the files.
-    pub(super) fn on_pull_branch(&self, cx: &App) -> bool {
+    pub(crate) fn on_pull_branch(&self, cx: &App) -> bool {
         let Some(item) = self.selected() else {
             return false;
         };
@@ -506,7 +528,7 @@ impl HostedView {
         let locals = if pull.head_fork.is_none() {
             vec![pull.head.clone()]
         } else {
-            self.fork_branch_names(item)
+            self.fork_branch_names(item, cx)
         };
         self.model.read(cx).snapshot().is_some_and(
             |s| matches!(&s.head, bonsai_git::Head::Branch { name, .. } if locals.contains(name)),
@@ -521,6 +543,12 @@ impl HostedView {
         let Some(item) = self.selected().cloned() else {
             return;
         };
+        if item.pull.as_ref().is_some_and(|p| p.head_fork.is_some())
+            && self.can_check_out(&item)
+            && self.waits_for_fork(item.number, true, cx)
+        {
+            return;
+        }
         let (Some(pull), Availability::Ready(target)) = (item.pull.clone(), &self.availability)
         else {
             return;
@@ -530,10 +558,19 @@ impl HostedView {
         }
         let number = item.number;
         let remote = target.remote.clone();
+        // A fork's branch is followed where the host said where the fork
+        // is, as Check Out does; `pr-<number>` otherwise.
+        let head = pull
+            .head_fork
+            .is_some()
+            .then(|| self.head_branch(&item, cx))
+            .flatten();
+        let fetched = format!("pr-{number}");
         let local = if pull.head_fork.is_none() {
             pull.head.clone()
         } else {
-            format!("pr-{number}")
+            head.as_ref()
+                .map_or_else(|| fetched.clone(), |head| head.local().to_owned())
         };
         let source = if pull.head_fork.is_none() {
             format!("refs/heads/{}", pull.head)
@@ -549,11 +586,11 @@ impl HostedView {
         let Some(snapshot) = model.snapshot() else {
             return;
         };
-        if let Some(worktree) = snapshot
-            .worktrees
-            .iter()
-            .find(|w| w.branch.as_deref() == Some(local.as_str()))
-        {
+        if let Some(worktree) = snapshot.worktrees.iter().find(|w| {
+            w.branch.as_deref().is_some_and(|branch| {
+                branch == local || (pull.head_fork.is_some() && branch == fetched)
+            })
+        }) {
             if worktree.main {
                 // It is this folder's own branch already.
                 return;
@@ -577,18 +614,36 @@ impl HostedView {
             model.run_network(
                 name.to_string(),
                 move |repository, progress, cancel| {
-                    let what = if fork || exists {
-                        // A fork's head comes in as its own branch; a
-                        // branch here already is used as it is.
-                        if fork {
-                            repository.fetch_to_branch(
-                                &remote,
-                                &source,
-                                &local,
-                                Some(progress),
-                                Some(cancel),
-                            )?;
+                    let what = if fork {
+                        // A fork's head comes in as its own branch.
+                        let followed = match &head {
+                            Some(head) => super::merge_blockers::fetch_fork_head(
+                                repository,
+                                head,
+                                progress.clone(),
+                                cancel.clone(),
+                            )?,
+                            None => false,
+                        };
+                        match &head {
+                            Some(head) if followed => {
+                                return super::merge_blockers::add_fork_worktree(
+                                    repository, head, &folder,
+                                );
+                            }
+                            _ => {
+                                repository.fetch_to_branch(
+                                    &remote,
+                                    &source,
+                                    &fetched,
+                                    Some(progress),
+                                    Some(cancel),
+                                )?;
+                                NewWorktree::Branch(fetched)
+                            }
                         }
+                    } else if exists {
+                        // A branch here already is used as it is.
                         NewWorktree::Branch(local.clone())
                     } else {
                         repository.fetch(Some(&remote), false, Some(progress), Some(cancel))?;

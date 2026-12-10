@@ -99,7 +99,10 @@ fn github_reports_conflicts_changes_requested_and_a_merge_queue() {
     );
     assert_eq!(
         readiness.merge_queue,
-        Some(MergeQueue { position: Some(3) })
+        Some(MergeQueue {
+            queued: true,
+            position: Some(3)
+        })
     );
     assert!(client.finished());
 }
@@ -243,6 +246,82 @@ fn gitlab_lets_a_mergeable_status_through_whatever_else_it_read() {
     );
     assert_eq!(readiness.bypass, Some(Bypass::HostAllows));
     assert!(client.finished());
+}
+
+#[test]
+fn github_says_a_pull_request_is_queued_before_it_has_a_place() {
+    // Queued, with no entry yet: still in the queue, not one to add.
+    let answer = GITHUB_BLOCKED
+        .replace(
+            r#""isMergeQueueEnabled":false"#,
+            r#""isMergeQueueEnabled":true"#,
+        )
+        .replace(r#""isInMergeQueue":false"#, r#""isInMergeQueue":true"#);
+    assert_ne!(answer, GITHUB_BLOCKED);
+    let client = Recorded::new(vec![
+        (
+            Method::Post,
+            "https://api.github.com/graphql",
+            json(200, &answer),
+        ),
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/rules/branches/main?per_page=100",
+            json(404, r#"{"message":"Not Found"}"#),
+        ),
+    ]);
+    let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        readiness.merge_queue,
+        Some(MergeQueue {
+            queued: true,
+            position: None
+        })
+    );
+    assert!(client.finished());
+}
+
+#[test]
+fn github_takes_a_pull_request_out_of_the_merge_queue() {
+    let client = Recorded::new(vec![
+        (
+            Method::Post,
+            "https://api.github.com/graphql",
+            json(
+                200,
+                r#"{"data":{"repository":{"pullRequest":{"id":"PR_7"}}}}"#,
+            ),
+        ),
+        (
+            Method::Post,
+            "https://api.github.com/graphql",
+            json(
+                200,
+                r#"{"data":{"dequeuePullRequest":{"mergeQueueEntry":{"position":1}}}}"#,
+            ),
+        ),
+    ]);
+    block_on(GitHub::new(&client).dequeue_pull_request("t", "ada/engine", 7)).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[1].body).unwrap();
+    assert!(
+        sent["query"]
+            .as_str()
+            .unwrap()
+            .contains("dequeuePullRequest(input: {id: $id})")
+    );
+    assert_eq!(sent["variables"], serde_json::json!({"id": "PR_7"}));
+    assert!(client.finished());
+    // A host with no merge queue says so.
+    let client = Recorded::new(vec![]);
+    let error =
+        block_on(Gitea::new(&client, "codeberg.org").dequeue_pull_request("t", "ada/engine", 7))
+            .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Gitea pull requests can't be taken out of a merge queue from Bonsai."
+    );
 }
 
 #[test]

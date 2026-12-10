@@ -2511,7 +2511,18 @@ impl Pull {
             author: self.created_by.into_person(),
             state,
             head: strip_heads(&self.source_ref_name),
-            head_fork: None,
+            // A fork's branch isn't this repository's of the same name.
+            head_fork: self.fork_source.as_ref().map(|fork| {
+                let repository = &fork["repository"];
+                match (
+                    repository["project"]["name"].as_str(),
+                    repository["name"].as_str(),
+                ) {
+                    (Some(project), Some(name)) => format!("{project}/{name}"),
+                    (None, Some(name)) => name.to_owned(),
+                    _ => crate::types::UNKNOWN_FORK.to_owned(),
+                }
+            }),
             head_sha: self.last_merge_source_commit.map(|c| c.commit_id),
             base: strip_heads(&self.target_ref_name),
             auto_merge: self.auto_complete_set_by.is_some(),

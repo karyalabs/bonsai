@@ -63,6 +63,51 @@ impl HostedView {
         self.load_branch_setting(number, cx);
     }
 
+    /// Whether Check Out for fork pull request `number` has to wait for
+    /// the host to say where the fork is, asking it if nobody has yet:
+    /// what is checked out mustn't depend on whether that was in already.
+    /// It goes on by itself once the host has answered.
+    pub(super) fn waits_for_fork(
+        &mut self,
+        number: u64,
+        worktree: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.readiness.contains_key(&number) {
+            self.load_readiness(cx);
+        }
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.readiness.entry(number) {
+            // Not open, so not asked about when it was shown.
+            entry.insert(Readiness::Loading);
+            self.fetch_readiness(number, cx);
+        }
+        if matches!(self.readiness.get(&number), Some(Readiness::Loaded(_))) {
+            return false;
+        }
+        self.check_out_waiting = Some((number, worktree));
+        true
+    }
+
+    /// Goes on with a Check Out that waited for pull request `number`'s
+    /// fork, while it is still the one selected.
+    fn resume_check_out(&mut self, number: u64, cx: &mut Context<Self>) {
+        let Some((waiting, worktree)) = self.check_out_waiting else {
+            return;
+        };
+        if waiting != number {
+            return;
+        }
+        self.check_out_waiting = None;
+        if self.selected != Some(number) {
+            return;
+        }
+        if worktree {
+            self.check_out_in_worktree(cx);
+        } else {
+            self.check_out(cx);
+        }
+    }
+
     /// Asks again, keeping what was said until the answer comes.
     pub(super) fn fetch_readiness(&mut self, number: u64, cx: &mut Context<Self>) {
         self.ask_readiness(number, CHECKING_RETRIES, cx);
@@ -135,6 +180,7 @@ impl HostedView {
                         .is_some_and(|r| r.blockers.contains(&MergeBlocker::Checking));
                     this.readiness.insert(number, Readiness::Loaded(result));
                     cx.notify();
+                    this.resume_check_out(number, cx);
                     checking
                 })
                 .unwrap_or(false);
@@ -222,7 +268,7 @@ impl HostedView {
 
     /// Where Resolve Locally takes the pull request's branch from, or
     /// `None` when it can't: a fork the host didn't say where to find.
-    fn head_branch(&self, item: &Item, cx: &App) -> Option<HeadBranch> {
+    pub(super) fn head_branch(&self, item: &Item, cx: &App) -> Option<HeadBranch> {
         let pull = item.pull.as_ref()?;
         let Availability::Ready(target) = &self.availability else {
             return None;
@@ -248,8 +294,7 @@ impl HostedView {
             .iter()
             .find(|r| r.name == target.remote)
             .and_then(bonsai_git::Remote::push_destination);
-        let ssh =
-            origin.is_some_and(|url| !url.starts_with("https://") && !url.starts_with("http://"));
+        let ssh = origin.is_some_and(is_ssh_url);
         let branches: Vec<(String, Option<String>)> = snapshot
             .branches
             .iter()
@@ -274,8 +319,9 @@ impl HostedView {
     }
 
     /// The local branches the selected fork pull request may be checked
-    /// out as: `pr-<number>`, and the owner's name with the branch's.
-    pub(super) fn fork_branch_names(&self, item: &Item) -> Vec<String> {
+    /// out as: `pr-<number>`, the owner's name with the branch's, and a
+    /// branch here that follows the fork's whatever it is called.
+    pub(super) fn fork_branch_names(&self, item: &Item, cx: &App) -> Vec<String> {
         let mut names = vec![format!("pr-{}", item.number)];
         if let (Some(pull), Some(fork)) = (
             &item.pull,
@@ -284,11 +330,52 @@ impl HostedView {
         ) {
             names.push(format!("{}-{}", remote_name(&fork.owner), pull.head));
         }
+        if let Some(head) = self.head_branch(item, cx)
+            && !names.contains(&head.local)
+        {
+            names.push(head.local);
+        }
         names
+    }
+
+    /// What a pull request from a fork says under its branches: whose
+    /// fork it is, and whether people who can merge it may push to its
+    /// branch, once the host has said. `None` for a branch of the
+    /// repository itself.
+    #[must_use]
+    pub fn fork_push_note(&self, item: &Item) -> Option<String> {
+        item.pull.as_ref()?.head_fork.as_ref()?;
+        let fork = self.merge_readiness(item.number)?.fork.as_ref()?;
+        let mine = self
+            .me()
+            .is_some_and(|me| me.eq_ignore_ascii_case(&fork.owner));
+        Some(fork_push_note(fork, mine))
+    }
+
+    /// The merge box's queue button and note for pull request `number`:
+    /// what the button does, and where the pull request is in the queue
+    /// while it is in it. `None` when its base branch has no merge queue.
+    #[must_use]
+    pub fn queue_state(&self, number: u64) -> Option<(String, Option<String>)> {
+        let readiness = self.merge_readiness(number)?;
+        let busy = self.merging == Some(number);
+        Some((queue_label(readiness, busy)?, queue_note(readiness)))
     }
 
     /// Adds the selected pull request to its base branch's merge queue.
     pub fn enqueue(&mut self, cx: &mut Context<Self>) {
+        self.set_queued(true, cx);
+    }
+
+    /// Takes the selected pull request out of its base branch's merge
+    /// queue.
+    pub fn dequeue(&mut self, cx: &mut Context<Self>) {
+        self.set_queued(false, cx);
+    }
+
+    /// Adds the selected pull request to its base branch's merge queue or
+    /// takes it out, then reads from the host where that left it.
+    fn set_queued(&mut self, queued: bool, cx: &mut Context<Self>) {
         let Some(number) = self.selected else {
             return;
         };
@@ -311,9 +398,15 @@ impl HostedView {
         self.action_error = None;
         cx.notify();
         self.tasks.push(cx.spawn(async move |this, cx| {
-            let result = provider
-                .enqueue_pull_request(&api, &target.full_name, number, expected_head.as_deref())
-                .await;
+            let result = if queued {
+                provider
+                    .enqueue_pull_request(&api, &target.full_name, number, expected_head.as_deref())
+                    .await
+            } else {
+                provider
+                    .dequeue_pull_request(&api, &target.full_name, number)
+                    .await
+            };
             if result.is_ok() {
                 cx.background_executor().timer(RERUN_SETTLE).await;
             }
@@ -322,8 +415,14 @@ impl HostedView {
                 match result {
                     Ok(()) => this.fetch_readiness(number, cx),
                     Err(error) => {
+                        // A refusal often means the queue isn't as it was
+                        // when the button was pressed (someone else took
+                        // the pull request out, or it merged): the host
+                        // is asked where it stands now.
                         if matches!(error, bonsai_providers::Error::HeadMoved) {
                             this.refresh_pull(number, cx);
+                        } else {
+                            this.fetch_readiness(number, cx);
                         }
                         this.action_error = Some((number, error.to_string().into()));
                     }
@@ -365,7 +464,7 @@ pub(super) fn settle_gitea(
 /// Where Resolve Locally takes a pull request's branch from, and the
 /// local branch it is resolved on.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct HeadBranch {
+pub(super) struct HeadBranch {
     /// The remote it is fetched from and pushed back to.
     remote: String,
     /// The URL to add `remote` with, when no remote has the fork yet.
@@ -430,14 +529,34 @@ fn is_fetchable_url(url: &str, plain_http: bool) -> bool {
     if url.contains("://") || url.contains("::") {
         return false;
     }
-    // scp-like: user@host:path. A colon after a slash is a path.
+    is_scp_like(url)
+        && url
+            .split_once(':')
+            .is_some_and(|(authority, _)| host_of(authority))
+}
+
+/// Whether a URL is Git's scp-like SSH form, `user@host:path`: a colon
+/// before any slash, after something that can be a host. A colon after a
+/// slash is a path's, and so is one after a Windows drive's letter.
+fn is_scp_like(url: &str) -> bool {
+    if url.contains("://") || url.contains("::") {
+        return false;
+    }
     url.split_once(':').is_some_and(|(authority, path)| {
         !path.is_empty()
-            && host_of(authority)
+            && !authority.is_empty()
+            && (authority.len() > 1 || !path.starts_with(['\\', '/']))
             && authority
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "@.-_".contains(c))
     })
+}
+
+/// Whether this repository's remote is reached over SSH, so a fork's
+/// remote is too: `ssh://` or `user@host:path`. A path on disk, `file://`
+/// or `git://` isn't, nor is HTTP(S).
+fn is_ssh_url(url: &str) -> bool {
+    url.starts_with("ssh://") || url.starts_with("git+ssh://") || is_scp_like(url)
 }
 
 /// Whether two ref or remote names are one on a file system that ignores
@@ -491,10 +610,33 @@ fn fork_branch(
     };
     let tracking = format!("{remote}/{branch}");
     let named = format!("{}-{branch}", remote_name(&fork.owner));
-    let (local, exists) = match branches.iter().find(|(name, _)| same_name(name, &named)) {
-        None if bonsai_git::is_valid_ref_name(&named) => (named, false),
-        Some((name, upstream)) if upstream.as_deref() == Some(tracking.as_str()) => {
-            (name.clone(), true)
+    let follows = |upstream: &Option<String>| upstream.as_deref() == Some(tracking.as_str());
+    // A branch here that follows the fork's already, whatever it is
+    // called, is the one: the named one first.
+    let following = branches
+        .iter()
+        .filter(|(_, upstream)| follows(upstream))
+        .min_by_key(|(name, _)| !same_name(name, &named));
+    // A branch `a` stands in the way of `a/b`, and `a/b` of `a`: Git keeps
+    // them as a file and a folder of the same name.
+    let in_the_way = |new: &str| {
+        let new = new.to_lowercase();
+        branches.iter().any(|(name, _)| {
+            let name = name.to_lowercase();
+            new.strip_prefix(&name)
+                .is_some_and(|rest| rest.starts_with('/'))
+                || name
+                    .strip_prefix(&new)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
+    let (local, exists) = match (
+        following,
+        branches.iter().find(|(name, _)| same_name(name, &named)),
+    ) {
+        (Some((name, _)), _) => (name.clone(), true),
+        (None, None) if bonsai_git::is_valid_ref_name(&named) && !in_the_way(&named) => {
+            (named, false)
         }
         _ => {
             // Check Out names a fork's branch this way too: it is this
@@ -529,20 +671,11 @@ fn merge_base_into_head(
 ) -> bonsai_git::Result<()> {
     let HeadBranch {
         remote: head_remote,
-        add_url,
         branch,
         local,
-        exists,
+        ..
     } = head;
-    // The names are the host's word and become Git arguments, refs and
-    // config keys: nothing that isn't a plain ref name gets that far.
-    for name in [remote, base, head_remote, branch, local] {
-        if !bonsai_git::is_valid_ref_name(name) {
-            return Err(bonsai_git::Error::Refused(format!(
-                "\u{201c}{name}\u{201d} isn't a name Git can use for a branch or remote."
-            )));
-        }
-    }
+    plain_names(&[remote, base, head_remote, branch, local])?;
     if repository.in_progress().is_some() {
         return Err(bonsai_git::Error::Refused(
             "Finish or abort the operation in progress first.".to_owned(),
@@ -566,53 +699,231 @@ fn merge_base_into_head(
     )?;
     let fork = head_remote != remote;
     if fork {
-        // Only the pull request's branch: the fork's other branches and
-        // its tags aren't wanted here.
-        if let Some(url) = add_url {
-            repository.add_remote_without_tags(head_remote, url)?;
-        }
-        if let Err(error) =
-            repository.fetch_branch(head_remote, branch, Some(progress), Some(cancel))
-        {
-            // A remote that couldn't be fetched isn't left behind.
-            if add_url.is_some() {
-                let _ = repository.remove_remote(head_remote);
-            }
-            return Err(error);
-        }
+        fetch_fork_branch(repository, head, progress, cancel)?;
     }
-    // Named in full, so a local branch or tag called the same can't stand
-    // in for the remote's branch.
-    let pushed = format!("refs/remotes/{head_remote}/{branch}");
-    if *exists {
-        repository.checkout_branch(local)?;
-        // Catch up with what was pushed. Commits made here that aren't
-        // pushed yet are fine; ones on both sides aren't.
-        let known = git
-            .run(
-                &git.command(["rev-parse", "--verify", "--quiet", &pushed])
-                    .cwd(repository.root()),
-            )
-            .is_ok();
-        if known && fork {
-            // Pushing goes back to the fork's branch.
-            repository.set_upstream(local, Some(&pushed))?;
-        }
-        if known && let Err(error) = repository.merge(&pushed, MergeMode::FastForwardOnly) {
-            return Err(match error {
-                bonsai_git::Error::Failed { .. } => bonsai_git::Error::Refused(format!(
-                    "Switched to {local}, but it and {head_remote}/{branch} have each moved on. Pull {local} first, then merge {base} into it."
-                )),
-                other => other,
-            });
-        }
-    } else {
-        repository.checkout_remote_branch(head_remote, branch, local)?;
-    }
+    switch_to_head(
+        repository,
+        head,
+        fork,
+        &format!("Pull {local} first, then merge {base} into it."),
+    )?;
     // Stopping with conflicts is the point: they show in Changes to
     // resolve.
     repository.merge(&format!("refs/remotes/{remote}/{base}"), MergeMode::Default)?;
     Ok(())
+}
+
+/// Refuses names Git can't use. They are the host's word and become Git
+/// arguments, refs and config keys: nothing that isn't a plain ref name
+/// gets that far.
+fn plain_names(names: &[&str]) -> bonsai_git::Result<()> {
+    for name in names {
+        if !bonsai_git::is_valid_ref_name(name) {
+            return Err(bonsai_git::Error::Refused(format!(
+                "\u{201c}{name}\u{201d} isn't a name Git can use for a branch or remote."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Fetches a fork's branch into its remote-tracking branch, adding the
+/// fork's remote first if no remote has it. Only the pull request's
+/// branch: the fork's other branches and its tags aren't wanted here.
+fn fetch_fork_branch(
+    repository: &Repository,
+    head: &HeadBranch,
+    progress: Progress,
+    cancel: CancelToken,
+) -> bonsai_git::Result<()> {
+    if let Some(url) = &head.add_url {
+        repository.add_remote_without_tags(&head.remote, url)?;
+    }
+    let fetched = repository.fetch_branch(&head.remote, &head.branch, Some(progress), Some(cancel));
+    // A remote that couldn't be fetched isn't left behind.
+    if fetched.is_err() && head.add_url.is_some() {
+        let _ = repository.remove_remote(&head.remote);
+    }
+    fetched
+}
+
+/// Switches to the local branch for a pull request's fetched branch,
+/// creating it to track that, or catching one that is here up with what
+/// was pushed. Commits made here that aren't pushed yet are fine; ones on
+/// both sides aren't, and `then` says what to do about them. A fork's
+/// branch is set to push back to the fork.
+fn switch_to_head(
+    repository: &Repository,
+    head: &HeadBranch,
+    fork: bool,
+    then: &str,
+) -> bonsai_git::Result<()> {
+    let HeadBranch {
+        remote,
+        branch,
+        local,
+        exists,
+        ..
+    } = head;
+    // Named in full, so a local branch or tag called the same can't stand
+    // in for the remote's branch.
+    let pushed = format!("refs/remotes/{remote}/{branch}");
+    if !*exists {
+        return repository.checkout_remote_branch(remote, branch, local);
+    }
+    repository.checkout_branch(local)?;
+    let git = repository.git();
+    let known = git
+        .run(
+            &git.command(["rev-parse", "--verify", "--quiet", &pushed])
+                .cwd(repository.root()),
+        )
+        .is_ok();
+    if !known {
+        return Ok(());
+    }
+    if fork {
+        repository.set_upstream(local, Some(&pushed))?;
+    }
+    repository
+        .merge(&pushed, MergeMode::FastForwardOnly)
+        .map(|_| ())
+        .map_err(|error| match error {
+            bonsai_git::Error::Failed { .. } => bonsai_git::Error::Refused(format!(
+                "Switched to {local}, but it and {remote}/{branch} have each moved on. {then}"
+            )),
+            other => other,
+        })
+}
+
+/// Fetches a fork's branch for checking out. `Ok(false)` when the fork
+/// couldn't be fetched, with nothing changed: it may be private or gone,
+/// and the host's own ref for the pull request still has the commits.
+pub(super) fn fetch_fork_head(
+    repository: &Repository,
+    head: &HeadBranch,
+    progress: Progress,
+    cancel: CancelToken,
+) -> bonsai_git::Result<bool> {
+    plain_names(&[&head.remote, &head.branch, &head.local])?;
+    match fetch_fork_branch(repository, head, progress, cancel) {
+        Ok(()) => Ok(true),
+        Err(bonsai_git::Error::Cancelled) => Err(bonsai_git::Error::Cancelled),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Check Out in Worktree for a fork's fetched branch: a worktree at
+/// `folder` on the local branch for it, made from the fork's branch and
+/// following it. One that is here already catches up with what was pushed
+/// first, as Check Out's does, and refuses when the two have each moved
+/// on; either way it then follows the fork's branch.
+pub(super) fn add_fork_worktree(
+    repository: &Repository,
+    head: &HeadBranch,
+    folder: &std::path::Path,
+) -> bonsai_git::Result<()> {
+    let HeadBranch {
+        remote,
+        branch,
+        local,
+        exists,
+        ..
+    } = head;
+    plain_names(&[remote, branch, local])?;
+    // Named in full, so a local branch or tag called the same can't stand
+    // in for the remote's branch.
+    let pushed = format!("refs/remotes/{remote}/{branch}");
+    if !*exists {
+        repository.add_worktree(
+            folder,
+            &bonsai_git::NewWorktree::NewBranch {
+                name: local.clone(),
+                start: Some(pushed.clone()),
+            },
+        )?;
+        // Said outright: whether a new branch follows its start is
+        // otherwise `branch.autoSetupMerge`'s to say.
+        return repository.set_upstream(local, Some(&pushed));
+    }
+    let git = repository.git();
+    let read = |args: &[&str]| {
+        git.run(&git.command(args.iter().copied()).cwd(repository.root()))
+            .map(|out| out.stdout_lossy().trim().to_owned())
+    };
+    let ours = format!("refs/heads/{local}");
+    let old = read(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{ours}^{{commit}}"),
+    ])?;
+    if let Ok(new) = read(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{pushed}^{{commit}}"),
+    ]) {
+        if repository.is_ancestor(&old, &new) {
+            // Behind, or level: moved forward without being checked out.
+            if old != new {
+                read(&["update-ref", &ours, &new, &old])?;
+            }
+        } else if !repository.is_ancestor(&new, &old) {
+            return Err(bonsai_git::Error::Refused(format!(
+                "{local} and {remote}/{branch} have each moved on. Switch to {local} and pull to bring the two together, then open it in a worktree."
+            )));
+        }
+        repository.set_upstream(local, Some(&pushed))?;
+    }
+    repository.add_worktree(folder, &bonsai_git::NewWorktree::Branch(local.clone()))
+}
+
+impl HeadBranch {
+    /// The local branch's name.
+    pub(super) fn local(&self) -> &str {
+        &self.local
+    }
+}
+
+/// Check Out for a fork's pull request: its branch, fetched from the
+/// fork, on a local branch that follows it, so pulling brings what its
+/// author pushes and pushing goes to the pull request. `Ok(false)` when
+/// the fork couldn't be fetched.
+pub(super) fn check_out_fork_head(
+    repository: &Repository,
+    head: &HeadBranch,
+    progress: Progress,
+    cancel: CancelToken,
+) -> bonsai_git::Result<bool> {
+    if !fetch_fork_head(repository, head, progress, cancel)? {
+        return Ok(false);
+    }
+    let local = &head.local;
+    switch_to_head(
+        repository,
+        head,
+        true,
+        &format!("Pull {local} to bring the two together."),
+    )?;
+    Ok(true)
+}
+
+/// What a fork's pull request says under its branches: whose fork the
+/// branch is in, and whether a fix made here can be pushed to it.
+#[must_use]
+pub fn fork_push_note(fork: &ForkHead, mine: bool) -> String {
+    let owner = &fork.owner;
+    if mine {
+        return "From your fork.".to_owned();
+    }
+    match fork.maintainers_can_push {
+        Some(true) => format!("From {owner}'s fork. Maintainers can push to its branch."),
+        Some(false) => {
+            format!("From {owner}'s fork. Maintainers can't push to its branch.")
+        }
+        None => format!("From {owner}'s fork."),
+    }
 }
 
 /// What the conflicts row adds for a branch in a fork: whose it is, and
@@ -650,10 +961,25 @@ pub fn fork_note(fork: &ForkHead, mine: bool) -> (String, bool) {
 #[must_use]
 pub fn queue_label(readiness: &MergeReadiness, busy: bool) -> Option<String> {
     let queue = readiness.merge_queue.as_ref()?;
-    Some(match (busy, queue.position) {
-        (true, _) => "Adding…".to_owned(),
-        (false, Some(position)) => format!("In Merge Queue (#{position})"),
-        (false, None) => "Add to Merge Queue".to_owned(),
+    Some(
+        match (busy, queue.queued) {
+            (true, false) => "Adding…",
+            (true, true) => "Removing…",
+            (false, false) => "Add to Merge Queue",
+            (false, true) => "Remove from Queue",
+        }
+        .to_owned(),
+    )
+}
+
+/// What the merge box says of a pull request that is in its base
+/// branch's merge queue, with its place when the host gives one.
+#[must_use]
+pub fn queue_note(readiness: &MergeReadiness) -> Option<String> {
+    let queue = readiness.merge_queue.as_ref().filter(|q| q.queued)?;
+    Some(match queue.position {
+        Some(position) => format!("In the merge queue, #{position} in line"),
+        None => "In the merge queue".to_owned(),
     })
 }
 
@@ -1012,8 +1338,8 @@ mod tests {
 
     use super::{
         HeadBranch, admin_label, blocked_tip, blocking_count, blocks_merge, describe, fork_branch,
-        fork_note, is_fetchable_url, offers_auto_merge, queue_label, settle_gitea, summary,
-        waits_on_others,
+        fork_note, fork_push_note, is_fetchable_url, is_ssh_url, offers_auto_merge, queue_label,
+        queue_note, settle_gitea, summary, waits_on_others,
     };
 
     fn git(dir: &std::path::Path, args: &[&str]) {
@@ -1214,6 +1540,199 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_that_follows_the_forks_already_is_used_whatever_its_name() {
+        let origin = remote("origin", "https://github.com/ada/engine.git");
+        let theirs = remote("grace", "https://github.com/grace/engine.git");
+        let remotes = [origin, theirs];
+        let mine = [
+            ("main".to_owned(), Some("origin/main".to_owned())),
+            ("review-fast".to_owned(), Some("grace/fast".to_owned())),
+        ];
+        let head = fork_branch(&grace(), "fast", 7, false, &remotes, &mine);
+        assert_eq!(
+            (head.local.as_str(), head.exists, head.add_url),
+            ("review-fast", true, None)
+        );
+        // The one named for it first, when both follow it.
+        let both = [
+            ("review-fast".to_owned(), Some("grace/fast".to_owned())),
+            ("grace-fast".to_owned(), Some("grace/fast".to_owned())),
+        ];
+        let head = fork_branch(&grace(), "fast", 7, false, &remotes, &both);
+        assert_eq!((head.local.as_str(), head.exists), ("grace-fast", true));
+    }
+
+    #[test]
+    fn a_forks_branch_with_a_slash_doesnt_collide_with_a_branch_here() {
+        let origin = remote("origin", "https://github.com/ada/engine.git");
+        let remotes = std::slice::from_ref(&origin);
+        // `grace-feat` here stands in the way of `grace-feat/x`.
+        let short = [("grace-feat".to_owned(), None)];
+        let head = fork_branch(&grace(), "feat/x", 7, false, remotes, &short);
+        assert_eq!((head.local.as_str(), head.exists), ("pr-7", false));
+        // And `grace-feat/x/y` of `grace-feat/x`, whatever its case.
+        let long = [("Grace-Feat/x/y".to_owned(), None)];
+        let head = fork_branch(&grace(), "feat/x", 7, false, remotes, &long);
+        assert_eq!((head.local.as_str(), head.exists), ("pr-7", false));
+        // A name that only starts the same is no trouble.
+        let near = [
+            ("grace-fea".to_owned(), None),
+            ("grace-feat/xy".to_owned(), None),
+        ];
+        let head = fork_branch(&grace(), "feat/x", 7, false, remotes, &near);
+        assert_eq!((head.local.as_str(), head.exists), ("grace-feat/x", false));
+    }
+
+    #[test]
+    fn a_fork_is_reached_by_ssh_only_where_origin_is() {
+        for url in [
+            "ssh://git@github.com/ada/engine.git",
+            "git@github.com:ada/engine.git",
+            "github.com:ada/engine.git",
+        ] {
+            assert!(is_ssh_url(url), "{url}");
+        }
+        for url in [
+            "https://github.com/ada/engine.git",
+            "http://gitea.example.com/ada/engine.git",
+            "git://github.com/ada/engine.git",
+            "file:///srv/engine.git",
+            "/srv/engine.git",
+            "../engine",
+            "C:\\repos\\engine",
+            "C:/repos/engine",
+            "./a:b",
+        ] {
+            assert!(!is_ssh_url(url), "{url}");
+        }
+        // So a fork of a repository cloned from disk comes over HTTPS.
+        let disk = remote("origin", "/srv/engine.git");
+        let head = fork_branch(&grace(), "fast", 7, false, &[disk], &[]);
+        assert_eq!(
+            head.add_url.as_deref(),
+            Some("https://github.com/grace/engine.git")
+        );
+    }
+
+    #[test]
+    fn a_forks_worktree_catches_its_branch_up_and_follows_the_fork() {
+        use bonsai_git::{Git, Repository};
+
+        let dir = tempfile::tempdir().unwrap();
+        let origin = dir.path().join("origin");
+        std::fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin.join("a.txt"), "one\n").unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-q", "-m", "one"]);
+        git(dir.path(), &["clone", "-q", "origin", "work"]);
+        git(dir.path(), &["clone", "-q", "origin", "fork"]);
+        let fork = dir.path().join("fork");
+        git(&fork, &["switch", "-q", "-c", "fast"]);
+        git(&fork, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let first = git_out(&fork, &["rev-parse", "HEAD"]);
+        git(&fork, &["commit", "-q", "--allow-empty", "-m", "second"]);
+        let second = git_out(&fork, &["rev-parse", "HEAD"]);
+
+        let work = dir.path().join("work");
+        git(&work, &["config", "user.name", "Ada"]);
+        git(&work, &["config", "user.email", "ada@example.com"]);
+        git(&work, &["remote", "add", "grace", &fork.to_string_lossy()]);
+        git(&work, &["fetch", "-q", "grace"]);
+        let repository = Repository::open(&Git::locate(None).unwrap(), &work).unwrap();
+        let head = |local: &str, exists: bool| HeadBranch {
+            remote: "grace".into(),
+            add_url: None,
+            branch: "fast".into(),
+            local: local.into(),
+            exists,
+        };
+        let upstream = |local: &str| {
+            let remote = git_out(&work, &["config", &format!("branch.{local}.remote")]);
+            let merge = git_out(&work, &["config", &format!("branch.{local}.merge")]);
+            format!(
+                "{remote}/{}",
+                merge.strip_prefix("refs/heads/").unwrap_or(&merge)
+            )
+        };
+        let worktree_on = |local: &str| {
+            git_out(&work, &["worktree", "list", "--porcelain"])
+                .lines()
+                .any(|line| line == format!("branch refs/heads/{local}"))
+        };
+
+        // A branch made last time, behind what the author pushed since,
+        // catches up and follows the fork.
+        git(&work, &["branch", "grace-fast", &first]);
+        super::add_fork_worktree(
+            &repository,
+            &head("grace-fast", true),
+            &dir.path().join("a"),
+        )
+        .unwrap();
+        assert_eq!(git_out(&work, &["rev-parse", "grace-fast"]), second);
+        assert_eq!(upstream("grace-fast"), "grace/fast");
+        assert!(worktree_on("grace-fast"));
+
+        // An old `pr-7`, fetched from the host's ref and following nothing.
+        git(&work, &["branch", "pr-7", &first]);
+        super::add_fork_worktree(&repository, &head("pr-7", true), &dir.path().join("b")).unwrap();
+        assert_eq!(git_out(&work, &["rev-parse", "pr-7"]), second);
+        assert_eq!(upstream("pr-7"), "grace/fast");
+        assert!(worktree_on("pr-7"));
+
+        // One with commits of its own beyond the fork's is used as it is.
+        git(&work, &["branch", "ahead", &second]);
+        let ahead = git_out(
+            &work,
+            &[
+                "commit-tree",
+                "-p",
+                &second,
+                "-m",
+                "mine",
+                &format!("{second}^{{tree}}"),
+            ],
+        );
+        git(&work, &["update-ref", "refs/heads/ahead", &ahead]);
+        super::add_fork_worktree(&repository, &head("ahead", true), &dir.path().join("c")).unwrap();
+        assert_eq!(git_out(&work, &["rev-parse", "ahead"]), ahead);
+        assert_eq!(upstream("ahead"), "grace/fast");
+
+        // One that has moved on apart from the fork's is refused, and no
+        // worktree is added.
+        let apart = git_out(
+            &work,
+            &[
+                "commit-tree",
+                "-p",
+                &first,
+                "-m",
+                "apart",
+                &format!("{first}^{{tree}}"),
+            ],
+        );
+        git(&work, &["branch", "apart", &apart]);
+        let refused =
+            super::add_fork_worktree(&repository, &head("apart", true), &dir.path().join("d"))
+                .unwrap_err()
+                .to_string();
+        assert!(refused.contains("have each moved on"), "{refused}");
+        assert_eq!(git_out(&work, &["rev-parse", "apart"]), apart);
+        assert!(!dir.path().join("d").exists());
+
+        // A new branch starts from the fork's branch, not from a local
+        // branch named like it, and follows it with Git told not to.
+        git(&work, &["branch", "grace/fast", "main"]);
+        git(&work, &["config", "branch.autoSetupMerge", "false"]);
+        super::add_fork_worktree(&repository, &head("new-fast", false), &dir.path().join("e"))
+            .unwrap();
+        assert_eq!(git_out(&work, &["rev-parse", "new-fast"]), second);
+        assert_eq!(upstream("new-fast"), "grace/fast");
+        assert!(worktree_on("new-fast"));
+    }
+
+    #[test]
     fn says_whether_a_fork_takes_the_resolution() {
         assert!(!fork_note(&grace(), false).1);
         let closed = ForkHead {
@@ -1228,6 +1747,16 @@ mod tests {
             fork_note(&closed, true),
             ("Its branch is in your fork.".to_owned(), false)
         );
+        // Under the branches it says so whether or not anything conflicts.
+        assert_eq!(
+            fork_push_note(&grace(), false),
+            "From grace's fork. Maintainers can push to its branch."
+        );
+        assert_eq!(
+            fork_push_note(&closed, false),
+            "From grace's fork. Maintainers can't push to its branch."
+        );
+        assert_eq!(fork_push_note(&closed, true), "From your fork.");
     }
 
     #[test]
@@ -1560,15 +2089,39 @@ mod tests {
         assert_eq!(blocking_count(&readiness), 0);
         readiness.blockers.clear();
         assert_eq!(summary(&readiness), None);
-        readiness.merge_queue = Some(MergeQueue { position: None });
+        readiness.merge_queue = Some(MergeQueue::default());
         assert_eq!(
             queue_label(&readiness, false).as_deref(),
             Some("Add to Merge Queue")
         );
-        readiness.merge_queue = Some(MergeQueue { position: Some(2) });
+        assert_eq!(queue_label(&readiness, true).as_deref(), Some("Adding…"));
+        assert_eq!(queue_note(&readiness), None);
+        // In the queue it can be taken out, and the note says where it is.
+        readiness.merge_queue = Some(MergeQueue {
+            queued: true,
+            position: Some(2),
+        });
         assert_eq!(
             queue_label(&readiness, false).as_deref(),
-            Some("In Merge Queue (#2)")
+            Some("Remove from Queue")
+        );
+        assert_eq!(queue_label(&readiness, true).as_deref(), Some("Removing…"));
+        assert_eq!(
+            queue_note(&readiness).as_deref(),
+            Some("In the merge queue, #2 in line")
+        );
+        // Queued before the host gives it a place: still queued.
+        readiness.merge_queue = Some(MergeQueue {
+            queued: true,
+            position: None,
+        });
+        assert_eq!(
+            queue_label(&readiness, false).as_deref(),
+            Some("Remove from Queue")
+        );
+        assert_eq!(
+            queue_note(&readiness).as_deref(),
+            Some("In the merge queue")
         );
     }
 

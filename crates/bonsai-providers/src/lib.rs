@@ -56,7 +56,7 @@ pub use types::{
     Page, PendingApproval, Person, Provider, ProviderKind, PullCommit, PullRequest, REACTIONS,
     RangeStart, Reaction, Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery,
     RepositoryScope, Result, ReviewState, Reviewer, ReviewerStatus, StateFilter, TimelineEvent,
-    Verdict, Workflow, attachment_markdown, commit_title, count_lines, draft_title, is_image_name,
-    path_on_host, reaction_emoji, url_on_host,
+    UNKNOWN_FORK, Verdict, Workflow, attachment_markdown, commit_title, count_lines, draft_title,
+    is_image_name, path_on_host, reaction_emoji, url_on_host,
 };
 pub use web_links::WebRepository;

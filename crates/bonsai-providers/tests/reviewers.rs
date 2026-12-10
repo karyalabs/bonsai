@@ -355,6 +355,18 @@ fn gitlab_reads_reviewer_states_and_removes_by_id() {
                     {"user":{"id":14,"username":"ken","name":"Ken"},"state":"reviewed"}]"#,
             ),
         ),
+        // Who approved: Grace, who was asked, and Ada, who wasn't and so
+        // isn't among the reviewers.
+        (
+            Method::Get,
+            &format!("{GITLAB}/approvals"),
+            json(
+                200,
+                r#"{"approvals_required":1,"approvals_left":0,"approved_by":[
+                    {"user":{"id":12,"username":"grace","name":"Grace Hopper"}},
+                    {"user":{"id":15,"username":"ada","name":"Ada Lovelace","avatar_url":null}}]}"#,
+            ),
+        ),
         (
             Method::Get,
             GITLAB,
@@ -388,12 +400,14 @@ fn gitlab_reads_reviewer_states_and_removes_by_id() {
             ("grace", false, ReviewState::Approved, None),
             ("margaret", false, ReviewState::ChangesRequested, None),
             ("ken", false, ReviewState::Commented, None),
+            ("ada", false, ReviewState::Approved, None),
         ]
     );
     assert_eq!(found[1].name(), "Grace Hopper");
+    assert_eq!(found[4].name(), "Ada Lovelace");
     // The id is the merge request's own, whatever the case of the name.
     block_on(gitlab.remove_reviewer("t", "team/engine", 7, &"Linus".into())).unwrap();
-    assert_eq!(body(&client, 2), value!({"reviewer_ids": [12]}));
+    assert_eq!(body(&client, 3), value!({"reviewer_ids": [12]}));
     block_on(gitlab.remove_reviewer("t", "team/engine", 7, &"linus".into())).unwrap();
     assert!(client.finished());
     // GitLab asks people only.
@@ -460,7 +474,9 @@ const BITBUCKET_PULL: &str = r#"{"id":12,"title":"Faster sync","description":"Sk
                {"display_name":"Ken","nickname":"ken","uuid":"{k-5}"}],
   "participants":[{"user":{"uuid":"{g-2}"},"role":"REVIEWER","approved":true,"state":"approved","participated_on":"2026-11-12T09:00:00Z"},
                   {"user":{"uuid":"{l-3}"},"role":"REVIEWER","approved":false,"state":"changes_requested","participated_on":"2026-11-12T09:00:00Z"},
-                  {"user":{"uuid":"{m-4}"},"role":"REVIEWER","approved":false,"state":null,"participated_on":"2026-11-12T09:00:00Z"}],
+                  {"user":{"uuid":"{m-4}"},"role":"REVIEWER","approved":false,"state":null,"participated_on":"2026-11-12T09:00:00Z"},
+                  {"user":{"display_name":"Ada Lovelace","nickname":"ada","uuid":"{a-1}"},"role":"PARTICIPANT","approved":true,"state":"approved","participated_on":"2026-11-12T10:00:00Z"},
+                  {"user":{"display_name":"Dennis","nickname":"dennis","uuid":"{d-6}"},"role":"PARTICIPANT","approved":false,"state":null,"participated_on":"2026-11-12T10:00:00Z"}],
   "created_on":"2026-11-10T09:00:00Z","updated_on":"2026-11-12T09:00:00Z","links":{"html":{"href":"https://bitbucket.org/analytical/engine/pull-requests/12"}}}"#;
 
 #[test]
@@ -484,6 +500,9 @@ fn bitbucket_reads_reviewer_states_and_removes_one() {
             ("linus", false, ReviewState::ChangesRequested, None),
             ("margaret", false, ReviewState::Commented, None),
             ("ken", false, ReviewState::Requested, None),
+            // Ada approved without having been asked; Dennis, who only
+            // commented, stays in the conversation.
+            ("ada", false, ReviewState::Approved, None),
         ]
     );
     block_on(bitbucket.remove_reviewer("t", "analytical/engine", 12, &"ken".into())).unwrap();

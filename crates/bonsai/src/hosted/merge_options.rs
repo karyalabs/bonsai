@@ -87,21 +87,20 @@ pub fn default_title(
             format!("Merged in {} (pull request {reference})", pull.head)
         }
         (MergeMethod::Squash, _) => format!("{} ({reference})", item.title.trim()),
+        // A fork that is gone has no owner to name: the branch alone.
+        (_, ProviderKind::GitHub) if head_owner.is_empty() => {
+            format!("Merge pull request {reference} from {}", pull.head)
+        }
         (_, ProviderKind::GitHub) => format!(
             "Merge pull request {reference} from {head_owner}/{}",
             pull.head
         ),
-        (_, ProviderKind::Gitea) => {
-            let head = match &pull.head_fork {
-                Some(fork) => format!("{fork}:{}", pull.head),
-                None => pull.head.clone(),
-            };
-            format!(
-                "Merge pull request '{}' ({reference}) from {head} into {}",
-                item.title.trim(),
-                pull.base
-            )
-        }
+        (_, ProviderKind::Gitea) => format!(
+            "Merge pull request '{}' ({reference}) from {} into {}",
+            item.title.trim(),
+            pull.head_label(),
+            pull.base
+        ),
         _ => format!("Merge branch '{}' into '{}'", pull.head, pull.base),
     }
 }
@@ -170,10 +169,14 @@ pub fn base_choices(remote_branches: &[(String, String)], remote: &str, head: &s
 
 impl HostedView {
     /// Who owns the head branch: the fork's owner, or the repository's.
+    /// Nobody for a fork that is gone.
     fn head_owner(&self, item: &Item) -> String {
-        let fork = item.pull.as_ref().and_then(|p| p.head_fork.as_deref());
-        let full = match (&self.availability, fork) {
+        let Some(pull) = item.pull.as_ref() else {
+            return String::new();
+        };
+        let full = match (&self.availability, pull.known_fork()) {
             (_, Some(fork)) => fork.to_owned(),
+            (_, None) if pull.head_fork.is_some() => String::new(),
             (Availability::Ready(target), None) => target.full_name.clone(),
             _ => String::new(),
         };
@@ -851,6 +854,28 @@ mod tests {
                 Some(&commits)
             ),
             "* Cache\n* Inline"
+        );
+    }
+
+    #[test]
+    fn names_a_gone_forks_branch_alone() {
+        let mut item = item();
+        let pull = item.pull.as_mut().unwrap();
+        pull.head_fork = Some(bonsai_providers::UNKNOWN_FORK.into());
+        assert_eq!(pull.head_label(), "fast");
+        assert_eq!(
+            default_title(ProviderKind::Gitea, MergeMethod::Merge, &item, ""),
+            "Merge pull request 'Faster engine' (#12) from fast into main"
+        );
+        assert_eq!(
+            default_title(ProviderKind::GitHub, MergeMethod::Merge, &item, ""),
+            "Merge pull request #12 from fast"
+        );
+        // A fork the host named is named.
+        item.pull.as_mut().unwrap().head_fork = Some("grace/engine".into());
+        assert_eq!(
+            default_title(ProviderKind::Gitea, MergeMethod::Merge, &item, "grace"),
+            "Merge pull request 'Faster engine' (#12) from grace/engine:fast into main"
         );
     }
 

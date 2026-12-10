@@ -42,8 +42,18 @@ pub(super) struct Host {
     held: Mutex<Vec<(&'static str, futures::channel::oneshot::Receiver<()>)>>,
     /// `Link` headers answered with, by a part of the URL.
     links: Mutex<Vec<(&'static str, String)>>,
+    /// What a GET no route answers is answered with: an empty list, as
+    /// the host writes one.
+    empty: &'static str,
+    /// What the host does about a request that isn't a GET, before it
+    /// answers: a host that keeps what it's sent changes its routes here.
+    on_write: Mutex<Option<OnWrite>>,
     seen: Mutex<Vec<Seen>>,
 }
+
+/// What a [`Host`] does about a request that isn't a GET, and what it
+/// answers it with when that isn't what its routes say.
+type OnWrite = Box<dyn Fn(&Host, &Request) -> Option<String> + Send + Sync>;
 
 /// An error a path is answered with.
 struct Failing {
@@ -53,11 +63,25 @@ struct Failing {
     /// The answer's status; 0 is no answer at all, as when offline.
     status: u16,
     headers: Vec<(String, String)>,
+    /// What the answer says, when it isn't a plain server error.
+    body: Option<String>,
+    /// Whether only requests that aren't GETs get it.
+    writes_only: bool,
 }
 
 impl Host {
     pub(super) fn new(routes: Vec<(&'static str, String)>) -> Arc<Self> {
+        Self::with_empty(routes, "[]")
+    }
+
+    /// A host that writes an empty list as `empty`.
+    pub(super) fn with_empty(
+        routes: Vec<(&'static str, String)>,
+        empty: &'static str,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            empty,
+            on_write: Mutex::new(None),
             routes: Mutex::new(routes),
             writes: Mutex::new(Vec::new()),
             failing: Mutex::new(Vec::new()),
@@ -80,6 +104,16 @@ impl Host {
     /// `key` with `body` from now on.
     pub(super) fn answer_writes(&self, key: &'static str, body: String) {
         self.writes.lock().unwrap().push((key, body));
+    }
+
+    /// Has `on_write` see each request that isn't a GET before it's
+    /// answered, so it can change what the host answers from then on,
+    /// and answer the request itself.
+    pub(super) fn on_write(
+        &self,
+        on_write: impl Fn(&Host, &Request) -> Option<String> + Send + Sync + 'static,
+    ) {
+        *self.on_write.lock().unwrap() = Some(Box::new(on_write));
     }
 
     /// Answers the next request whose path ends with `path` with an error.
@@ -105,6 +139,21 @@ impl Host {
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                 .collect(),
+            body: None,
+            writes_only: false,
+        });
+    }
+
+    /// Refuses the next request that isn't a GET and whose path ends
+    /// with `path`, with `status` and `body`, as the host says why.
+    pub(super) fn refuse_once(&self, path: &'static str, status: u16, body: &str) {
+        self.failing.lock().unwrap().push(Failing {
+            path,
+            times: 1,
+            status,
+            headers: Vec::new(),
+            body: Some(body.to_owned()),
+            writes_only: true,
         });
     }
 
@@ -136,7 +185,34 @@ impl Host {
 impl HttpClient for Host {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
         let path = request.url.split('?').next().unwrap_or_default();
-        // A key ending in `?` is a list, matched with its query; any other
+        let failed = {
+            let mut failing = self.failing.lock().unwrap();
+            let found = failing.iter().position(|f| {
+                path.ends_with(f.path) && !(f.writes_only && request.method == Method::Get)
+            });
+            found.map(|i| {
+                failing[i].times -= 1;
+                let answer = (
+                    failing[i].status,
+                    failing[i].headers.clone(),
+                    failing[i].body.clone(),
+                );
+                if failing[i].times == 0 {
+                    failing.remove(i);
+                }
+                answer
+            })
+        };
+        // A write the host refuses changes nothing in it.
+        let mut answered = None;
+        if request.method != Method::Get && failed.is_none() {
+            let on_write = self.on_write.lock().unwrap().take();
+            if let Some(on_write) = on_write {
+                answered = on_write(self, &request);
+                *self.on_write.lock().unwrap() = Some(on_write);
+            }
+        }
+        // A key with a `?` or an `=` is matched with the query; any other
         // is the end of the path.
         let written = (request.method != Method::Get)
             .then(|| {
@@ -154,7 +230,7 @@ impl HttpClient for Host {
             .iter()
             .filter(|_| written.is_none())
             .find(|(key, _)| {
-                if key.ends_with('?') {
+                if key.contains(['?', '=']) {
                     request.url.contains(key)
                 } else {
                     path.ends_with(key)
@@ -163,32 +239,20 @@ impl HttpClient for Host {
             .map_or_else(
                 || {
                     if request.method == Method::Get {
-                        "[]".to_owned()
+                        self.empty.to_owned()
                     } else {
                         "{}".to_owned()
                     }
                 },
                 |(_, body)| body.clone(),
             );
-        let body = written.unwrap_or(body);
+        let body = answered.or(written).unwrap_or(body);
         let etag = format!("\"{:x}\"", {
             use std::hash::{Hash as _, Hasher as _};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             body.hash(&mut hasher);
             hasher.finish()
         });
-        let failed = {
-            let mut failing = self.failing.lock().unwrap();
-            let found = failing.iter().position(|f| path.ends_with(f.path));
-            found.map(|i| {
-                failing[i].times -= 1;
-                let answer = (failing[i].status, failing[i].headers.clone());
-                if failing[i].times == 0 {
-                    failing.remove(i);
-                }
-                answer
-            })
-        };
         let not_modified = failed.is_none()
             && request.method == Method::Get
             && request.header_value("If-None-Match") == Some(etag.as_str());
@@ -197,14 +261,17 @@ impl HttpClient for Host {
             url: request.url.clone(),
             not_modified,
         });
-        let response = if let Some((status, headers)) = failed {
+        let response = if let Some((status, headers, body)) = failed {
             if status == 0 {
                 return Box::pin(async { Err("Could not resolve host".to_owned()) });
             }
             Response {
                 status,
                 headers,
-                body: br#"{"message":"Server Error"}"#.to_vec(),
+                body: body.map_or_else(
+                    || br#"{"message":"Server Error"}"#.to_vec(),
+                    String::into_bytes,
+                ),
             }
         } else {
             let mut headers = vec![("ETag".to_owned(), etag)];
@@ -312,42 +379,8 @@ pub(super) fn open_repository<'a>(
     tempfile::TempDir,
     Vec<Seen>,
 ) {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let local = root.join("engine");
-    Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
-    // Code owners have the changed files read with the conversation.
-    std::fs::write(local.join("CODEOWNERS"), "* @linus\n").unwrap();
-    git(&local, &["add", "--all"]);
-    git(&local, &["commit", "-q", "-m", "Start"]);
-    git(&local, &["remote", "add", "origin", remote]);
-    let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
-    if gitlab {
-        ada_on_gitlab(&root, &store);
-    } else {
-        ada(&root, &store);
-    }
-    let (workspace, cx) = setup(cx, Session::default(), None);
-    // As the app sends them: conditionally, through one cache, behind
-    // the gate that holds requests back while the host limits them (by
-    // the clock the test moves).
-    let clock = cx.executor();
-    let client: Arc<dyn HttpClient> = Arc::new(RateGate::with_clock(
-        ConditionalClient::new(host.clone()),
-        move || clock.now(),
-    ));
-    workspace.update(cx, |workspace, cx| {
-        workspace.set_hosted_env(
-            HostedEnv {
-                accounts_path: accounts_path(&root),
-                store,
-                client,
-            },
-            cx,
-        );
-        workspace.open_path(&local, true, cx).unwrap();
-    });
-    settle(cx);
+    let account = if gitlab { ada_on_gitlab } else { ada };
+    let (workspace, cx, dir) = open_repository_as(cx, remote, account, host);
     // The branch badges read the open pull requests as the repository
     // opened.
     let opening = host.take();
@@ -369,6 +402,68 @@ pub(super) fn open_repository<'a>(
         "{opening:?}"
     );
     (workspace, cx, dir, opening)
+}
+
+/// Opens a repository cloned from `remote`, signed in as `account` adds
+/// the account, with `host` answering as the app sends requests, and
+/// waits for what opening it reads. What was asked is left with `host`.
+pub(super) fn open_repository_as<'a>(
+    cx: &'a mut TestAppContext,
+    remote: &str,
+    account: impl FnOnce(&std::path::Path, &Arc<dyn TokenStore>),
+    host: &Arc<Host>,
+) -> (
+    gpui_kit::Entity<crate::workspace::Workspace>,
+    &'a mut gpui_kit::VisualTestContext,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let local = root.join("engine");
+    Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+    // Code owners have the changed files read with the conversation.
+    std::fs::write(local.join("CODEOWNERS"), "* @linus\n").unwrap();
+    git(&local, &["add", "--all"]);
+    git(&local, &["commit", "-q", "-m", "Start"]);
+    git(&local, &["remote", "add", "origin", remote]);
+    // Git reaches a repository beside this one in the remote's place, so
+    // a fetch after something done here stays off the network.
+    let upstream = root.join("upstream.git");
+    std::fs::create_dir(&upstream).unwrap();
+    git(&upstream, &["init", "-q", "--bare", "-b", "main"]);
+    git(
+        &local,
+        &[
+            "config",
+            &format!("url.{}.insteadOf", upstream.display()),
+            remote,
+        ],
+    );
+    git(&local, &["push", "-q", "origin", "main"]);
+    let store: Arc<dyn TokenStore> = Arc::new(MemoryStore::default());
+    account(&root, &store);
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    // As the app sends them: conditionally, through one cache, behind
+    // the gate that holds requests back while the host limits them (by
+    // the clock the test moves).
+    let clock = cx.executor();
+    let client: Arc<dyn HttpClient> = Arc::new(RateGate::with_clock(
+        ConditionalClient::new(host.clone()),
+        move || clock.now(),
+    ));
+    workspace.update(cx, |workspace, cx| {
+        workspace.set_hosted_env(
+            HostedEnv {
+                accounts_path: accounts_path(&root),
+                store,
+                client,
+            },
+            cx,
+        );
+        workspace.open_path(&local, true, cx).unwrap();
+    });
+    settle(cx);
+    (workspace, cx, dir)
 }
 
 /// Runs everything started, drawing the window in between so what the
@@ -488,6 +583,8 @@ fn opening_a_github_pull_request(cx: &mut TestAppContext) {
             "GET /issues/1/comments 304",
             "GET /issues/1/events 304",
             "GET /pulls 304",
+            // The reviews' messages, which show in the conversation.
+            "GET /pulls/1/reviews 304",
         ]
     );
     // The reviewer menu reads who it offers as it opens: the people, the

@@ -388,6 +388,27 @@ pub struct PullInfo {
     pub reviewers: Vec<Reviewer>,
 }
 
+impl PullInfo {
+    /// The fork its branch is in, when the host said which: not for a
+    /// branch of the repository itself, nor for a fork that is gone.
+    #[must_use]
+    pub fn known_fork(&self) -> Option<&str> {
+        self.head_fork
+            .as_deref()
+            .filter(|fork| *fork != bonsai_providers::UNKNOWN_FORK)
+    }
+
+    /// The head as the host writes it: `fork:branch`, or the branch alone
+    /// when it is the repository's own or its fork is gone.
+    #[must_use]
+    pub fn head_label(&self) -> String {
+        match self.known_fork() {
+            Some(fork) => format!("{fork}:{}", self.head),
+            None => self.head.clone(),
+        }
+    }
+}
+
 /// A pull request or an issue, as the list and detail show it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -553,6 +574,9 @@ pub struct HostedView {
     /// The pull request whose failed ask about its merge was asked again
     /// once by itself, as no read of its checks would: until an ask works.
     readiness_retried: Option<u64>,
+    /// A fork's pull request whose Check Out (or, when set, Check Out in
+    /// Worktree) waits on the host saying where the fork is.
+    check_out_waiting: Option<(u64, bool)>,
     /// The pull request whose failed checks are being started again.
     rerunning: Option<u64>,
     /// The pull request whose failed checks were started again and
@@ -898,6 +922,7 @@ impl HostedView {
             readiness: std::collections::HashMap::new(),
             readiness_refresh: None,
             readiness_retried: None,
+            check_out_waiting: None,
             sign_in_expired: false,
             list_stale: None,
             list_watch: watch::Watch::default(),
