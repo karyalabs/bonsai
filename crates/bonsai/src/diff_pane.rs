@@ -409,6 +409,11 @@ pub struct DiffPane {
     converted: Vec<(PathBuf, String)>,
     /// Shows converted files as stored instead.
     show_raw: bool,
+    /// A binary file Bonsai could show as text with a tool from macOS,
+    /// with the kind it is.
+    readable: Option<(SharedString, &'static bonsai_git::ReadableKind)>,
+    /// Why showing it as text failed.
+    readable_error: Option<SharedString>,
     /// Shows the words that changed, in flowing lines, instead of the
     /// line diff: for prose, whose re-wrapped paragraphs otherwise show
     /// every line removed and added again.
@@ -619,6 +624,8 @@ impl DiffPane {
             show_ending_lines: false,
             converted: Vec::new(),
             show_raw: false,
+            readable: None,
+            readable_error: None,
             show_words: false,
             words: None,
             submodule: None,
@@ -1307,10 +1314,28 @@ impl DiffPane {
                                         .map(|path| (path.clone(), "an unknown driver".to_owned()))
                                         .collect()
                                 });
+                        // A binary Mac file, when none is converted yet.
+                        let readable = if converted.is_empty() {
+                            files.iter().find_map(|file| {
+                                let path = PathBuf::from(file.path().as_ref());
+                                let kind = bonsai_git::readable_kind_for(&path)?;
+                                (file.is_binary() && bonsai_git::tool_available(kind.tool)).then(
+                                    || {
+                                        let name = path.file_name().map_or_else(
+                                            || path.display().to_string(),
+                                            |name| name.to_string_lossy().into_owned(),
+                                        );
+                                        (SharedString::from(name), kind)
+                                    },
+                                )
+                            })
+                        } else {
+                            None
+                        };
                         (
                             files,
                             patch,
-                            (preview, submodule, lfs, hunks, moved, converted),
+                            (preview, submodule, lfs, hunks, moved, (converted, readable)),
                         )
                     })
                 })
@@ -1335,14 +1360,21 @@ impl DiffPane {
                 this.mode_change = None;
                 this.endings_only = None;
                 this.converted = Vec::new();
+                this.readable = None;
+                this.readable_error = None;
                 this.status = match result {
                     Ok(Ok((files, _, _))) if files.is_empty() => {
                         this.state
                             .update(cx, |state, cx| state.set_files(Vec::new(), cx));
                         PaneStatus::Empty
                     }
-                    Ok(Ok((files, patch, (preview, submodule, lfs, hunks, moved, converted)))) => {
+                    Ok(Ok((
+                        files,
+                        patch,
+                        (preview, submodule, lfs, hunks, moved, (converted, readable)),
+                    ))) => {
                         this.converted = converted;
+                        this.readable = readable;
                         this.hunks = hunks;
                         this.moved = Arc::new(moved);
                         this.patch = Some(patch);
@@ -2001,6 +2033,33 @@ impl DiffPane {
     pub fn set_show_raw(&mut self, raw: bool, cx: &mut Context<Self>) {
         self.show_raw = raw;
         self.load(false, cx);
+        cx.notify();
+    }
+
+    /// Shows files of `kind` as text from now on, in this clone.
+    pub fn show_readable(
+        &mut self,
+        kind: &'static bonsai_git::ReadableKind,
+        cx: &mut Context<Self>,
+    ) {
+        let repository = self.model.read(cx).repository().clone();
+        let back = self.readable.take();
+        let task = cx.background_spawn(async move { repository.set_readable_diff(kind.id, true) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.load(false, cx),
+                    // Offered again, saying why it didn't work.
+                    Err(error) => {
+                        this.readable = back;
+                        this.readable_error = Some(error.to_string().into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -4679,6 +4738,46 @@ impl Render for DiffPane {
                                     .label(if self.find_copies && self.copies_apply() { "Find All" } else { "Find Renames" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.find_all_renames(cx);
+                                    })),
+                            ),
+                    )
+                },
+            )
+            .when_some(
+                self.readable
+                    .clone()
+                    .filter(|_| matches!(self.status, PaneStatus::Ready)),
+                |this, (name, kind)| {
+                    let error = self.readable_error.clone();
+                    this.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_sm()
+                            .text_color(c.muted_foreground)
+                            .child(
+                                lucide(LucideIcon::FileText)
+                                    .size(px(14.))
+                                    .flex_none()
+                                    .text_color(c.muted_foreground),
+                            )
+                            .child(div().flex_1().min_w_0().child(match error {
+                                Some(error) => format!("Couldn't show {name} as text: {error}"),
+                                None => format!(
+                                    "{name} is binary. Bonsai can show it as text with {}, which comes with macOS, for this copy of the repository.",
+                                    kind.tool
+                                ),
+                            }))
+                            .child(
+                                Button::new("diff.readable")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .label("Show as Text")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.show_readable(kind, cx);
                                     })),
                             ),
                     )

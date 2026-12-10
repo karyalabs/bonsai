@@ -557,6 +557,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.lost-files",
         "repository.local-history",
         "repository.learn-resolutions",
+        "repository.readable-diffs",
         "repository.branch-versions",
         "repository.optimize",
         "repository.check",
@@ -8080,4 +8081,49 @@ fn learns_resolutions_from_past_merges_and_turns_rerere_on(cx: &mut TestAppConte
         workspace.active_model().cloned().unwrap()
     });
     assert!(model.read_with(cx, |model, _| model.repository().rerere_enabled()));
+}
+
+#[gpui_kit::test]
+fn turns_on_readable_diffs_for_property_lists(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    std::fs::write(root.join("Info.plist"), b"bplist00\x00\x01").unwrap();
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::ReadableDiffs);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.readable_diffs_dialog().cloned().unwrap()
+    });
+    dialog.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.states().len(), bonsai_git::READABLE_KINDS.len());
+        assert!(dialog.states().iter().all(|state| !state.on));
+    });
+    dialog.update(cx, |dialog, cx| dialog.set("plist", true, cx));
+    cx.run_until_parked();
+    dialog.read_with(cx, |dialog, _| {
+        assert!(
+            dialog
+                .states()
+                .iter()
+                .any(|state| state.kind.id == "plist" && state.on)
+        );
+    });
+    let model = workspace.read_with(cx, |workspace, _| {
+        workspace.active_model().cloned().unwrap()
+    });
+    let converters = model.read_with(cx, |model, _| {
+        model
+            .repository()
+            .text_converters(&["Info.plist".into()])
+            .unwrap()
+    });
+    assert_eq!(
+        converters,
+        vec![("Info.plist".into(), "bonsai-plist".to_owned())]
+    );
 }
