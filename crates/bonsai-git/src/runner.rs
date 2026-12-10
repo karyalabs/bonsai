@@ -121,6 +121,12 @@ fn shell_quote(word: &str) -> String {
 pub struct CancelToken(Arc<AtomicBool>);
 
 impl CancelToken {
+    /// Whether `other` is this token or a clone of it.
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()

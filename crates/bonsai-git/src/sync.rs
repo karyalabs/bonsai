@@ -444,6 +444,26 @@ impl Repository {
                 args.push("--".into());
                 args.push(remote.into());
             }
+            None if prune => {
+                // A bundle remote among them mustn't be pruned: fetch the
+                // others together, pruning, then each bundle on its own.
+                let (bundles, others) = self.fetch_all_remotes_split();
+                if !bundles.is_empty() {
+                    if !others.is_empty() {
+                        let mut together = args.clone();
+                        together.push("--multiple".into());
+                        together.push("--".into());
+                        together.extend(others.iter().map(OsString::from));
+                        self.network(together, progress.clone(), cancel.clone())?;
+                    }
+                    for bundle in &bundles {
+                        self.fetch(Some(bundle), true, progress.clone(), cancel.clone())?;
+                    }
+                    self.refresh_remote_heads(None, cancel);
+                    return Ok(());
+                }
+                args.push("--all".into());
+            }
             None => args.push("--all".into()),
         }
         self.network(args, progress, cancel.clone())?;
@@ -451,6 +471,41 @@ impl Repository {
             self.refresh_remote_heads(remote, cancel);
         }
         Ok(())
+    }
+
+    /// The remotes `git fetch --all` would fetch (not `skipFetchAll`),
+    /// split into bundle remotes and the rest.
+    fn fetch_all_remotes_split(&self) -> (Vec<String>, Vec<String>) {
+        let git = self.git();
+        let read = |args: &[&str]| {
+            git.run_unchecked(&git.command(args.iter().copied()).cwd(self.root()))
+                .map_or_default(|output| output.stdout_lossy())
+        };
+        let flagged = |key: &str| -> Vec<String> {
+            let pattern = format!("^remote\\..*\\.{key}$");
+            read(&["config", "--bool", "--get-regexp", &pattern])
+                .lines()
+                .filter_map(|line| {
+                    let (name, value) = line.rsplit_once(' ')?;
+                    let remote = name.strip_prefix("remote.")?.rsplit_once('.')?.0;
+                    (value == "true").then(|| remote.to_owned())
+                })
+                .collect()
+        };
+        let bundles = flagged("bonsaibundle");
+        let skipped = flagged("skipfetchall");
+        let mut split = (Vec::new(), Vec::new());
+        for remote in read(&["remote"]).lines().filter(|r| !r.is_empty()) {
+            if skipped.iter().any(|s| s == remote) {
+                continue;
+            }
+            if bundles.iter().any(|b| b == remote) {
+                split.0.push(remote.to_owned());
+            } else {
+                split.1.push(remote.to_owned());
+            }
+        }
+        split
     }
 
     /// Fetches one branch of a remote into its remote-tracking branch,
