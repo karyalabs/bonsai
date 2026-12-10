@@ -234,12 +234,56 @@ fn set_aside_dir(media: &Path) -> PathBuf {
     media.parent().unwrap_or(media).join(SET_ASIDE)
 }
 
-/// Moves files set aside back where Git LFS looks for them.
+/// Held while files are set aside, so that no other window or process
+/// puts them back mid-prune. The system lets go of it if Bonsai quits.
+struct SetAsideLock(#[allow(dead_code)] std::fs::File);
+
+impl SetAsideLock {
+    /// `None` while someone else holds it.
+    fn try_take(media: &Path) -> Result<Option<Self>> {
+        let path = media
+            .parent()
+            .unwrap_or(media)
+            .join(format!("{SET_ASIDE}.lock"));
+        let io = |source| Error::Io {
+            path: path.clone(),
+            source,
+        };
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(source)) => Err(io(source)),
+        }
+    }
+}
+
+/// Puts files set aside back when dropped, also on an early return.
+struct SetAside<'a> {
+    media: &'a Path,
+    _lock: SetAsideLock,
+}
+
+impl Drop for SetAside<'_> {
+    fn drop(&mut self) {
+        let _ = restore_set_aside(self.media);
+    }
+}
+
+/// Moves files set aside back where Git LFS looks for them. Call only
+/// while holding the lock. Carries on past a file it can't move, and
+/// says what went wrong first.
 fn restore_set_aside(media: &Path) -> Result<()> {
     let aside = set_aside_dir(media);
     let Ok(entries) = std::fs::read_dir(&aside) else {
         return Ok(());
     };
+    let mut first_error = None;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(oid) = name.to_str().filter(|oid| oid.len() == 64) else {
@@ -247,19 +291,40 @@ fn restore_set_aside(media: &Path) -> Result<()> {
         };
         let dir = media.join(&oid[..2]).join(&oid[2..4]);
         let target = dir.join(oid);
-        let io = |source| Error::Io {
-            path: target.clone(),
-            source,
+        let same = match (std::fs::metadata(&target), entry.metadata()) {
+            (Ok(target), Ok(kept)) => target.len() == kept.len(),
+            _ => false,
         };
-        if target.exists() {
-            std::fs::remove_file(entry.path()).map_err(io)?;
+        let moved = if same {
+            std::fs::remove_file(entry.path())
         } else {
-            std::fs::create_dir_all(&dir).map_err(io)?;
-            std::fs::rename(entry.path(), &target).map_err(io)?;
+            std::fs::create_dir_all(&dir).and_then(|()| std::fs::rename(entry.path(), &target))
+        };
+        if let Err(source) = moved {
+            first_error.get_or_insert(Error::Io {
+                path: target,
+                source,
+            });
         }
     }
     let _ = std::fs::remove_dir(&aside);
-    Ok(())
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Puts back files a run that stopped half way left aside, unless a run
+/// is under way.
+fn restore_leftovers(media: &Path) -> Result<()> {
+    if !set_aside_dir(media).exists() {
+        return Ok(());
+    }
+    match SetAsideLock::try_take(media)? {
+        Some(_lock) => restore_set_aside(media),
+        None => Ok(()),
+    }
+}
+
+fn object_path(media: &Path, oid: &str) -> PathBuf {
+    media.join(&oid[..2]).join(&oid[2..4]).join(oid)
 }
 
 /// How many files a folder holds, at any depth, and their total size.
@@ -647,8 +712,7 @@ impl Repository {
         let Some(media) = self.lfs_media_dir()? else {
             return Ok(None);
         };
-        // Files a run that stopped half way left aside go back first.
-        restore_set_aside(&media)?;
+        restore_leftovers(&media)?;
         let (files, bytes) = dir_size(&media);
         if files == 0 {
             return Ok(None);
@@ -659,19 +723,31 @@ impl Repository {
         } else {
             // Only this computer: no asking the server, even when
             // lfs.pruneVerifyRemoteAlways is set.
-            let dry = self.with_reflog_files_aside(&media, || {
-                let mut command = self
-                    .git()
-                    .command(["lfs", "prune", "--dry-run", "--no-verify-remote"])
-                    .env("LC_ALL", "C")
-                    .env("LANGUAGE", "C")
-                    .cwd(self.root());
-                if let Some(cancel) = cancel.clone() {
-                    command = command.cancel(cancel);
-                }
-                self.git().run(&command)
-            })?;
-            parse_prune_dry_run(&dry.stdout_lossy())
+            let mut command = self
+                .git()
+                .command(["lfs", "prune", "--dry-run", "--no-verify-remote"])
+                .env("LC_ALL", "C")
+                .env("LANGUAGE", "C")
+                .cwd(self.root());
+            if let Some(cancel) = cancel.clone() {
+                command = command.cancel(cancel);
+            }
+            let dry = self.git().run(&command)?;
+            let (count, size) = parse_prune_dry_run(&dry.stdout_lossy());
+            // Git LFS counts files only reflogs reach, which a prune keeps.
+            let (kept, kept_bytes) = self
+                .reflog_only_lfs_oids(cancel)?
+                .iter()
+                .filter_map(|oid| std::fs::metadata(object_path(&media, oid)).ok())
+                .fold((0, 0), |(n, bytes), meta| (n + 1, bytes + meta.len()));
+            (
+                count.saturating_sub(kept),
+                if count > kept {
+                    size.saturating_sub(kept_bytes)
+                } else {
+                    0
+                },
+            )
         };
         Ok(Some(LfsStorage {
             files,
@@ -696,85 +772,122 @@ impl Repository {
             .filter(|dir| !dir.as_os_str().is_empty()))
     }
 
-    /// The LFS files that commits only reflogs reach use, and no branch,
-    /// tag or remote-tracking ref does (more, at worst, never fewer).
-    fn reflog_only_lfs_oids(&self) -> Result<Vec<String>> {
-        let objects = self.lfs_git([
+    /// The LFS files that commits Git LFS doesn't keep files for, but
+    /// Bonsai's undo can bring back, use: commits only reflogs, a detached
+    /// HEAD or Bonsai's own backups reach, and no branch, tag or
+    /// remote-tracking ref does. Lists more, at worst, never fewer, and
+    /// fails rather than return a short list.
+    fn reflog_only_lfs_oids(&self, cancel: Option<crate::CancelToken>) -> Result<Vec<String>> {
+        let run = |args: &[&str], stdin: Option<Vec<u8>>| {
+            // A partial clone mustn't download what it left on the server.
+            let mut command = self
+                .git()
+                .command(args.iter().copied())
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .cwd(self.root());
+            if let Some(stdin) = stdin {
+                command = command.stdin(stdin);
+            }
+            if let Some(cancel) = cancel.clone() {
+                command = command.cancel(cancel);
+            }
+            self.git().run(&command).map(|output| output.stdout)
+        };
+        let mut args = vec![
             "rev-list",
             "--objects",
             "--no-object-names",
+            "--missing=allow-any",
+            "--filter=blob:limit=1025",
             "--reflog",
-            "--not",
-            "--exclude=refs/bonsai/*",
-            "--all",
-        ])?;
-        let objects = objects.stdout_lossy();
-        if objects.trim().is_empty() {
+            "--glob=refs/bonsai/*",
+        ];
+        // Not on a branch yet, there's no HEAD to start from.
+        if run(&["rev-parse", "-q", "--verify", "HEAD^{commit}"], None).is_ok() {
+            args.push("HEAD");
+        }
+        args.extend(["--not", "--branches", "--tags", "--remotes"]);
+        let objects = run(&args, None)?;
+        if objects.trim_ascii().is_empty() {
             return Ok(Vec::new());
         }
-        let check = self.git().run(
-            &self
-                .git()
-                .command([
-                    "cat-file",
-                    "--batch-check=%(objectname) %(objecttype) %(objectsize)",
-                ])
-                .cwd(self.root())
-                .stdin(objects.into_bytes()),
+        let check = run(
+            &[
+                "cat-file",
+                "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+            ],
+            Some(objects),
         )?;
-        let check = check.stdout_lossy();
         // Pointers are small blobs: read only those.
-        let small: Vec<&str> = check
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.split(' ');
-                let (oid, kind, size) = (parts.next()?, parts.next()?, parts.next()?);
-                (kind == "blob" && size.parse::<u64>().ok()? <= 1024).then_some(oid)
-            })
-            .collect();
-        let mut oids: Vec<String> = self
-            .blobs_lfs_pointers(&small)
-            .into_iter()
-            .filter_map(|blob| blob?.1)
-            .map(|pointer| pointer.oid)
-            .filter(|oid| oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit()))
-            .collect();
+        let mut small = String::new();
+        for line in String::from_utf8_lossy(&check).lines() {
+            let mut parts = line.split(' ');
+            if let (Some(oid), Some("blob"), Some(size)) =
+                (parts.next(), parts.next(), parts.next())
+                && size.parse::<u64>().is_ok_and(|size| size <= 1024)
+            {
+                let _ = writeln!(small, "{oid}");
+            }
+        }
+        if small.is_empty() {
+            return Ok(Vec::new());
+        }
+        let blobs = run(&["cat-file", "--batch"], Some(small.into_bytes()))?;
+        let mut oids = Vec::new();
+        let mut rest = blobs.as_slice();
+        while let Some(end) = rest.iter().position(|&b| b == b'\n') {
+            let header = String::from_utf8_lossy(&rest[..end]).into_owned();
+            let size = header
+                .split(' ')
+                .nth(2)
+                .and_then(|s| s.parse::<usize>().ok());
+            let Some(size) = size else {
+                // `<oid> missing`: no body follows.
+                rest = &rest[end + 1..];
+                continue;
+            };
+            let body = rest.get(end + 1..end + 1 + size).unwrap_or_default();
+            rest = rest.get(end + 2 + size..).unwrap_or_default();
+            if let Some(pointer) = parse_lfs_pointer(&String::from_utf8_lossy(body))
+                && pointer.oid.len() == 64
+                && pointer.oid.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                oids.push(pointer.oid);
+            }
+        }
         oids.sort_unstable();
         oids.dedup();
         Ok(oids)
     }
 
-    /// Runs `work` with the files only reflogs reach moved out of Git LFS's
-    /// sight, then puts them back, whatever `work` returned.
-    fn with_reflog_files_aside<T>(
+    /// Moves the files only reflogs reach out of Git LFS's sight until the
+    /// returned guard drops. Refuses while another run holds them.
+    fn set_reflog_files_aside<'a>(
         &self,
-        media: &Path,
-        work: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        restore_set_aside(media)?;
-        let oids = self.reflog_only_lfs_oids()?;
-        let aside = set_aside_dir(media);
-        let moved = (|| -> std::io::Result<()> {
-            for oid in &oids {
-                let path = media.join(&oid[..2]).join(&oid[2..4]).join(oid);
-                if path.is_file() {
-                    std::fs::create_dir_all(&aside)?;
-                    std::fs::rename(&path, aside.join(oid))?;
-                }
-            }
-            Ok(())
-        })();
-        let result = match moved {
-            Ok(()) => work(),
-            Err(source) => Err(Error::Io {
-                path: aside.clone(),
-                source,
-            }),
+        media: &'a Path,
+        cancel: Option<crate::CancelToken>,
+    ) -> Result<SetAside<'a>> {
+        let Some(lock) = SetAsideLock::try_take(media)? else {
+            return Err(Error::Refused(
+                "Another Bonsai window is freeing Git LFS space in this repository.".into(),
+            ));
         };
-        let restored = restore_set_aside(media);
-        let value = result?;
-        restored?;
-        Ok(value)
+        restore_set_aside(media)?;
+        let oids = self.reflog_only_lfs_oids(cancel)?;
+        let guard = SetAside { media, _lock: lock };
+        let aside = set_aside_dir(media);
+        for oid in &oids {
+            let path = object_path(media, oid);
+            if path.is_file() {
+                let io = |source| Error::Io {
+                    path: aside.clone(),
+                    source,
+                };
+                std::fs::create_dir_all(&aside).map_err(io)?;
+                std::fs::rename(&path, aside.join(oid)).map_err(io)?;
+            }
+        }
+        Ok(guard)
     }
 
     fn lfs_config(&self, key: &str) -> Result<Option<String>> {
@@ -826,15 +939,17 @@ impl Repository {
         let Some(media) = self.lfs_media_dir()? else {
             return Ok(());
         };
-        self.with_reflog_files_aside(&media, || {
-            self.network(
-                ["lfs", "prune", "--verify-remote"]
-                    .map(std::ffi::OsString::from)
-                    .to_vec(),
-                None,
-                cancel,
-            )
-        })
+        let aside = self.set_reflog_files_aside(&media, cancel.clone())?;
+        let pruned = self.network(
+            ["lfs", "prune", "--verify-remote"]
+                .map(std::ffi::OsString::from)
+                .to_vec(),
+            None,
+            cancel,
+        );
+        drop(aside);
+        // Put back files a failed restore left aside, and say so.
+        pruned.and_then(|()| restore_leftovers(&media))
     }
 
     /// Downloads the LFS files the checked-out commit needs.

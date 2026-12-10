@@ -246,6 +246,19 @@ fn frees_room_taken_by_old_pushed_lfs_files() {
     let storage = repository.lfs_storage(None).unwrap().unwrap();
     assert_eq!((storage.files, storage.prunable), (5, 0));
     assert!(!root.join(".git/lfs/bonsai-kept").exists());
+    // A file a run that stopped half way left aside goes back.
+    let listed = run(&root, &["lfs", "ls-files", "--long"]);
+    let oid = listed.split_whitespace().next().unwrap().to_owned();
+    let object = root
+        .join(".git/lfs/objects")
+        .join(&oid[..2])
+        .join(&oid[2..4])
+        .join(&oid);
+    std::fs::create_dir_all(root.join(".git/lfs/bonsai-kept")).unwrap();
+    std::fs::rename(&object, root.join(".git/lfs/bonsai-kept").join(&oid)).unwrap();
+    let storage = repository.lfs_storage(None).unwrap().unwrap();
+    assert_eq!(storage.files, 5);
+    assert!(object.is_file());
     // The pushed versions can still be had again.
     run(&root, &["lfs", "fetch", "origin", "HEAD~3"]);
 
