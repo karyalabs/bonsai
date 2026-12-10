@@ -2,7 +2,7 @@
 //! branch's commits, read with `git range-diff` (CONTEXT.md: Branch
 //! version).
 
-use crate::{Oid, Repository, Result};
+use crate::{Error, Oid, Repository, Result};
 
 /// How a commit in one version matches the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +179,154 @@ impl Repository {
         Ok(versions)
     }
 
+    /// Earlier versions of a remote branch such as `origin/feature`,
+    /// newest first: where it was when you last looked (see
+    /// [`Self::mark_looked`]), then where each fetch or push moved it from.
+    ///
+    /// # Errors
+    /// When Git can't read the remote branch.
+    pub fn remote_branch_versions(&self, remote_branch: &str) -> Result<Vec<BranchVersion>> {
+        let full = format!("refs/remotes/{remote_branch}");
+        let tip = self.resolve_commit(&full)?;
+        let mut versions: Vec<BranchVersion> = Vec::new();
+        if let Some((oid, time)) = self.last_looked(remote_branch)
+            && oid != tip
+            // Git may have cleaned it up since.
+            && self.resolve_commit(oid.as_str()).is_ok()
+        {
+            versions.push(BranchVersion {
+                oid,
+                label: "When you last looked".to_owned(),
+                time: Some(time),
+            });
+        }
+        for (old, time, message) in self.ref_moves(&full)? {
+            if old == tip || versions.iter().any(|v| v.oid == old) {
+                continue;
+            }
+            let label = if message.starts_with("update by push") {
+                "Before your push".to_owned()
+            } else if message.starts_with("fetch") || message.starts_with("pull") {
+                "Before the fetch".to_owned()
+            } else {
+                before(&message)
+            };
+            versions.push(BranchVersion {
+                oid: old,
+                label,
+                time: Some(time),
+            });
+        }
+        Ok(versions)
+    }
+
+    /// Remembers `tip` as the version of a remote branch such as
+    /// `origin/feature` you last looked at.
+    ///
+    /// # Errors
+    /// When the note can't be written.
+    pub fn mark_looked(&self, remote_branch: &str, tip: &Oid) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let path = self.common_dir().join(LOOKED);
+        let mut lines: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| looked_line(line).is_none_or(|(_, _, name)| name != remote_branch))
+            .map(str::to_owned)
+            .collect();
+        lines.push(format!("{} {now} {remote_branch}", tip.as_str()));
+        let io = |source| Error::Io {
+            path: path.clone(),
+            source,
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(io)?;
+        }
+        let temporary = path.with_extension("new");
+        std::fs::write(&temporary, lines.join("\n") + "\n").map_err(io)?;
+        std::fs::rename(&temporary, &path).map_err(io)
+    }
+
+    /// Where a remote branch was when you last looked, and when.
+    #[must_use]
+    pub fn last_looked(&self, remote_branch: &str) -> Option<(Oid, i64)> {
+        let text = std::fs::read_to_string(self.common_dir().join(LOOKED)).ok()?;
+        text.lines()
+            .filter_map(looked_line)
+            .find(|(_, _, name)| *name == remote_branch)
+            .map(|(oid, time, _)| (Oid::new(oid), time))
+    }
+
+    /// Each tip `full_ref`'s reflog says it moved away from, with when
+    /// and the reflog message, newest first.
+    fn ref_moves(&self, full_ref: &str) -> Result<Vec<(Oid, i64, String)>> {
+        // The reflog file has each entry's old tip too, so the first fetch
+        // after a clone (which writes no entry) still counts.
+        if let Ok(text) = std::fs::read_to_string(self.common_dir().join("logs").join(full_ref)) {
+            let mut moves: Vec<(Oid, i64, String)> = text
+                .lines()
+                .filter_map(|line| {
+                    let (head, message) = line.split_once('\t').unwrap_or((line, ""));
+                    let mut words = head.split(' ');
+                    let old = words.next()?;
+                    let new = words.next()?;
+                    // `<name> <email> <time> <zone>`: the time is second last.
+                    let mut tail = head.rsplit(' ');
+                    tail.next();
+                    let time = tail.next()?.parse().ok()?;
+                    (old != new && old.bytes().any(|b| b != b'0'))
+                        .then(|| (Oid::new(old), time, message.to_owned()))
+                })
+                .collect();
+            moves.reverse();
+            moves.truncate(50);
+            return Ok(moves);
+        }
+        let output = self.git().run_unchecked(
+            &self
+                .git()
+                .command([
+                    "log",
+                    "-g",
+                    REFLOG_DEPTH,
+                    "--date=unix",
+                    "--format=%H%x1f%gd%x1f%gs",
+                    full_ref,
+                    "--",
+                ])
+                .cwd(self.root()),
+        )?;
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
+        let text = output.stdout_lossy();
+        let entries: Vec<(Oid, i64, &str)> = text
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.splitn(3, '\u{1f}');
+                let oid = Oid::new(fields.next()?);
+                let time = fields
+                    .next()?
+                    .rsplit_once("@{")
+                    .and_then(|(_, t)| t.trim_end_matches('}').parse().ok())
+                    .unwrap_or(0);
+                Some((oid, time, fields.next().unwrap_or_default()))
+            })
+            .collect();
+        // Each entry moved the ref from the next (older) entry's tip.
+        Ok(entries
+            .windows(2)
+            .filter_map(|pair| {
+                let [(new, time, message), (old, ..)] = pair else {
+                    return None;
+                };
+                (old != new).then(|| (old.clone(), *time, (*message).to_owned()))
+            })
+            .collect())
+    }
+
     /// How the commits of `new` differ from those of `old`, each version
     /// counted from where it left `onto` (such as `main`). Without `onto`,
     /// or when it is one of the two, both start where they split.
@@ -257,6 +405,17 @@ impl Repository {
         let oid = output.stdout_lossy().trim().to_owned();
         Ok((output.status.success() && !oid.is_empty()).then_some(oid))
     }
+}
+
+/// Where Bonsai keeps the remote branch tips you last looked at, in the
+/// Git folder (not as refs, which a mirror push would send).
+const LOOKED: &str = "bonsai/last-looked";
+
+/// `<oid> <time> <remote branch>`.
+fn looked_line(line: &str) -> Option<(&str, i64, &str)> {
+    let (oid, rest) = line.split_once(' ')?;
+    let (time, name) = rest.split_once(' ')?;
+    Some((oid, time.parse().ok()?, name))
 }
 
 /// What a version was before, from the reflog message that moved the

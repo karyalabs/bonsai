@@ -287,6 +287,9 @@ pub enum RefsEvent {
     CreateRelease(String),
     /// Show this pull request in Pull Requests.
     ShowPullRequest(u64),
+    /// Review what changed on this remote branch (such as
+    /// `origin/feature`) since you last looked.
+    ReviewSinceLastLook(String),
     /// Show where this ref (a full ref name) has been, in the Reflog.
     ShowReflog(String),
     /// Push this new branch and open New Pull Request for it, titled
@@ -4016,6 +4019,19 @@ impl RefsPanel {
             .collect();
         if branch != "HEAD" {
             items.push(Self::reflog_item(format!("refs/remotes/{full}"), cx));
+            let review = full.clone();
+            let weak = this.clone();
+            items.push(
+                MenuItem::new("refs.remote.since-last-look", "Review Since Last Look…")
+                    .icon(LucideIcon::GitCompareArrows)
+                    .description("What's new or rewritten since you last looked")
+                    .on_click(move |_, _, cx| {
+                        let this = weak.clone();
+                        let _ = this.update(cx, |_, cx| {
+                            cx.emit(RefsEvent::ReviewSinceLastLook(review.clone()));
+                        });
+                    }),
+            );
         }
         if let Some(snapshot) = self.snapshot(cx) {
             items.push(self.hide_item(format!("refs/remotes/{full}"), snapshot));
