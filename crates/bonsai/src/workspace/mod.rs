@@ -4541,37 +4541,57 @@ impl Workspace {
     }
 
     /// The Git folders of the open repositories, where lock files may be
-    /// removed: each one's own, and for a linked worktree the main one's.
+    /// removed: each one's own, and for a linked worktree the shared one.
     fn git_dirs(&self, cx: &gpui_kit::App) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         for tab in &self.tabs {
-            let git_dir = tab.model.read(cx).repository().git_dir().to_path_buf();
-            if let Some(common) = git_dir
-                .parent()
-                .filter(|parent| parent.ends_with("worktrees"))
-                .and_then(Path::parent)
-            {
-                dirs.push(common.to_path_buf());
-            }
-            dirs.push(git_dir);
+            let repository = tab.model.read(cx).repository();
+            dirs.push(repository.git_dir().to_path_buf());
+            dirs.push(repository.common_dir());
         }
         dirs
     }
 
+    /// The open repository a lock file belongs to.
+    fn lock_owner(&self, lock: &Path, cx: &gpui_kit::App) -> Option<Entity<RepositoryModel>> {
+        self.tabs.iter().map(|tab| tab.model.clone()).find(|model| {
+            let repository = model.read(cx).repository();
+            lock.starts_with(repository.git_dir()) || lock.starts_with(repository.common_dir())
+        })
+    }
+
     /// Removes a lock file a stopped Git left (checking first that nothing
     /// is using it), then reads that repository again. `anyway` goes ahead
-    /// although a Git is running somewhere.
+    /// although Bonsai couldn't rule out a Git working there.
     fn remove_lock(&mut self, lock: PathBuf, anyway: bool, cx: &mut Context<Self>) {
+        let Some(owner) = self.lock_owner(&lock, cx) else {
+            self.message = Some("That repository isn't open any more.".into());
+            cx.notify();
+            return;
+        };
+        // Bonsai's own Git may hold it: let that finish first.
+        if let Some(running) = owner.read(cx).running() {
+            self.message = Some(
+                format!("Bonsai is still working in this repository ({running}). Try again when it's done.")
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let repository = owner.read(cx).repository();
         let dirs = self.git_dirs(cx);
+        let mut folders = vec![repository.git_dir().to_path_buf(), repository.common_dir()];
+        folders.extend(repository.work_dir().map(Path::to_path_buf));
         let removing = lock.clone();
         let task = cx.background_spawn(async move {
             let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-            bonsai_git::remove_stale_lock(&removing, &dirs, anyway)
+            let folders: Vec<&Path> = folders.iter().map(PathBuf::as_path).collect();
+            bonsai_git::remove_stale_lock(&removing, &dirs, &folders, anyway)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.lock_removed(lock, result, cx);
+                this.lock_removed(lock, owner, result, cx);
             });
         })
         .detach();
@@ -4580,6 +4600,7 @@ impl Workspace {
     fn lock_removed(
         &mut self,
         lock: PathBuf,
+        owner: Entity<RepositoryModel>,
         result: bonsai_git::Result<bonsai_git::LockCheck>,
         cx: &mut Context<Self>,
     ) {
@@ -4588,8 +4609,12 @@ impl Workspace {
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
         match result {
             Ok(bonsai_git::LockCheck::Free) => {
-                self.message = None;
+                let shown = lock.display().to_string();
+                if self.message.as_ref().is_some_and(|m| m.contains(&shown)) {
+                    self.message = None;
+                }
                 self.toasts.update(cx, |toasts, cx| {
+                    toasts.dismiss(&SharedString::from("workspace.lock"), cx);
                     toasts.push(
                         "workspace.done",
                         Notice::new(format!("Removed {name}"))
@@ -4598,35 +4623,34 @@ impl Workspace {
                         cx,
                     );
                 });
-                // The repository the lock belonged to, which may not be the
-                // one in front.
-                for tab in &self.tabs {
-                    let git_dir = tab.model.read(cx).repository().git_dir().to_path_buf();
-                    if lock.starts_with(&git_dir)
-                        || git_dir
-                            .parent()
-                            .and_then(Path::parent)
-                            .is_some_and(|common| lock.starts_with(common))
-                    {
-                        tab.model.update(cx, RepositoryModel::refresh);
-                    }
-                }
+                owner.update(cx, RepositoryModel::refresh);
             }
-            Ok(bonsai_git::LockCheck::GitRunning) => {
+            Ok(check) => {
+                let description = if check == bonsai_git::LockCheck::GitRunning {
+                    format!(
+                        "Git is working in this repository, maybe a commit waiting for its editor. Remove {name} only if you know nothing there is busy."
+                    )
+                } else {
+                    format!(
+                        "Bonsai couldn't check whether anything is using {name}. Remove it only if no commit, editor or other Git app is busy in this repository."
+                    )
+                };
                 let this = cx.entity().downgrade();
                 self.toasts.update(cx, |toasts, cx| {
                     toasts.push(
-                        "workspace.message",
-                        Notice::new("Git is running somewhere")
-                            .description(format!(
-                                "It may be a commit waiting for its editor in this repository, or Git working on another one. Remove {name} only if nothing is busy here."
-                            ))
-                            .persistent()
-                            .cancel("Keep It")
-                            .action("Remove Anyway", move |_, cx| {
-                                let lock = lock.clone();
-                                let _ = this.update(cx, |this, cx| this.remove_lock(lock, true, cx));
-                            }),
+                        "workspace.lock",
+                        Notice::new(if check == bonsai_git::LockCheck::GitRunning {
+                            "Git is running in this repository"
+                        } else {
+                            "Is anything using the lock file?"
+                        })
+                        .description(description)
+                        .persistent()
+                        .cancel("Keep It")
+                        .action("Remove Anyway", move |_, cx| {
+                            let lock = lock.clone();
+                            let _ = this.update(cx, |this, cx| this.remove_lock(lock, true, cx));
+                        }),
                         cx,
                     );
                 });
