@@ -121,6 +121,16 @@ pub enum RefDialog {
         oid: Oid,
         message: String,
     },
+    /// Push a stash to a remote, for another computer to get.
+    SendStash {
+        remote: String,
+        oid: Oid,
+        message: String,
+    },
+    /// Delete the stashes you sent to a remote.
+    RemoveSentStashes {
+        remote: String,
+    },
     /// A new message for a stash.
     RenameStash {
         index: usize,
@@ -1806,7 +1816,7 @@ impl RefsPanel {
         };
         let (apply, pop, view) = (stash.clone(), stash.clone(), stash.clone());
         let staged = stash.clone();
-        vec![
+        let mut items = vec![
             item("refs.stash.apply", "Apply", LucideIcon::ArchiveArrowUp).on_click(with(
                 &this,
                 move |view, _, cx| {
@@ -1851,6 +1861,9 @@ impl RefsPanel {
                     message: stash.message.clone(),
                 },
             )),
+        ];
+        items.extend(self.send_stash_item(stash, cx));
+        items.extend([
             MenuItem::separator(),
             item("refs.stash.drop", "Drop…", LucideIcon::Trash).on_click(show(
                 &this,
@@ -1860,7 +1873,98 @@ impl RefsPanel {
                     message: stash.message.clone(),
                 },
             )),
-        ]
+        ]);
+        items
+    }
+
+    /// "Send to origin", or a submenu of remotes when there are several:
+    /// pushes the stash for another computer to get.
+    fn send_stash_item(&self, stash: &Stash, cx: &mut Context<Self>) -> Option<MenuItem> {
+        let this = cx.entity().downgrade();
+        let remotes: Vec<String> = self
+            .snapshot(cx)?
+            .remotes
+            .iter()
+            .map(|remote| remote.name.clone())
+            .collect();
+        let send = |remote: &String, label: String| {
+            let (remote, oid) = (remote.clone(), stash.oid.clone());
+            MenuItem::new(
+                SharedString::from(format!("refs.stash.send.{remote}")),
+                label,
+            )
+            .on_click(show(
+                &this,
+                RefDialog::SendStash {
+                    remote,
+                    oid,
+                    message: stash.message.clone(),
+                },
+            ))
+        };
+        let description = "For your other computers to get with Get Stashes";
+        match remotes.as_slice() {
+            [] => None,
+            [remote] => Some(
+                send(remote, format!("Send Stash to {remote}\u{2026}"))
+                    .icon(LucideIcon::ArchiveArrowUp)
+                    .description(description),
+            ),
+            many => Some(
+                MenuItem::submenu(
+                    "refs.stash.send",
+                    "Send to Remote",
+                    many.iter()
+                        .map(|remote| send(remote, remote.clone()))
+                        .collect::<Vec<_>>(),
+                )
+                .icon(LucideIcon::ArchiveArrowUp),
+            ),
+        }
+    }
+
+    /// Pushes a stash to `remote` for another computer to get.
+    pub fn send_stash(&mut self, remote: String, oid: bonsai_git::Oid, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                format!("Send stash to {remote}"),
+                move |repository, progress, cancel| {
+                    repository.send_stash(&remote, &oid, Some(progress), Some(cancel))
+                },
+                cx,
+            );
+        });
+    }
+
+    /// Stores the stashes sent to `remote` that this clone hasn't had.
+    pub fn get_stashes(&mut self, remote: String, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                format!("Get stashes from {remote}"),
+                move |repository, progress, cancel| {
+                    repository
+                        .get_stashes(&remote, Some(progress), Some(cancel))
+                        .map(|_| ())
+                },
+                cx,
+            );
+        });
+    }
+
+    /// Deletes the stashes sent to `remote`; each computer keeps its own.
+    pub fn remove_sent_stashes(&mut self, remote: String, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| {
+            model.run_network(
+                format!("Remove sent stashes from {remote}"),
+                move |repository, _, _| match repository.remove_sent_stashes(&remote)? {
+                    0 => Err(bonsai_git::Error::Refused(format!(
+                        "{remote} has no stashes you sent."
+                    ))),
+                    _ => Ok(()),
+                },
+                cx,
+            );
+        });
     }
 
     /// The current branch's name, or `None` when detached or unborn.
@@ -2868,6 +2972,8 @@ impl RefsPanel {
                 move |repository| repository.remove_remote(&name),
                 cx,
             ),
+            RefDialog::SendStash { remote, oid, .. } => self.send_stash(remote, oid, cx),
+            RefDialog::RemoveSentStashes { remote } => self.remove_sent_stashes(remote, cx),
             RefDialog::AddWorktree { .. } => {
                 let folder = self.worktree_folder(cx);
                 let exists = self
@@ -3602,6 +3708,28 @@ impl RefsPanel {
                 RefDialog::CopyToRemote {
                     target: name.clone(),
                     from: copy_from,
+                },
+            )),
+            MenuItem::separator(),
+            MenuItem::new(
+                "refs.remote.get-stashes",
+                format!("Get Stashes from {name}"),
+            )
+            .icon(LucideIcon::ArchiveArrowDown)
+            .description("Ones you sent there from another computer")
+            .on_click(with(&this, {
+                let name = name.clone();
+                move |view, _, cx| view.get_stashes(name.clone(), cx)
+            })),
+            MenuItem::new(
+                "refs.remote.remove-stashes",
+                format!("Remove Your Sent Stashes from {name}\u{2026}"),
+            )
+            .icon(LucideIcon::ArchiveX)
+            .on_click(show(
+                &this,
+                RefDialog::RemoveSentStashes {
+                    remote: name.clone(),
                 },
             )),
             MenuItem::separator(),
@@ -4568,6 +4696,24 @@ impl RefsPanel {
                 "Remote branches and upstreams follow the new name.".to_owned(),
                 "Rename",
                 false,
+            ),
+            RefDialog::SendStash {
+                remote, message, ..
+            } => (
+                format!("Send this stash to {remote}?"),
+                format!(
+                    "\u{201c}{}\u{201d} goes to {remote}, with any commits under it that {remote} doesn't have yet, for your other computers to get with Get Stashes. Anyone who can read {remote} can see it, untracked files included, and a host may keep it after you remove it.",
+                    stash_title(message).0
+                ),
+                "Send",
+                false,
+            ),
+            RefDialog::RemoveSentStashes { remote } => (
+                format!("Remove your sent stashes from {remote}?"),
+                "The stashes sent there under your email for Git are deleted from it. Each computer keeps the ones in its stash list, and stashes under other emails stay."
+                    .to_owned(),
+                "Remove",
+                true,
             ),
             RefDialog::RemoveRemote { name } => (
                 format!("Remove {name}?"),

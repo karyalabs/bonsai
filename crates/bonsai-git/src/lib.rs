@@ -59,6 +59,7 @@ mod skipped;
 mod snapshot;
 mod sparse;
 mod stash;
+mod stash_share;
 mod submodules;
 mod subtree;
 mod suggestion;
