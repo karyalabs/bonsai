@@ -2895,9 +2895,10 @@ impl<C: HttpClient> GitLab<C> {
         body: &str,
         comments: &[DraftComment],
     ) -> Result<()> {
-        for comment in comments {
+        for (sent, comment) in comments.iter().enumerate() {
             self.add_line_comment(token, full_name, number, "", &comment.target, &comment.body)
-                .await?;
+                .await
+                .map_err(|error| Error::after_sending(sent, error))?;
         }
         match verdict {
             Some(verdict) => self.review(token, full_name, number, verdict, body).await,
@@ -2907,6 +2908,7 @@ impl<C: HttpClient> GitLab<C> {
                 .await
                 .map(|_| ()),
         }
+        .map_err(|error| Error::after_sending(comments.len(), error))
     }
 
     /// Merge request `number`'s URL, and the ids of its reviewers.

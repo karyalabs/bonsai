@@ -199,6 +199,21 @@ impl HostedView {
         cx.notify();
     }
 
+    /// Whether threads can be resolved and reopened from here, asked
+    /// without reading the account's token, since it is shown on every
+    /// frame. Not on Gitea and Forgejo, whose API has no way to: the
+    /// button was there, and every press of it failed.
+    #[must_use]
+    pub fn can_resolve_threads(&self) -> bool {
+        match &self.availability {
+            Availability::Ready(target) => {
+                account_provider(&target.connected.account, self.env.client.clone())
+                    .can_resolve_threads()
+            }
+            _ => false,
+        }
+    }
+
     /// Shows a resolved thread in full, or folds it again.
     pub fn toggle_thread_expanded(&mut self, thread: &str, cx: &mut Context<Self>) {
         if !self.expanded_threads.remove(thread) {
@@ -556,6 +571,7 @@ impl HostedView {
                 threads.push(&comment.thread);
             }
         }
+        let can_resolve = this.can_resolve_threads();
         let mut out = Vec::new();
         for thread in threads {
             let in_thread: Vec<&&LineComment> =
@@ -667,22 +683,24 @@ impl HostedView {
                                     });
                                 }),
                         )
-                        .child(
-                            Button::new(SharedString::from(format!("hosted.resolve.{thread}")))
-                                .variant(ButtonVariant::Ghost)
-                                .size(ButtonSize::Sm)
-                                .label(match (resolved, resolving) {
-                                    (_, true) => "Saving…",
-                                    (true, false) => "Unresolve",
-                                    (false, false) => "Resolve",
-                                })
-                                .disabled(resolving)
-                                .on_click(move |_, _, cx| {
-                                    resolve.update(cx, |this, cx| {
-                                        this.toggle_thread_resolved(&resolve_id, cx);
-                                    });
-                                }),
-                        )
+                        .when(can_resolve, |row| {
+                            row.child(
+                                Button::new(SharedString::from(format!("hosted.resolve.{thread}")))
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .label(match (resolved, resolving) {
+                                        (_, true) => "Saving…",
+                                        (true, false) => "Unresolve",
+                                        (false, false) => "Resolve",
+                                    })
+                                    .disabled(resolving)
+                                    .on_click(move |_, _, cx| {
+                                        resolve.update(cx, |this, cx| {
+                                            this.toggle_thread_resolved(&resolve_id, cx);
+                                        });
+                                    }),
+                            )
+                        })
                         .when_some(apply, |row, change| {
                             row.child(
                                 Button::new(SharedString::from(format!(

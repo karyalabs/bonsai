@@ -507,3 +507,89 @@ fn an_older_gitlab_with_other_pending_drafts_doesnt_request_changes() {
         assert!(client.finished());
     }
 }
+
+/// Bitbucket has no review to hold line comments: they go one at a time,
+/// then the verdict.
+#[test]
+fn a_review_sent_in_parts_says_how_far_it_got() {
+    use bonsai_providers::{Bitbucket, Error};
+
+    let comments = "https://api.bitbucket.org/2.0/repositories/ada/engine/pullrequests/7/comments";
+    let sent = json(
+        201,
+        r#"{"id":1,"content":{"raw":"Name this"},"user":{"nickname":"ada"},"created_on":"2026-12-01T09:00:00Z","inline":{"path":"src/sync.rs","to":3}}"#,
+    );
+    // The first comment is posted; the second is refused.
+    let client = Recorded::new(vec![
+        (Method::Post, comments, sent.clone()),
+        (
+            Method::Post,
+            comments,
+            json(400, r#"{"error":{"message":"Line 7 is not in the diff."}}"#),
+        ),
+    ]);
+    let error = block_on(Bitbucket::new(&client).submit_review(
+        "t",
+        "ada/engine",
+        7,
+        "abc7",
+        Some(Verdict::Approve),
+        "",
+        &drafts(),
+    ))
+    .unwrap_err();
+    // Before, only why: the review was kept whole, and sending it again
+    // posted the first comment a second time.
+    let Error::PartlySent { sent: count, error } = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(count, 1);
+    assert_eq!(*error, Error::Rejected("Line 7 is not in the diff.".into()));
+    assert!(client.finished());
+
+    // Both comments posted, the approval refused: both are said to be.
+    let client = Recorded::new(vec![
+        (Method::Post, comments, sent.clone()),
+        (Method::Post, comments, sent.clone()),
+        (
+            Method::Post,
+            "https://api.bitbucket.org/2.0/repositories/ada/engine/pullrequests/7/approve",
+            json(
+                400,
+                r#"{"error":{"message":"You already approved this pull request."}}"#,
+            ),
+        ),
+    ]);
+    let error = block_on(Bitbucket::new(&client).submit_review(
+        "t",
+        "ada/engine",
+        7,
+        "abc7",
+        Some(Verdict::Approve),
+        "",
+        &drafts(),
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(error, Error::PartlySent { sent: 2, .. }),
+        "{error:?}"
+    );
+
+    // Nothing posted: the error as it is.
+    let client = Recorded::new(vec![(
+        Method::Post,
+        comments,
+        json(400, r#"{"error":{"message":"Line 3 is not in the diff."}}"#),
+    )]);
+    let error = block_on(Bitbucket::new(&client).submit_review(
+        "t",
+        "ada/engine",
+        7,
+        "abc7",
+        None,
+        "",
+        &drafts(),
+    ))
+    .unwrap_err();
+    assert_eq!(error, Error::Rejected("Line 3 is not in the diff.".into()));
+}

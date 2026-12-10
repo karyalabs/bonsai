@@ -1338,6 +1338,13 @@ pub enum Error {
     /// gave one.
     #[error("{}", crate::token::sso_text(host, url.as_deref()))]
     SsoRequired { host: String, url: Option<String> },
+    /// A review that goes to the host in parts (its line comments one at
+    /// a time, then its verdict) failed part-way with `error`: the first
+    /// `sent` of its line comments are on the pull request, and nothing
+    /// after them is. Sending the whole review again would post those a
+    /// second time.
+    #[error("{error}")]
+    PartlySent { sent: usize, error: Box<Error> },
 }
 
 impl Error {
@@ -1346,7 +1353,26 @@ impl Error {
     pub fn retry_at(&self) -> Option<u64> {
         match self {
             Self::RateLimited(_, at) => *at,
+            Self::PartlySent { error, .. } => error.retry_at(),
             _ => None,
+        }
+    }
+
+    /// `error`, which stopped a review sent in parts after `sent` of its
+    /// line comments had gone: itself when none had.
+    #[must_use]
+    pub fn after_sending(sent: usize, error: Self) -> Self {
+        match error {
+            // Already counted, by a part that sends in parts itself.
+            Self::PartlySent { sent: more, error } => Self::PartlySent {
+                sent: sent + more,
+                error,
+            },
+            error if sent == 0 => error,
+            error => Self::PartlySent {
+                sent,
+                error: Box::new(error),
+            },
         }
     }
 }
@@ -1638,7 +1664,8 @@ pub trait Provider: Send + Sync {
     /// Sends a review of a pull request at `head_sha`, its head commit: the
     /// line comments held back for it, then the verdict with `body`, or
     /// just `body` as a comment when there is no verdict. Hosts with a
-    /// review API send it all at once.
+    /// review API send it all at once. Sent in parts, a failure
+    /// after some line comments had gone is [`Error::PartlySent`].
     #[allow(clippy::too_many_arguments)]
     fn submit_review<'a>(
         &'a self,
@@ -1651,7 +1678,9 @@ pub trait Provider: Send + Sync {
         comments: &'a [DraftComment],
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            for comment in comments {
+            // In parts: what stops it part-way says how many comments
+            // had gone, so they aren't sent again with the rest.
+            for (sent, comment) in comments.iter().enumerate() {
                 self.add_line_comment(
                     token,
                     full_name,
@@ -1660,7 +1689,8 @@ pub trait Provider: Send + Sync {
                     &comment.target,
                     &comment.body,
                 )
-                .await?;
+                .await
+                .map_err(|error| Error::after_sending(sent, error))?;
             }
             match verdict {
                 Some(verdict) => self.review(token, full_name, number, verdict, body).await,
@@ -1670,7 +1700,14 @@ pub trait Provider: Send + Sync {
                     .await
                     .map(|_| ()),
             }
+            .map_err(|error| Error::after_sending(comments.len(), error))
         })
+    }
+
+    /// Whether [`Self::set_thread_resolved`] works on this host: where it
+    /// can't, Resolve isn't offered.
+    fn can_resolve_threads(&self) -> bool {
+        true
     }
 
     /// Review comments on lines of a pull request's diff, oldest first; a

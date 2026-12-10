@@ -1078,6 +1078,11 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
+    /// Gitea and Forgejo resolve conversations on the website only.
+    fn can_resolve_threads(&self) -> bool {
+        false
+    }
+
     fn set_thread_resolved<'a>(
         &'a self,
         _token: &'a str,

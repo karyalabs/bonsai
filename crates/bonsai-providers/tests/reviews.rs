@@ -963,6 +963,17 @@ fn resolves_threads_on_each_provider() {
     block_on(bitbucket.set_thread_resolved("t", "analytical/engine", 12, "1", true)).unwrap();
     block_on(bitbucket.set_thread_resolved("t", "analytical/engine", 12, "1", false)).unwrap();
     assert!(bitbucket_client.finished());
+    assert!(bitbucket.can_resolve_threads());
+    assert!(GitHub::new(&github_client).can_resolve_threads());
+    assert!(GitLab::new(&gitlab_client).can_resolve_threads());
+
+    // Gitea's API has no way to: it says it can't, so Resolve isn't
+    // offered, where every press of it used to fail.
+    let gitea_client = Recorded::new(vec![]);
+    let gitea = Gitea::new(&gitea_client, "codeberg.org");
+    assert!(!gitea.can_resolve_threads());
+    block_on(gitea.set_thread_resolved("t", "ada/engine", 7, "1", true)).unwrap_err();
+    assert_eq!(gitea_client.requests().len(), 0);
 }
 
 #[test]
