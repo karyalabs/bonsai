@@ -965,6 +965,12 @@ impl Repository {
                 self.resolve_submodule(path, &commit)?;
                 continue;
             }
+            // That side deleted a submodule: `git rm` would delete its
+            // folder unchecked.
+            if self.submodule_conflict(path)?.is_some() {
+                self.remove_conflicted_submodule(path)?;
+                continue;
+            }
             let checkout = self.git().run_unchecked(
                 &self
                     .git()

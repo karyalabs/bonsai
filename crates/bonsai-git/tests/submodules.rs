@@ -346,3 +346,59 @@ fn settles_a_submodule_both_sides_moved() {
     assert_eq!(run(&app, &["rev-parse", ":vendor/lib"]), safe);
     assert_eq!(run(&sub, &["rev-parse", "HEAD"]), both);
 }
+
+#[test]
+fn removes_a_submodule_one_side_deleted_without_losing_its_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library");
+    repo(&library);
+    let commit = |file: &str| {
+        std::fs::write(library.join(file), "x\n").unwrap();
+        run(&library, &["add", "."]);
+        run(&library, &["commit", "-qm", file]);
+        run(&library, &["rev-parse", "HEAD"])
+    };
+    let start = commit("lib.txt");
+    let newer = commit("more.txt");
+
+    let app = dir.path().join("app");
+    let repository = repo(&app);
+    std::fs::write(app.join("app.txt"), "app\n").unwrap();
+    run(&app, &["add", "."]);
+    run(&app, &["commit", "-qm", "App"]);
+    let url = library.to_string_lossy().into_owned();
+    repository
+        .add_submodule(&url, Path::new("vendor/lib"))
+        .unwrap();
+    let sub = app.join("vendor/lib");
+    run(&sub, &["checkout", "-q", "--detach", &start]);
+    run(&app, &["add", "vendor/lib"]);
+    run(&app, &["commit", "-qm", "Add the library"]);
+    run(&app, &["switch", "-qc", "drop"]);
+    run(&app, &["rm", "-q", "--cached", "vendor/lib"]);
+    run(&app, &["commit", "-qm", "Drop the library"]);
+    run(&app, &["switch", "-q", "main"]);
+    run(&sub, &["checkout", "-q", "--detach", &newer]);
+    run(&app, &["add", "vendor/lib"]);
+    run(&app, &["commit", "-qm", "Newer library"]);
+    let merge = git()
+        .run_unchecked(&git().command(["merge", "-q", "drop"]).cwd(&app))
+        .unwrap();
+    assert!(!merge.status.success());
+
+    let conflict = repository
+        .submodule_conflict(Path::new("vendor/lib"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(conflict.ours.unwrap().oid, Oid::new(&newer));
+    assert_eq!(conflict.theirs, None);
+    assert!(conflict.containing.is_empty());
+
+    // Their side deleted it; its folder has work of its own, so it stays.
+    std::fs::write(sub.join("notes.txt"), "mine\n").unwrap();
+    repository
+        .resolve_with(&[PathBuf::from("vendor/lib")], bonsai_git::Side::Theirs)
+        .unwrap();
+    assert_eq!(run(&app, &["ls-files", "--stage", "--", "vendor/lib"]), "");
+    assert!(sub.join("notes.txt").exists());
+}

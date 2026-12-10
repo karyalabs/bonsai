@@ -35,7 +35,7 @@ pub enum Status {
     /// conflict isn't about the text.
     Ready(Vec<Segment>),
     /// A submodule both sides moved to different commits.
-    Submodule(bonsai_git::SubmoduleConflict),
+    Submodule(Box<bonsai_git::SubmoduleConflict>),
     Failed(SharedString),
 }
 
@@ -157,7 +157,7 @@ impl ConflictView {
                 let result = match result {
                     Ok(result) => result,
                     Err(conflict) => {
-                        this.status = Status::Submodule(conflict);
+                        this.status = Status::Submodule(Box::new(conflict));
                         this.resolutions.clear();
                         this.editing = None;
                         this.rebuild_menus(cx);
@@ -411,11 +411,23 @@ impl ConflictView {
         let Some(path) = self.path.clone() else {
             return;
         };
+        let cloned = matches!(&self.status, Status::Submodule(conflict) if conflict.cloned);
         let name = format!("Use {} for {}", short(&commit), path.display());
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
-                move |repository| repository.resolve_submodule(&path, &commit).map(|_| ()),
+                move |repository| {
+                    if repository.resolve_submodule(&path, &commit)? || !cloned {
+                        return Ok(());
+                    }
+                    // Recorded, but its checkout still has the old commit,
+                    // which staging the submodule would record again.
+                    Err(bonsai_git::Error::Refused(format!(
+                        "{} is recorded for {}, but the submodule stays on the commit it has checked out: it has changes of its own, or doesn't have that commit yet. Check it out there before staging the submodule again.",
+                        short(&commit),
+                        path.display()
+                    )))
+                },
                 cx,
             );
         });
@@ -1264,30 +1276,54 @@ impl ConflictView {
         let ours = side_name(Side::Ours, operation);
         let theirs = side_name(Side::Theirs, operation);
         let detail = match (&conflict.ours, &conflict.theirs) {
+            (Some(_), Some(_)) if conflict.base.is_none() => format!(
+                "{ours} and {theirs} each added this submodule at a different commit. Choose the commit to keep; Bonsai checks it out in the submodule too, unless the submodule has changes of its own."
+            ),
             (Some(_), Some(_)) => format!(
                 "{ours} and {theirs} each moved this submodule to another commit. Choose the commit to keep; Bonsai checks it out in the submodule too, unless the submodule has changes of its own."
             ),
             (None, _) => format!("{ours} deleted this submodule; {theirs} moved it."),
             (_, None) => format!("{theirs} deleted this submodule; {ours} moved it."),
         };
+        let missing = [(ours, &conflict.ours), (theirs, &conflict.theirs)]
+            .into_iter()
+            .find(|(_, commit)| commit.as_ref().is_some_and(|c| !c.present))
+            .map(|(side, _)| side);
         let note = match (&conflict.ours, &conflict.theirs) {
+            _ if conflict.cloned && missing.is_some() => Some(format!(
+                "The submodule doesn't have {}'s commit yet. Fetch in the submodule, then come back to find a commit that has both.",
+                missing.unwrap_or_default()
+            )),
             (Some(_), Some(_)) if conflict.containing.is_empty() && conflict.cloned => Some(
-                "No commit in the submodule has both yet. Merge them in the submodule, then come back and use its commit.",
+                "No commit in the submodule has both yet. Merge them in the submodule, then come back and use its commit."
+                    .to_owned(),
             ),
             (Some(_), Some(_)) if !conflict.cloned => Some(
-                "The submodule isn't cloned here, so Bonsai can't look for a commit that has both.",
+                "The submodule isn't cloned here, so Bonsai can't look for a commit that has both."
+                    .to_owned(),
             ),
             _ => None,
         };
+        // One side's commit can already have the other's: one row says so.
+        let side_of = |oid: &bonsai_git::Oid| {
+            [(ours, &conflict.ours), (theirs, &conflict.theirs)]
+                .into_iter()
+                .find(|(_, commit)| commit.as_ref().is_some_and(|c| &c.oid == oid))
+                .map(|(side, _)| side)
+        };
         let mut rows: Vec<(String, &bonsai_git::PinnedCommit, bool)> = Vec::new();
         for commit in &conflict.containing {
-            rows.push(("Has both".to_owned(), commit, true));
+            let label = match side_of(&commit.oid) {
+                Some(side) => format!("{side}, has both"),
+                None => "Has both".to_owned(),
+            };
+            rows.push((label, commit, true));
         }
-        if let Some(commit) = &conflict.ours {
-            rows.push((ours.to_owned(), commit, false));
-        }
-        if let Some(commit) = &conflict.theirs {
-            rows.push((theirs.to_owned(), commit, false));
+        for commit in [&conflict.ours, &conflict.theirs].into_iter().flatten() {
+            if !conflict.containing.iter().any(|c| c.oid == commit.oid) {
+                let side = side_of(&commit.oid).unwrap_or_default();
+                rows.push((side.to_owned(), commit, false));
+            }
         }
         if let Some(commit) = &conflict.checked_out {
             rows.push(("Checked out in the submodule".to_owned(), commit, false));
@@ -1348,9 +1384,19 @@ impl ConflictView {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
-                                            .child(commit.summary.clone().unwrap_or_else(|| {
-                                                "Not in the submodule's history here".to_owned()
-                                            })),
+                                            .when(commit.summary.is_none(), |this| {
+                                                this.text_color(c.muted_foreground)
+                                            })
+                                            .child(match &commit.summary {
+                                                Some(summary) => summary.clone(),
+                                                None if !conflict.cloned => {
+                                                    "Submodule isn't cloned".to_owned()
+                                                }
+                                                None if !commit.present => {
+                                                    "Not fetched into the submodule yet".to_owned()
+                                                }
+                                                None => "No message".to_owned(),
+                                            }),
                                     ),
                             ),
                     )
@@ -1412,7 +1458,7 @@ impl ConflictView {
                     Button::new("conflict.submodule.delete")
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Sm)
-                        .label("Delete Submodule")
+                        .label("Remove Submodule")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.take_side(side, cx);
                         })),

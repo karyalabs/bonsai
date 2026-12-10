@@ -35,6 +35,9 @@ pub struct SubmoduleConflict {
 pub struct PinnedCommit {
     pub oid: Oid,
     pub summary: Option<String>,
+    /// Whether the submodule's clone has the commit: not before a fetch
+    /// brings it, nor when the submodule isn't cloned.
+    pub present: bool,
 }
 
 impl Repository {
@@ -46,10 +49,11 @@ impl Repository {
     /// When Git can't read the index.
     pub fn submodule_conflict(&self, path: &Path) -> Result<Option<SubmoduleConflict>> {
         let stages = self.conflict_stages(path)?;
-        if !stages
-            .iter()
-            .any(|(mode, _, stage)| mode == "160000" && *stage > 0)
-        {
+        // Each side that has the path has a submodule there; a side that
+        // made it a file is a conflict about the file instead.
+        let sides: Vec<&(String, String, u8)> =
+            stages.iter().filter(|(_, _, stage)| *stage >= 2).collect();
+        if sides.is_empty() || sides.iter().any(|(mode, _, _)| mode != "160000") {
             return Ok(None);
         }
         let at = |want: u8| {
@@ -81,9 +85,12 @@ impl Repository {
                 "--format=%s",
                 &format!("{}^{{commit}}", oid.as_str()),
                 "--",
-            ])
-            .filter(|s| !s.is_empty());
-            PinnedCommit { oid, summary }
+            ]);
+            PinnedCommit {
+                present: summary.is_some(),
+                summary: summary.filter(|s| !s.is_empty()),
+                oid,
+            }
         };
         let (ours, theirs) = (at(2), at(3));
         let mut containing = Vec::new();
@@ -97,6 +104,7 @@ impl Repository {
                 containing.push(ours.clone());
             } else if let Some(found) = sub(&[
                 "rev-list",
+                "--parents",
                 "--ancestry-path",
                 "--topo-order",
                 "--reverse",
@@ -113,20 +121,20 @@ impl Repository {
                 ])
                 .unwrap_or_default();
                 let after_theirs: std::collections::HashSet<&str> = after_theirs.lines().collect();
-                let both: Vec<&str> = found
+                // Each line is a commit, then its parents.
+                let both: Vec<Vec<&str>> = found
                     .lines()
-                    .filter(|oid| after_theirs.contains(oid))
+                    .map(|line| line.split(' ').collect::<Vec<_>>())
+                    .filter(|line| line.first().is_some_and(|oid| after_theirs.contains(oid)))
                     .collect();
-                let set: std::collections::HashSet<&str> = both.iter().copied().collect();
-                for oid in both {
-                    if containing.len() >= CONTAINING_SHOWN {
-                        break;
-                    }
-                    let parents = sub(&["rev-parse", &format!("{oid}^@")]).unwrap_or_default();
-                    if !parents.lines().any(|parent| set.contains(parent)) {
-                        containing.push(Oid::new(oid));
-                    }
-                }
+                let set: std::collections::HashSet<&str> =
+                    both.iter().map(|line| line[0]).collect();
+                containing.extend(
+                    both.iter()
+                        .filter(|line| !line[1..].iter().any(|parent| set.contains(parent)))
+                        .take(CONTAINING_SHOWN)
+                        .map(|line| Oid::new(line[0])),
+                );
             }
         }
         let head = sub(&["rev-parse", "--verify", "-q", "HEAD"]).map(Oid::new);
@@ -157,13 +165,10 @@ impl Repository {
         if !commit.as_str().chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(Error::Refused(format!("{commit} isn't a commit.")));
         }
-        let path_text = path.to_str().ok_or_else(|| {
-            Error::Refused(format!("{} isn't a name Git can record.", path.display()))
-        })?;
         let mut cacheinfo = OsString::from("160000,");
         cacheinfo.push(commit.as_str());
         cacheinfo.push(",");
-        cacheinfo.push(path_text);
+        cacheinfo.push(path.as_os_str());
         self.git().run(
             &self
                 .git()
@@ -179,17 +184,9 @@ impl Repository {
             return Ok(false);
         }
         // Only a submodule with nothing of its own changed moves: its
-        // checkout is someone's work too.
-        let clean = self
-            .git()
-            .run_unchecked(
-                &self
-                    .git()
-                    .command(["status", "--porcelain", "--ignore-submodules=none"])
-                    .cwd(&dir),
-            )
-            .is_ok_and(|out| out.status.success() && out.stdout.is_empty());
-        if !clean {
+        // checkout is someone's work too. Untracked files, such as build
+        // output, are fine: checkout refuses to overwrite them.
+        if !self.submodule_clean(&dir, false) {
             return Ok(false);
         }
         let moved = self.git().run_unchecked(
@@ -199,6 +196,62 @@ impl Repository {
                 .cwd(&dir),
         )?;
         Ok(moved.status.success())
+    }
+
+    /// Whether the submodule checked out at `dir` has no changes of its
+    /// own, counting untracked files when `untracked`.
+    fn submodule_clean(&self, dir: &Path, untracked: bool) -> bool {
+        let untracked = if untracked {
+            "--untracked-files=all"
+        } else {
+            "--untracked-files=no"
+        };
+        self.git()
+            .run_unchecked(
+                &self
+                    .git()
+                    .command([
+                        "status",
+                        "--porcelain",
+                        "--ignore-submodules=none",
+                        untracked,
+                    ])
+                    .cwd(dir),
+            )
+            .is_ok_and(|out| out.status.success() && out.stdout.is_empty())
+    }
+
+    /// Settles a submodule's conflict at `path` by removing it, as the side
+    /// that deleted it did. Its folder goes too when nothing there would
+    /// be lost: its history stays in the repository's own Git folder.
+    /// `false` when the folder was left.
+    ///
+    /// # Errors
+    /// When Git can't remove it from the index.
+    pub fn remove_conflicted_submodule(&self, path: &Path) -> Result<bool> {
+        self.git().run(
+            &self
+                .git()
+                .command([
+                    OsString::from("update-index"),
+                    "--force-remove".into(),
+                    "--".into(),
+                    path.as_os_str().to_owned(),
+                ])
+                .cwd(self.root()),
+        )?;
+        let dir = self.root().join(path);
+        if !dir.exists() {
+            return Ok(true);
+        }
+        // An absorbed submodule's folder only holds a `.git` file pointing
+        // into the repository's own Git folder; one with its history inside
+        // stays, as does one with changes.
+        let absorbed = dir.join(".git").is_file();
+        if !absorbed || !self.submodule_clean(&dir, true) {
+            return Ok(false);
+        }
+        Ok(std::fs::remove_dir_all(&dir).is_ok())
     }
 
     /// The index entries at `path` while it's in conflict: mode, object
@@ -217,14 +270,15 @@ impl Repository {
                 ])
                 .cwd(self.root()),
         )?;
-        let text = listed.stdout_lossy();
-        Ok(text
-            .split('\0')
+        Ok(listed
+            .stdout
+            .split(|&b| b == 0)
             .filter_map(|record| {
-                let (meta, name) = record.split_once('\t')?;
-                if Path::new(name) != path {
+                let tab = record.iter().position(|&b| b == b'\t')?;
+                if crate::path::path_from_bytes(&record[tab + 1..]) != path {
                     return None;
                 }
+                let meta = std::str::from_utf8(&record[..tab]).ok()?;
                 let mut fields = meta.split(' ');
                 let mode = fields.next()?.to_owned();
                 let oid = fields.next()?.to_owned();
