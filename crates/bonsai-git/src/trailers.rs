@@ -23,7 +23,7 @@ const OWN_MENU: [&str; 2] = ["co-authored-by", "signed-off-by"];
 const COMMITS_READ: &str = "--max-count=1000";
 
 /// Values kept per key.
-pub const TRAILER_VALUES: usize = 6;
+pub const TRAILER_VALUES: usize = 4;
 
 /// Keys kept.
 pub const TRAILER_KINDS: usize = 8;
@@ -74,7 +74,9 @@ fn kinds_from_log(log: &str) -> Vec<TrailerKind> {
             };
             let (key, value) = (key.trim(), value.trim());
             let lower = key.to_lowercase();
+            // Git older than the format's options prints it as is.
             if key.is_empty()
+                || key.starts_with('%')
                 || value.is_empty()
                 || key.contains(char::is_whitespace)
                 || OWN_MENU.contains(&lower.as_str())

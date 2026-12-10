@@ -2308,10 +2308,18 @@ mod hosted {
             composer.add_trailer_line("Reviewed-by: Grace <grace@example.com>", false, window, cx);
             composer.add_trailer_line("Fixes: ", true, window, cx);
         });
+        composer.update_in(cx, |composer, window, cx| {
+            // Twice is still one line.
+            composer.add_trailer_line("Fixes: ", true, window, cx);
+        });
         composer.read_with(cx, |composer, cx| {
+            let body = composer.body_text(cx);
+            assert_eq!(body, "Reviewed-by: Grace <grace@example.com>\nFixes: ");
+            assert_eq!(composer.body_cursor(cx), body.len());
+            // A trailer left without a value isn't committed.
             assert_eq!(
                 composer.message(cx),
-                "\n\nReviewed-by: Grace <grace@example.com>\nFixes:"
+                "\n\nReviewed-by: Grace <grace@example.com>"
             );
         });
     }

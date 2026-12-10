@@ -42,9 +42,6 @@ const COMMON_TRAILERS: [(&str, &str); 6] = [
     ("Refs", "A related issue or link"),
 ];
 
-/// Values shown under each trailer key.
-const TRAILER_VALUES_SHOWN: usize = 4;
-
 /// Why Commit can't act yet; shown as its tooltip.
 const NEEDS_STAGED: &str = "Stage a file to commit";
 const NEEDS_SUMMARY: &str = "Write a summary to commit";
@@ -100,25 +97,34 @@ pub fn drop_template_comments(message: &str, template: Option<&str>, comment: &s
 #[must_use]
 pub fn add_trailer(body: &str, trailer: &str) -> String {
     let body = body.trim_end();
-    if body.lines().any(|line| line.trim() == trailer) {
-        return body.to_owned();
+    if body.lines().any(|line| line.trim() == trailer.trim()) {
+        // Started again while still last: leave room for its value.
+        let last = body.lines().next_back().unwrap_or_default();
+        return if trailer.ends_with(' ') && last.trim() == trailer.trim() {
+            format!("{body} ")
+        } else {
+            body.to_owned()
+        };
     }
     if body.is_empty() {
         return trailer.to_owned();
     }
     let last = body.lines().last().unwrap_or_default();
-    let ends_in_trailer = last.split_once(": ").is_some_and(|(key, _)| {
-        !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    });
-    let gap = if ends_in_trailer { "\n" } else { "\n\n" };
+    let gap = if is_trailer(last) { "\n" } else { "\n\n" };
     format!("{body}{gap}{trailer}")
+}
+
+/// A trailer line's key and value, such as (`Co-authored-by`, `Ada …`);
+/// the value may be empty while it's being typed.
+pub(crate) fn trailer_key(line: &str) -> Option<(&str, &str)> {
+    let (key, value) = line.split_once(':')?;
+    let valid = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    (valid && (value.is_empty() || value.starts_with(' '))).then(|| (key, value.trim()))
 }
 
 /// Whether a line reads as a Git trailer, such as `Co-authored-by: …`.
 pub(crate) fn is_trailer(line: &str) -> bool {
-    line.split_once(": ").is_some_and(|(key, _)| {
-        !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    })
+    trailer_key(line.trim_end()).is_some()
 }
 
 /// Adds a line that closes an issue, such as `Fixes #12`, as its own
@@ -158,7 +164,13 @@ pub fn add_issue_reference(body: &str, line: &str) -> String {
 #[must_use]
 pub fn compose_message(summary: &str, body: &str) -> String {
     let summary = summary.trim();
-    let body = body.trim_end();
+    // A trailer started but never given a value (`Fixes:`) is left out.
+    let mut body = body.trim_end();
+    while let Some(last) = body.lines().next_back()
+        && trailer_key(last.trim_end()).is_some_and(|(_, value)| value.is_empty())
+    {
+        body = body[..body.len() - last.len()].trim_end();
+    }
     if body.trim().is_empty() {
         summary.to_owned()
     } else {
@@ -889,7 +901,6 @@ impl CommitComposer {
                     let values = kind
                         .values
                         .iter()
-                        .take(TRAILER_VALUES_SHOWN)
                         .enumerate()
                         .map(|(at, value)| {
                             let this = this.clone();
@@ -926,13 +937,26 @@ impl CommitComposer {
         cx: &mut Context<Self>,
     ) {
         let body = add_trailer(&self.body.read(cx).value(), line);
+        let end = body.len();
         self.body.update(cx, |input, cx| {
             input.set_value(body, window, cx);
             if typing {
+                // After `Key: `, to type the value.
+                input.set_selected_range(end..end, cx);
                 input.focus(window, cx);
             }
         });
         cx.notify();
+    }
+
+    #[must_use]
+    pub fn body_text(&self, cx: &gpui_kit::App) -> String {
+        self.body.read(cx).value().to_string()
+    }
+
+    #[must_use]
+    pub fn body_cursor(&self, cx: &gpui_kit::App) -> usize {
+        self.body.read(cx).cursor()
     }
 
     #[must_use]
