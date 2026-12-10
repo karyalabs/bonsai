@@ -391,3 +391,36 @@ mod tests {
         assert!(matches!(parse_conflicts(text)[0], Segment::Common(_)));
     }
 }
+
+impl crate::Repository {
+    /// The tree Git's automatic merge gave, conflict markers and all, while
+    /// a merge, rebase, cherry-pick or revert waits on conflicts
+    /// (`AUTO_MERGE`, written by Git 2.33 and later with its default
+    /// `ort` strategy). The work tree against it is exactly what the
+    /// person changed in resolving. `None` when there's none, such as with
+    /// the `recursive` or `octopus` strategy, or when nothing is paused.
+    #[must_use]
+    pub fn auto_merge(&self) -> Option<crate::Oid> {
+        use crate::InProgress;
+        if !matches!(
+            self.in_progress(),
+            Some(
+                InProgress::Merge
+                    | InProgress::Rebase
+                    | InProgress::CherryPick
+                    | InProgress::Revert
+            )
+        ) {
+            return None;
+        }
+        let git = self.git();
+        let output = git
+            .run_unchecked(
+                &git.command(["rev-parse", "-q", "--verify", "AUTO_MERGE^{tree}"])
+                    .cwd(self.root()),
+            )
+            .ok()?;
+        let oid = output.stdout_lossy().trim().to_owned();
+        (output.status.success() && !oid.is_empty()).then(|| crate::Oid::new(oid))
+    }
+}
