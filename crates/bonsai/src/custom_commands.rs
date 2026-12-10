@@ -240,6 +240,66 @@ pub fn capture(
     })
 }
 
+/// The `PATH` the person's login shell sets up (with nvm, pyenv, Homebrew
+/// and so on), read by running it once per run of Bonsai; `None` when it
+/// can't be read, or the shell's startup takes over 10 seconds.
+#[must_use]
+pub fn shell_path() -> Option<std::ffi::OsString> {
+    static READ: std::sync::Mutex<Option<std::ffi::OsString>> = std::sync::Mutex::new(None);
+    let mut read = READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if read.is_none() {
+        *read = read_shell_path();
+    }
+    read.clone()
+}
+
+fn read_shell_path() -> Option<std::ffi::OsString> {
+    // Only zsh and bash run as login shells here; /bin/sh would just echo
+    // Bonsai's own PATH back.
+    if shell().0 == "/bin/sh" {
+        return None;
+    }
+    // Markers, since startup files can print things of their own.
+    let text = "printf '__BONSAI_PATH__%s__BONSAI_END__' \"$PATH\"";
+    // Startup files can wait on a prompt that never comes.
+    let cancel = bonsai_git::CancelToken::new();
+    let timer = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        timer.cancel();
+    });
+    let ran = capture(
+        "PATH",
+        text,
+        &[],
+        &std::env::temp_dir(),
+        64 * 1024,
+        Some(&cancel),
+    )
+    .ok()?;
+    let (_, rest) = ran.output.split_once("__BONSAI_PATH__")?;
+    let (path, _) = rest.split_once("__BONSAI_END__")?;
+    (ran.success && !path.trim().is_empty()).then(|| path.into())
+}
+
+/// The folders in `wanted` that `have` lacks, in `wanted`'s order.
+#[must_use]
+pub fn missing_folders(
+    have: &std::ffi::OsStr,
+    wanted: &std::ffi::OsStr,
+) -> Vec<std::path::PathBuf> {
+    let have: Vec<_> = std::env::split_paths(have).collect();
+    let mut missing: Vec<std::path::PathBuf> = Vec::new();
+    for folder in std::env::split_paths(wanted) {
+        if !folder.as_os_str().is_empty() && !have.contains(&folder) && !missing.contains(&folder) {
+            missing.push(folder);
+        }
+    }
+    missing
+}
+
 /// The last `limit` bytes of the file at `path`, from a line start, and
 /// whether that's less than all of it.
 fn read_tail(path: &Path, limit: u64) -> (String, bool) {
