@@ -11,12 +11,12 @@ use serde_json::{Value, json};
 
 use crate::{
     Account, BITBUCKET_CUSTOM, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun,
-    Comment, Error, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind,
-    ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod, MergeOptions,
-    NewIssue, NewPullRequest, NewRepository, Notification, NotificationPoll, Page, Person,
-    Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery, Request,
-    Response, Result, ReviewState, Reviewer, ReviewerStatus, RunInputs, StateFilter, Verdict,
-    Workflow, form_encode,
+    Comment, Error, EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit,
+    ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod,
+    MergeOptions, NewIssue, NewPullRequest, NewRepository, Notification, NotificationPoll, Page,
+    Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery,
+    Request, Response, Result, ReviewState, Reviewer, ReviewerStatus, RunInputs, StateFilter,
+    TimelineEvent, Verdict, Workflow, form_encode,
     oauth::Tokens,
     percent_encode,
     token::{Expiry, TokenInfo, TokenKind},
@@ -846,6 +846,38 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 .filter(|c| !c.deleted && c.inline.is_none())
                 .map(CommentBody::into_comment)
                 .collect())
+        })
+    }
+
+    /// What happened to a pull request, from its activity log: approvals,
+    /// change requests, and what its `update` entries show changed.
+    fn events<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        kind: ItemKind,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<TimelineEvent>>> {
+        Box::pin(async move {
+            if kind == ItemKind::Issue {
+                return Ok(Vec::new());
+            }
+            let mut url = format!(
+                "{}/pullrequests/{number}/activity?pagelen=50",
+                repo_url(full_name)?
+            );
+            let mut activity = Vec::new();
+            // Newest first, so a long log keeps its latest entries.
+            for _ in 0..ACTIVITY_PAGES {
+                let response = self.send(Request::get(url), Some(token)).await?;
+                let page: Values<Activity> = parse(&response.body)?;
+                activity.extend(page.values);
+                match page.next {
+                    Some(next) if is_api_url(&next) => url = next,
+                    _ => break,
+                }
+            }
+            Ok(activity_events(activity))
         })
     }
 
@@ -2146,6 +2178,108 @@ fn page_url(first: String, cursor: Option<&String>) -> Result<String> {
         )),
         None => Ok(first),
     }
+}
+
+/// How many pages of 50 of a pull request's activity are read.
+const ACTIVITY_PAGES: usize = 4;
+
+/// One entry of a pull request's activity log: a comment, which is read
+/// with the comments, or one of these.
+#[derive(Deserialize)]
+struct Activity {
+    update: Option<ActivityUpdate>,
+    approval: Option<ActivityVote>,
+    changes_requested: Option<ActivityVote>,
+}
+
+/// The pull request as a change left it. Bitbucket does not say what
+/// changed, so each is compared with the one before.
+#[derive(Deserialize)]
+struct ActivityUpdate {
+    /// `OPEN`, `MERGED`, `DECLINED` or `SUPERSEDED`.
+    state: Option<String>,
+    title: Option<String>,
+    date: Option<String>,
+    /// Who made the change.
+    author: Option<Participant>,
+}
+
+#[derive(Deserialize)]
+struct ActivityVote {
+    date: Option<String>,
+    user: Option<Participant>,
+}
+
+/// A name for the line an event makes: the display name, which is what
+/// Bitbucket shows, or else the nickname.
+fn actor_name(who: Option<Participant>) -> String {
+    who.and_then(|w| w.display_name.filter(|n| !n.is_empty()).or(w.nickname))
+        .unwrap_or_default()
+}
+
+/// The events an activity log holds, oldest first.
+fn activity_events(activity: Vec<Activity>) -> Vec<TimelineEvent> {
+    let mut events = Vec::new();
+    let mut updates = Vec::new();
+    for entry in activity {
+        for (vote, kind) in [
+            (entry.approval, EventKind::Approved),
+            (entry.changes_requested, EventKind::ChangesRequested),
+        ] {
+            if let Some(ActivityVote {
+                date: Some(date),
+                user,
+            }) = vote
+            {
+                events.push(TimelineEvent {
+                    actor: actor_name(user),
+                    created_at: date,
+                    kind,
+                });
+            }
+        }
+        if let Some(update) = entry.update
+            && update.date.is_some()
+        {
+            updates.push(update);
+        }
+    }
+    updates.sort_by(|a, b| a.date.cmp(&b.date));
+    // The oldest read is how the pull request was opened, or where it
+    // stood before the pages read: either way nothing to show.
+    let mut before: Option<(Option<String>, Option<String>)> = None;
+    for update in updates {
+        let Some(date) = update.date else { continue };
+        let actor = actor_name(update.author);
+        if let Some((state, title)) = &before {
+            let mut push = |kind| {
+                events.push(TimelineEvent {
+                    actor: actor.clone(),
+                    created_at: date.clone(),
+                    kind,
+                });
+            };
+            if let (Some(from), Some(to)) = (title, &update.title)
+                && from != to
+            {
+                push(EventKind::Renamed {
+                    from: from.clone(),
+                    to: to.clone(),
+                });
+            }
+            if *state != update.state {
+                match update.state.as_deref() {
+                    Some("MERGED") => push(EventKind::Merged),
+                    Some("DECLINED" | "SUPERSEDED") => push(EventKind::Closed),
+                    Some("OPEN") if state.is_some() => push(EventKind::Reopened),
+                    _ => {}
+                }
+            }
+        }
+        before = Some((update.state, update.title));
+    }
+    events.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    events
 }
 
 /// A user as pull requests and issues show them: Bitbucket leaves out the

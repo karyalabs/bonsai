@@ -566,6 +566,8 @@ impl HostedView {
             EventKind::Assigned(_) => LucideIcon::UserPlus,
             EventKind::Unassigned(_) => LucideIcon::UserMinus,
             EventKind::ReviewRequested(_) => LucideIcon::Eye,
+            EventKind::Approved => LucideIcon::Check,
+            EventKind::ChangesRequested => LucideIcon::FileDiff,
             EventKind::Milestoned(_) | EventKind::Demilestoned(_) => LucideIcon::Milestone,
             EventKind::Renamed { .. } => LucideIcon::Pencil,
             EventKind::Closed => LucideIcon::CircleX,
