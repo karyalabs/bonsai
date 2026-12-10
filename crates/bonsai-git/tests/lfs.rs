@@ -176,3 +176,125 @@ fn reads_blobs_and_work_tree_files_as_pointers() {
         None
     );
 }
+
+#[test]
+fn frees_room_taken_by_old_pushed_lfs_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = dir.path().join("server.git");
+    run(dir.path(), &["init", "-q", "--bare", "server.git"]);
+    let root = dir.path().join("work");
+    std::fs::create_dir_all(&root).unwrap();
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    if repository.lfs_version().is_none() {
+        eprintln!("Git LFS isn't installed; skipping");
+        return;
+    }
+    for (key, value) in [
+        ("user.name", "Ada Lovelace"),
+        ("user.email", "ada@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(&root, &["config", key, value]);
+    }
+    // Nothing kept with LFS yet.
+    assert_eq!(repository.lfs_storage(None).unwrap(), None);
+    repository.lfs_track("*.bin").unwrap();
+    run(&root, &["commit", "-qm", "Store binaries with LFS"]);
+    for version in 1..=3 {
+        std::fs::write(
+            root.join("model.bin"),
+            format!("weights {version}\n").repeat(1000),
+        )
+        .unwrap();
+        run(&root, &["add", "model.bin"]);
+        run(&root, &["commit", "-qm", &format!("Model {version}")]);
+    }
+    let url = format!("file://{}", server.display());
+    run(&root, &["remote", "add", "origin", &url]);
+    run(&root, &["push", "-q", "origin", "main"]);
+    // Not pushed yet: stays. Nor does a version only an amended commit
+    // (and so only the reflog, and undo) still has.
+    std::fs::write(root.join("model.bin"), "weights 4\n".repeat(1000)).unwrap();
+    run(&root, &["commit", "-qam", "Model 4"]);
+    std::fs::write(root.join("model.bin"), "weights 5\n".repeat(1000)).unwrap();
+    run(&root, &["commit", "-q", "--amend", "-am", "Model 5"]);
+    // And two old commits a reset dropped: only the reflog has them.
+    for version in 6..=7 {
+        std::fs::write(
+            root.join("model.bin"),
+            format!("weights {version}\n").repeat(1000),
+        )
+        .unwrap();
+        git()
+            .run(
+                &git()
+                    .command(["commit", "-qam", &format!("Model {version}")])
+                    .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+                    .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+                    .cwd(&root),
+            )
+            .unwrap();
+    }
+    run(&root, &["reset", "-q", "--hard", "HEAD~2"]);
+
+    let storage = repository.lfs_storage(None).unwrap().unwrap();
+    assert_eq!(storage.files, 7);
+    assert_eq!(storage.blocker, None);
+    assert_eq!(storage.prunable, 2, "{storage:?}");
+    assert_eq!(storage.prunable_bytes, 20_000, "{storage:?}");
+    repository.lfs_prune(None).unwrap();
+    let storage = repository.lfs_storage(None).unwrap().unwrap();
+    assert_eq!((storage.files, storage.prunable), (5, 0));
+    assert!(!root.join(".git/lfs/bonsai-kept").exists());
+    // A file a run that stopped half way left aside goes back.
+    let listed = run(&root, &["lfs", "ls-files", "--long"]);
+    let oid = listed.split_whitespace().next().unwrap().to_owned();
+    let object = root
+        .join(".git/lfs/objects")
+        .join(&oid[..2])
+        .join(&oid[2..4])
+        .join(&oid);
+    std::fs::create_dir_all(root.join(".git/lfs/bonsai-kept")).unwrap();
+    std::fs::rename(&object, root.join(".git/lfs/bonsai-kept").join(&oid)).unwrap();
+    let storage = repository.lfs_storage(None).unwrap().unwrap();
+    assert_eq!(storage.files, 5);
+    assert!(object.is_file());
+    // The pushed versions can still be had again.
+    run(&root, &["lfs", "fetch", "origin", "HEAD~3"]);
+
+    // Storage other repositories may share is never pruned.
+    run(&root, &["config", "lfs.pruneremotetocheck", "upstream"]);
+    let storage = repository.lfs_storage(None).unwrap().unwrap();
+    assert_eq!(
+        storage.blocker,
+        Some(bonsai_git::LfsPruneBlocker::NoRemote("upstream".to_owned()))
+    );
+    run(&root, &["config", "--unset", "lfs.pruneremotetocheck"]);
+    let shared = dir.path().join("shared-lfs");
+    run(&root, &["config", "lfs.storage", shared.to_str().unwrap()]);
+    std::fs::create_dir_all(shared.join("objects/aa/bb")).unwrap();
+    std::fs::write(shared.join("objects/aa/bb/aabb"), "x").unwrap();
+    let storage = repository.lfs_storage(None).unwrap().unwrap();
+    assert!(
+        matches!(
+            storage.blocker,
+            Some(bonsai_git::LfsPruneBlocker::SharedStorage(_))
+        ),
+        "{storage:?}"
+    );
+    assert!(repository.lfs_prune(None).is_err());
+}
+
+#[test]
+fn reads_a_prune_dry_run() {
+    assert_eq!(
+        bonsai_git::parse_prune_dry_run(
+            "prune: 4 local objects, 2 retained, done.\nprune: 1 file would be pruned (1.5 MB), done.\n"
+        ),
+        (1, 1_500_000)
+    );
+    assert_eq!(
+        bonsai_git::parse_prune_dry_run("prune: 2 local objects, 2 retained, done.\n"),
+        (0, 0)
+    );
+}

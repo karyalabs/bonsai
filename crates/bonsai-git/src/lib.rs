@@ -121,8 +121,8 @@ pub use integrate::{
 };
 pub use join::{JoinPlan, Joined};
 pub use lfs::{
-    LfsLock, LfsPointer, lfs_pattern_for, lfs_patterns, parse_lfs_locks, parse_lfs_patch,
-    parse_lfs_pointer,
+    LfsLock, LfsPointer, LfsPruneBlocker, LfsStorage, lfs_pattern_for, lfs_patterns,
+    parse_lfs_locks, parse_lfs_patch, parse_lfs_pointer, parse_prune_dry_run,
 };
 pub use line_endings::{
     LineEndings, convert_line_endings, line_ending_only_change, line_endings_of_file,
