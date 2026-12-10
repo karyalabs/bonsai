@@ -130,6 +130,26 @@ impl Session {
     }
 }
 
+/// Bonsai's folder for things it can make again, like the worktree it
+/// tests commits in: `~/Library/Caches/Bonsai` on macOS, the XDG cache
+/// folder elsewhere, or `cache` in `BONSAI_DATA_DIR` when that is set.
+#[must_use]
+pub fn cache_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("BONSAI_DATA_DIR") {
+        return PathBuf::from(dir).join("cache");
+    }
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    if cfg!(target_os = "macos") {
+        home.join("Library/Caches/Bonsai")
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".cache"))
+            .join("bonsai")
+    }
+}
+
 /// Bonsai's folder for settings, recents and the session:
 /// `~/Library/Application Support/Bonsai` on macOS, the XDG data folder
 /// elsewhere. `BONSAI_DATA_DIR` overrides it (tests, development).

@@ -27,6 +27,7 @@ mod palette;
 mod readable_diffs;
 mod remove_ignored;
 mod restore_deleted;
+mod test_commits;
 pub(crate) mod title_bar;
 mod tools_hub;
 
@@ -57,6 +58,7 @@ pub use optimize::{OPTIMIZE, OptimizeDialog, OptimizeEvent, OptimizeStatus};
 pub use readable_diffs::{ReadableDiffsDialog, ReadableDiffsEvent};
 pub use remove_ignored::{RemoveIgnoredDialog, RemoveIgnoredEvent};
 pub use restore_deleted::{RestoreDeletedDialog, RestoreDeletedEvent, matches_filter};
+pub use test_commits::{RowState, TestCommitsDialog, TestCommitsEvent};
 pub use title_bar::BranchSummary;
 
 use crate::{
@@ -278,6 +280,8 @@ pub struct Workspace {
     export_rules: Option<(Entity<ExportRulesDialog>, Subscription)>,
     offline_handle: DialogHandle,
     offline: Option<(Entity<OfflineDialog>, Subscription)>,
+    test_commits_handle: DialogHandle,
+    test_commits: Option<(Entity<TestCommitsDialog>, Subscription)>,
     conflict_forecast: Option<(Entity<ConflictForecastDialog>, Subscription)>,
     readable_diffs: Option<(Entity<ReadableDiffsDialog>, Subscription)>,
     learn_resolutions_handle: DialogHandle,
@@ -461,6 +465,8 @@ impl Workspace {
             export_rules: None,
             offline_handle: DialogHandle::new(false),
             offline: None,
+            test_commits_handle: DialogHandle::new(false),
+            test_commits: None,
             conflict_forecast: None,
             readable_diffs: None,
             learn_resolutions_handle: DialogHandle::new(false),
@@ -2798,6 +2804,70 @@ impl Workspace {
                 true
             },
         )
+    }
+
+    /// Opens Test Every Commit for the active repository.
+    pub fn show_test_commits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| TestCommitsDialog::new(model, window, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &TestCommitsEvent, window, cx| match event {
+                TestCommitsEvent::Done => {
+                    this.test_commits_handle.close(window, cx);
+                    this.test_commits = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.test_commits = Some((dialog, events));
+        self.test_commits_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn test_commits_dialog(&self) -> Option<&Entity<TestCommitsDialog>> {
+        self.test_commits.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_test_commits(
+        &mut self,
+        _: &commands::TestCommits,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_test_commits(window, cx);
+    }
+
+    fn render_test_commits(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.test-commits.popup", "Test Every Commit", cx)
+            .max_w(px(680.))
+            .when_some(
+                self.test_commits.as_ref().map(|(dialog, _)| dialog.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.test-commits",
+            &self.test_commits_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.test_commits = None;
+                cx.notify();
+            });
+            true
+        })
     }
 
     /// Opens Readable Diffs for the active repository.
@@ -7642,6 +7712,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_conflict_forecast))
             .on_action(cx.listener(Self::on_export_rules))
             .on_action(cx.listener(Self::on_prepare_offline))
+            .on_action(cx.listener(Self::on_test_commits))
             .on_action(cx.listener(Self::on_only_here))
             .on_action(cx.listener(Self::on_branch_versions))
             .on_action(cx.listener(Self::on_optimize))
@@ -7736,6 +7807,7 @@ impl Render for Workspace {
             .child(self.render_conflict_forecast(window, cx))
             .child(self.render_export_rules(window, cx))
             .child(self.render_offline(window, cx))
+            .child(self.render_test_commits(window, cx))
             .child(self.render_only_here(window, cx))
             .child(self.render_branch_versions(window, cx))
             .child(self.render_optimize(window, cx))

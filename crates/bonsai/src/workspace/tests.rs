@@ -561,6 +561,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.conflict-forecast",
         "repository.export-rules",
         "repository.prepare-offline",
+        "repository.test-commits",
         "repository.branch-versions",
         "repository.optimize",
         "repository.check",
@@ -8296,4 +8297,85 @@ fn gets_a_shallow_clone_ready_to_work_offline(cx: &mut TestAppContext) {
         .run(&git.command(["rev-list", "--count", "HEAD"]).cwd(&root))
         .unwrap();
     assert_eq!(log.stdout_lossy().trim(), "3");
+}
+
+#[gpui_kit::test]
+fn tests_every_commit_of_a_branch(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let git = Git::locate(None).unwrap();
+    let run = |args: &[&str]| {
+        let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+        full.extend_from_slice(args);
+        git.run(&git.command(full).cwd(&root)).unwrap();
+    };
+    let commit = |status: &str, message: &str| {
+        std::fs::write(root.join("status"), status).unwrap();
+        std::fs::write(root.join("notes"), message).unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", message]);
+    };
+    commit("0", "Start");
+    run(&["switch", "-qc", "feature"]);
+    commit("0", "Works");
+    commit("1", "Breaks");
+    commit("0", "Fixed");
+    let data = tempfile::tempdir().unwrap();
+    // The test copy goes in Bonsai's cache, here a scratch folder.
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::TestCommits);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.test_commits_dialog().cloned().unwrap()
+    });
+    // No upstream or remote: nothing to test against yet.
+    dialog.read_with(cx, |dialog, _| assert_eq!(dialog.commits().len(), 0));
+    dialog.update_in(cx, |dialog, window, cx| {
+        dialog.set_base("main", window, cx);
+        dialog.set_command("exit $(cat status)", window, cx);
+    });
+    cx.run_until_parked();
+    dialog.read_with(cx, |dialog, _| {
+        let summaries: Vec<&str> = dialog
+            .commits()
+            .iter()
+            .map(|c| c.summary.as_str())
+            .collect();
+        assert_eq!(summaries, ["Works", "Breaks", "Fixed"]);
+    });
+    dialog.update(cx, |dialog, cx| {
+        dialog.set_stop_at_failure(false, cx);
+        dialog.set_worktree_root(data.path().to_path_buf());
+        dialog.run(false, cx);
+    });
+    cx.run_until_parked();
+    dialog.read_with(cx, |dialog, _| {
+        assert!(!dialog.is_running());
+        let outcomes: Vec<Option<bonsai_git::TestOutcome>> = dialog
+            .rows()
+            .iter()
+            .map(|row| match row {
+                super::RowState::Done(result) => Some(result.outcome),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                Some(bonsai_git::TestOutcome::Passed),
+                Some(bonsai_git::TestOutcome::Failed(Some(1))),
+                Some(bonsai_git::TestOutcome::Passed)
+            ]
+        );
+    });
+    // The repository's own checkout didn't move.
+    let branch = git
+        .run(&git.command(["branch", "--show-current"]).cwd(&root))
+        .unwrap();
+    assert_eq!(branch.stdout_lossy().trim(), "feature");
 }
