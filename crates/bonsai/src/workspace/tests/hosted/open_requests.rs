@@ -30,6 +30,8 @@ pub(super) struct Seen {
     /// Whether it was asked for on the main thread, where the host was
     /// told how to tell ([`Host::tell_main_thread`]).
     on_main: bool,
+    /// What it sent.
+    body: Vec<u8>,
 }
 
 impl Seen {
@@ -39,6 +41,11 @@ impl Seen {
 
     pub(super) fn on_main(&self) -> bool {
         self.on_main
+    }
+
+    /// Whether what it sent holds `text`.
+    pub(super) fn sent(&self, text: &str) -> bool {
+        String::from_utf8_lossy(&self.body).contains(text)
     }
 }
 
@@ -315,6 +322,7 @@ impl HttpClient for Host {
             url: request.url.clone(),
             not_modified,
             on_main: self.on_main.lock().unwrap().as_ref().is_some_and(|on| on()),
+            body: request.body.clone(),
         });
         let response = if let Some((status, headers, body)) = failed {
             if status == 0 {

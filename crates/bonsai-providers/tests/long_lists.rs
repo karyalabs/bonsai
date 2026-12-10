@@ -628,7 +628,10 @@ fn github_says_when_it_lists_as_many_files_as_it_ever_does() {
         ),
         get(
             format!("{}&page=2", url(0)),
-            next(github_files(100..200), "https://elsewhere.test/files?page=3"),
+            next(
+                github_files(100..200),
+                "https://elsewhere.test/files?page=3",
+            ),
         ),
         get(format!("{}&page=3", url(0)), github_files(200..204)),
     ];
@@ -1254,7 +1257,9 @@ fn does_not_count_the_next_files_header_in_a_combined_diff() {
     assert_eq!(count_lines(combined), (2, 2));
     // The same after a hunk whose header is otherwise unreadable.
     assert_eq!(
-        count_lines("@@ here @@\n-a\n+b\ndiff --git a/y b/y\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d"),
+        count_lines(
+            "@@ here @@\n-a\n+b\ndiff --git a/y b/y\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d"
+        ),
         (2, 2)
     );
 }
