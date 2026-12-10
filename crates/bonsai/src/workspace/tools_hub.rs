@@ -124,6 +124,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::ShieldCheck,
             ),
             tool(
+                "repository.anonymized-copy",
+                "Save Anonymized Copy",
+                "The same history with every name, message and file replaced, to share in a bug report.",
+                LucideIcon::VenetianMask,
+            ),
+            tool(
                 "repository.save-bundle",
                 "Save as Bundle",
                 "Back up every local branch and tag in one file, or move the repository without a server.",

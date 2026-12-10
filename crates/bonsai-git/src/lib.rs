@@ -6,6 +6,7 @@
 //! through [`Repository`].
 
 mod absorb;
+mod anonymize;
 mod archive;
 mod bisect;
 mod blame;

@@ -493,6 +493,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.git-flow",
         "repository.apply-patch",
         "repository.save-bundle",
+        "repository.anonymized-copy",
         "repository.save-bundle-since",
         "repository.fetch-bundle",
         "repository.split-folder",
