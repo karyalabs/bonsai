@@ -1626,6 +1626,7 @@ mod hosted {
     };
 
     mod detail_rows;
+    mod failed_reads;
     mod flows;
     mod forks_and_queues;
     mod hosts;

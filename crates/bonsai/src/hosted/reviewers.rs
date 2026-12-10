@@ -120,11 +120,19 @@ impl HostedView {
         let Some(item) = self.selected() else {
             return;
         };
-        if item.pull.is_none() || self.reviewer_states.contains_key(&item.number) {
+        if item.pull.is_none() {
             return;
         }
         let number = item.number;
-        self.reviewer_states.insert(number, ReviewerStates::Loading);
+        // The wait after a read that failed ended while another pull
+        // request showed: read now.
+        let due = self.reviewer_retries.take_due(number);
+        if self.reviewer_states.contains_key(&number) && !due {
+            return;
+        }
+        self.reviewer_states
+            .entry(number)
+            .or_insert(ReviewerStates::Loading);
         self.fetch_reviewer_states(number, cx);
     }
 
@@ -150,19 +158,40 @@ impl HostedView {
                     return;
                 }
                 let states = match result {
-                    Ok(states) => states,
-                    // What was shown stays. Before, a failed read went
-                    // back to the reviewers as asked.
-                    Err(_)
+                    Ok(states) => {
+                        this.reviewer_retries.succeeded(number);
+                        states
+                    }
+                    Err(error) => {
+                        // Read again by itself when that may work, as
+                        // the list, the checks and the line comments
+                        // are. Before, reviews that failed to load were
+                        // never asked for again: the reviewers showed as
+                        // asked, as if nobody had reviewed.
+                        let again = this.part_failed(
+                            |this| &mut this.reviewer_retries,
+                            number,
+                            &error,
+                            |this, number, cx| this.fetch_reviewer_states(number, cx),
+                            cx,
+                        );
+                        if !again {
+                            // A host that won't say isn't one that
+                            // couldn't: nothing is out of date.
+                            this.reviewer_retries.succeeded(number);
+                        }
+                        // What was shown stays. Before, a failed read
+                        // went back to the reviewers as asked.
                         if matches!(
                             this.reviewer_states.get(&number),
                             Some(ReviewerStates::Loaded(_))
-                        ) =>
-                    {
-                        return;
+                        ) {
+                            cx.notify();
+                            return;
+                        }
+                        // Until it is read, the reviewers as asked.
+                        None
                     }
-                    // A host that won't say leaves the reviewers as asked.
-                    Err(_) => None,
                 };
                 this.reviewer_states
                     .insert(number, ReviewerStates::Loaded(states));
@@ -185,6 +214,14 @@ impl HostedView {
             .into_iter()
             .map(|s| s.reviewer)
             .collect()
+    }
+
+    /// Why where pull request `number`'s reviews stand is as last read
+    /// (or, never read, as the pull request lists its reviewers), when
+    /// reading it failed and is tried again.
+    #[must_use]
+    pub fn reviewers_stale(&self, number: u64) -> Option<&str> {
+        self.reviewer_retries.stale(number)
     }
 
     /// Where pull request `number`'s reviews stand, once read.
@@ -663,6 +700,13 @@ impl HostedView {
                 .flex_col()
                 .gap(px(6.))
                 .child(row)
+                .children(this.reviewers_stale(item.number).map(|why| {
+                    super::stale_note(
+                        "hosted.reviewers.stale",
+                        format!("Reviews not updated. {why}"),
+                        cx,
+                    )
+                }))
                 .children(dismiss)
                 .into_any_element(),
         )

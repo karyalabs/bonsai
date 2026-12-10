@@ -6,13 +6,112 @@
 //! shown stays until the new answer is in, so nothing flashes empty, and
 //! the selection, scrolling and anything being written stay as they were.
 
-use std::time::Instant;
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 
-use gpui_kit::Context;
+use gpui_kit::{Context, SharedString, Task};
 
 use super::{Availability, HostedView, Item};
 
-use super::watch::REFRESH_AFTER;
+use super::watch::{REFRESH_AFTER, Watch, epoch_now};
+
+/// How often a part of an item would be read with all well: the first
+/// read again after one failed waits twice this (40 s), and each further
+/// failure doubles it, up to five minutes (see [`Watch::wait`]).
+pub(super) const PART_RETRY: Duration = Duration::from_secs(20);
+
+/// The reads of one part of the items (a conversation, where the reviews
+/// stand) that failed, by the item's number: why, and when each is made
+/// again by itself. As the list, the checks and the line comments do:
+/// later after each failure, not before a host that limits requests says
+/// to, and not at all when asking again can't help (a sign-in refused,
+/// something that isn't there).
+#[derive(Default)]
+pub(super) struct Retries {
+    /// Why the part shown couldn't be read again: it stays, as last read.
+    stale: HashMap<u64, SharedString>,
+    watch: HashMap<u64, Watch>,
+    /// Reads it again once the wait is over.
+    task: HashMap<u64, Task<()>>,
+    /// The wait is over, and the item wasn't showing: read as it next is.
+    due: HashSet<u64>,
+}
+
+impl Retries {
+    /// Why item `number`'s part wasn't updated, when its last read
+    /// failed.
+    pub(super) fn stale(&self, number: u64) -> Option<&str> {
+        self.stale.get(&number).map(SharedString::as_ref)
+    }
+
+    /// Whether the wait after item `number`'s failed read is over and it
+    /// hasn't been read since; no longer, once asked.
+    pub(super) fn take_due(&mut self, number: u64) -> bool {
+        self.due.remove(&number)
+    }
+
+    /// Item `number`'s part was read: only its own waits end, another
+    /// item's read again still waits for its own.
+    pub(super) fn succeeded(&mut self, number: u64) {
+        self.stale.remove(&number);
+        self.watch.remove(&number);
+        self.task.remove(&number);
+        self.due.remove(&number);
+    }
+
+    /// Another repository or account: nothing of the old one's is read
+    /// again.
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl HostedView {
+    /// Reading a part of item `number` failed with `error`: keeps why,
+    /// and when reading again may work (the network's trouble, the
+    /// host's, or a rate limit) has `again` run once the wait is over.
+    /// `again` is told whether the item shows then; when it doesn't, the
+    /// part is due as the item next shows (see [`Retries::take_due`]).
+    /// Returns whether it will be read again.
+    pub(super) fn part_failed(
+        &mut self,
+        retries: fn(&mut Self) -> &mut Retries,
+        number: u64,
+        error: &bonsai_providers::Error,
+        again: fn(&mut Self, u64, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = cx.background_executor().now();
+        let held = retries(self);
+        held.stale.insert(number, error.to_string().into());
+        held.due.remove(&number);
+        let watch = held.watch.entry(number).or_default();
+        if !watch.failed(error, PART_RETRY, epoch_now(), now) {
+            held.task.remove(&number);
+            return false;
+        }
+        let wait = watch.wait(PART_RETRY);
+        let retry = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                // Not if it was read since.
+                if !retries(this).stale.contains_key(&number) {
+                    return;
+                }
+                if this.shown && this.selected == Some(number) {
+                    again(this, number, cx);
+                } else {
+                    retries(this).due.insert(number);
+                }
+                cx.notify();
+            });
+        });
+        retries(self).task.insert(number, retry);
+        true
+    }
+}
 
 /// A part of an item's detail that is read from the host on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

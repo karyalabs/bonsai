@@ -179,6 +179,33 @@ pub(super) fn branch_chip(name: String, cx: &App) -> impl IntoElement {
         .child(name)
 }
 
+/// A line inside an item's detail saying that what is beside it couldn't
+/// be read again, and why: it shows as it was last read.
+pub(crate) fn stale_note(
+    id: &'static str,
+    text: String,
+    cx: &App,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let theme = UiTheme::read(cx);
+    let c = &theme.colors;
+    div()
+        .id(id)
+        .debug_selector(|| id.into())
+        .flex()
+        .items_start()
+        .gap(px(6.))
+        .text_xs()
+        .text_color(c.muted_foreground)
+        .child(
+            div().pt(px(1.)).child(
+                lucide(LucideIcon::TriangleExclamationPoint)
+                    .size(px(12.))
+                    .text_color(c.warning),
+            ),
+        )
+        .child(div().min_w_0().child(text))
+}
+
 /// The line over a list that couldn't be read again, saying so and why:
 /// what's below it is as it was last read.
 pub(crate) fn not_updated(

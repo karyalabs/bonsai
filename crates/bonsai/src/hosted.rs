@@ -64,7 +64,7 @@ pub use conversation::{Conversation, count_reaction};
 pub(crate) use conversation::{EntryAt, timeline_order};
 pub use detail::DetailSection;
 pub use display::{due_text, parse_time, pull_state_color, pull_state_icon, pull_state_label};
-pub(crate) use display::{label_color, not_updated};
+pub(crate) use display::{label_color, not_updated, stale_note};
 pub use edit::{Editing, RepoLabels};
 pub use files::Files;
 pub use lines::{SuggestedChange, line_numbers, line_text, range_target};
@@ -73,6 +73,7 @@ pub use list::{Involves, matches_query};
 pub use menus::{Candidates, Milestones};
 pub use merge::MergeKey;
 pub use merge_options::{MergeMessage, MergedHere};
+pub use reviewers::ReviewerStates;
 pub use search::SearchStatus;
 
 use actions::ForkState;
@@ -552,6 +553,12 @@ pub struct HostedView {
     review_watch: std::collections::HashMap<u64, watch::Watch>,
     /// Reads them again once that wait is over, by number.
     review_retry: std::collections::HashMap<u64, Task<()>>,
+    /// The conversations that couldn't be read, and when each is read
+    /// again.
+    conversation_retries: fresh::Retries,
+    /// The pull requests whose reviews couldn't be read, and when each
+    /// is read again.
+    reviewer_retries: fresh::Retries,
     /// The list's error is a sign-in that expired or was revoked.
     sign_in_expired: bool,
     /// Why the rows listed couldn't be read again, when they couldn't:
@@ -952,6 +959,8 @@ impl HostedView {
             review_stale: std::collections::HashMap::new(),
             review_watch: std::collections::HashMap::new(),
             review_retry: std::collections::HashMap::new(),
+            conversation_retries: fresh::Retries::default(),
+            reviewer_retries: fresh::Retries::default(),
             readiness: std::collections::HashMap::new(),
             readiness_refresh: None,
             readiness_retried: None,
@@ -1177,6 +1186,8 @@ impl HostedView {
             self.repository_setting = None;
             self.read_for.clear();
             self.conversations.clear();
+            self.conversation_retries.clear();
+            self.reviewer_retries.clear();
             self.events.clear();
             self.files.clear();
             self.files_head.clear();
