@@ -508,7 +508,7 @@ impl Repository {
 
     /// The remote a shallow clone's older history comes from: the one the
     /// current branch tracks, else `origin`, else the first.
-    fn history_remote(&self) -> Result<String> {
+    pub(crate) fn history_remote(&self) -> Result<String> {
         let git = self.git();
         let read = |args: &[&str]| -> Result<String> {
             Ok(git
@@ -542,19 +542,29 @@ impl Repository {
 
     /// Fetches the history a shallow clone left out (`fetch --unshallow`).
     pub fn fetch_full_history(&self) -> Result<()> {
-        self.git().run(
-            &self
-                .git()
-                .command([
-                    "fetch",
-                    "--unshallow",
-                    "--quiet",
-                    "--",
-                    &self.history_remote()?,
-                ])
-                .cwd(self.root()),
-        )?;
-        Ok(())
+        self.unshallow(None, None)
+    }
+
+    /// Like [`Self::fetch_full_history`], reporting progress and stopping
+    /// when cancelled.
+    pub(crate) fn unshallow(
+        &self,
+        progress: Option<crate::Progress>,
+        cancel: Option<crate::CancelToken>,
+    ) -> Result<()> {
+        let remote = self.history_remote()?;
+        let flag = if progress.is_some() {
+            "--progress"
+        } else {
+            "--quiet"
+        };
+        self.network(
+            ["fetch", "--unshallow", flag, "--", remote.as_str()]
+                .map(std::ffi::OsString::from)
+                .to_vec(),
+            progress,
+            cancel,
+        )
     }
 }
 

@@ -261,6 +261,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 "Pack objects so Git stays fast, and download what a partial clone left on the server.",
                 LucideIcon::Gauge,
             ),
+            tool(
+                "repository.prepare-offline",
+                "Get Ready to Work Offline",
+                "Download new commits, older history, file versions, Git LFS files and submodules before you lose the connection.",
+                LucideIcon::WifiOff,
+            ),
         ],
     ),
     (
