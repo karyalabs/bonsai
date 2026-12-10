@@ -614,6 +614,7 @@ fn parse_descriptions(bytes: &[u8]) -> BTreeMap<String, String> {
 
 fn parse_remotes(bytes: &[u8]) -> Vec<Remote> {
     let mut remotes: Vec<Remote> = Vec::new();
+    let mut renamed: Vec<(String, String)> = Vec::new();
     for entry in bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         let entry = String::from_utf8_lossy(entry);
         let Some((key, value)) = entry.split_once('\n') else {
@@ -626,10 +627,8 @@ fn parse_remotes(bytes: &[u8]) -> Vec<Remote> {
             continue;
         };
         if field == "bonsairenamedfrom" {
-            // Only for a remote that is there; never makes one up.
-            if let Some(remote) = remotes.iter_mut().find(|r| r.name == name) {
-                remote.renamed_default_from = Some(value.to_owned());
-            }
+            // Applied after the loop, and only to a remote that is there.
+            renamed.push((name.to_owned(), value.to_owned()));
             continue;
         }
         let index = remotes
@@ -653,6 +652,11 @@ fn parse_remotes(bytes: &[u8]) -> Vec<Remote> {
             "pushurl" if remote.push_url.is_none() => remote.push_url = Some(value.to_owned()),
             "pushurl" => remote.more_push_urls += 1,
             _ => {}
+        }
+    }
+    for (name, from) in renamed {
+        if let Some(remote) = remotes.iter_mut().find(|r| r.name == name) {
+            remote.renamed_default_from = Some(from);
         }
     }
     remotes

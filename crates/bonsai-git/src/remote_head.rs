@@ -139,17 +139,66 @@ impl Repository {
             .map(|output| output.stdout_lossy().trim().to_owned())
     }
 
-    fn set_config(&self, key: &str, value: &str) {
+    /// Writes a setting to this repository's config, trying again
+    /// briefly while another Git holds the config's lock.
+    fn set_config(&self, key: &str, value: Option<&str>) -> Result<()> {
         let git = self.git();
-        let _ = git.run(&git.command(["config", key, value]).cwd(self.root()));
+        let mut tries = 0;
+        loop {
+            let command = match value {
+                Some(value) => git.command(["config", key, value]),
+                None => git.command(["config", "--unset-all", key]),
+            };
+            match git.run_unchecked(&command.cwd(self.root())) {
+                // `--unset-all` exits 5 when there is nothing to unset.
+                Ok(output)
+                    if output.status.success()
+                        || (value.is_none() && output.status.code() == Some(5)) =>
+                {
+                    return Ok(());
+                }
+                Ok(output) if tries < 5 => {
+                    let _ = output;
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+                Ok(output) => {
+                    return Err(Error::Refused(format!(
+                        "Couldn't save {key}: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Remembers the remote's default branch, and when it moved since
+    /// Bonsai last saw it, which one it moved from
+    /// (`remote.<name>.bonsaiRenamedFrom`).
+    fn note_head(&self, remote: &str, head: &str, before: Option<&str>) -> Result<()> {
+        let key = format!("remote.{remote}.bonsaiLastHead");
+        let last = self.config_value(&key);
+        let from = before
+            .or(last.as_deref())
+            .filter(|old| *old != head)
+            .map(str::to_owned);
+        if let Some(from) = from {
+            self.set_config(&format!("remote.{remote}.bonsaiRenamedFrom"), Some(&from))?;
+        }
+        if last.as_deref() != Some(head) {
+            self.set_config(&key, Some(head))?;
+        }
+        Ok(())
     }
 
     /// After a fetch: asks a remote whose HEAD is missing, or points at a
-    /// branch that's gone, which branch is its default now. Each such state
-    /// is asked about once (`remote.<name>.bonsaiHeadAsked`), so a remote
-    /// that has no default, or a HEAD someone removed on purpose, costs no
-    /// trip on every later fetch. `followRemoteHEAD = never` is honoured.
-    /// Failures are left alone: the fetch itself went through.
+    /// branch that's gone, which branch is its default now. When Git
+    /// answers that the remote has none, that state is remembered
+    /// (`remote.<name>.bonsaiHeadAsked`), so it costs no trip on every
+    /// later fetch; a failed or cancelled ask is tried again next time.
+    /// `followRemoteHEAD = never` is honoured. Failures are left alone:
+    /// the fetch itself went through.
     pub(crate) fn refresh_remote_heads(&self, remote: Option<&str>, cancel: Option<CancelToken>) {
         let remotes: Vec<String> = match remote {
             // Only a configured remote, not a URL.
@@ -162,22 +211,50 @@ impl Repository {
             None => self.fetched_by_all(),
         };
         for remote in remotes {
-            if self.remote_head(&remote).is_some()
-                || self
-                    .config_value(&format!("remote.{remote}.followRemoteHEAD"))
-                    .is_some_and(|value| value == "never")
+            if self
+                .config_value(&format!("remote.{remote}.followRemoteHEAD"))
+                .is_some_and(|value| value == "never")
             {
                 continue;
             }
-            let state = self
-                .remote_head_target(&remote)
-                .map_or_else(|| "(none)".to_owned(), |old| format!("gone:{old}"));
+            if let Some(head) = self.remote_head(&remote) {
+                // Git 2.48+ may have moved it during the fetch.
+                let _ = self.note_head(&remote, &head, None);
+                continue;
+            }
+            // A remote that had nothing at first may have branches now.
+            let empty = self
+                .git()
+                .run(
+                    &self
+                        .git()
+                        .command([
+                            "for-each-ref",
+                            "--count=1",
+                            "--format=x",
+                            &format!("refs/remotes/{remote}/"),
+                        ])
+                        .cwd(self.root()),
+                )
+                .map_or(true, |output| output.stdout.is_empty());
+            let state = match self.remote_head_target(&remote) {
+                Some(old) => format!("gone:{old}"),
+                None if empty => "(none, empty)".to_owned(),
+                None => "(none)".to_owned(),
+            };
             let asked = format!("remote.{remote}.bonsaiHeadAsked");
             if self.config_value(&asked).as_deref() == Some(state.as_str()) {
                 continue;
             }
-            self.set_config(&asked, &state);
-            let _ = self.ask_remote_head(&remote, cancel.clone());
+            match self.ask_remote_head(&remote, cancel.clone()) {
+                Ok(()) => {
+                    let _ = self.set_config(&asked, None);
+                }
+                Err(error) if no_default(&error) => {
+                    let _ = self.set_config(&asked, Some(&state));
+                }
+                Err(_) => {}
+            }
         }
     }
 
@@ -217,7 +294,7 @@ impl Repository {
     }
 
     /// `git remote set-head --auto`, noting a rename when the remote's
-    /// default moved away from a branch it no longer has.
+    /// default moved.
     fn ask_remote_head(&self, remote: &str, cancel: Option<CancelToken>) -> Result<()> {
         let before = self.remote_head_target(remote);
         self.network(
@@ -227,26 +304,8 @@ impl Repository {
             None,
             cancel,
         )?;
-        let gone = |branch: &str| {
-            self.git()
-                .run(
-                    &self
-                        .git()
-                        .command([
-                            "rev-parse",
-                            "--quiet",
-                            "--verify",
-                            &format!("refs/remotes/{remote}/{branch}"),
-                        ])
-                        .cwd(self.root()),
-                )
-                .is_err()
-        };
-        if let (Some(old), Some(new)) = (before, self.remote_head(remote))
-            && old != new
-            && gone(&old)
-        {
-            self.set_config(&format!("remote.{remote}.bonsaiRenamedFrom"), &old);
+        if let Some(new) = self.remote_head(remote) {
+            self.note_head(remote, &new, before.as_deref())?;
         }
         Ok(())
     }
@@ -329,6 +388,36 @@ impl Repository {
         if moved.renames() {
             self.rename_branch(&moved.branch, &moved.new)?;
         }
+        // Once nothing tracks the old default, a later branch by its name
+        // that goes away is no rename.
+        let old = format!("refs/remotes/{}/{}", moved.remote, moved.old);
+        let still = self
+            .git()
+            .run_unchecked(
+                &self
+                    .git()
+                    .command(["for-each-ref", "--format=%(upstream)", "refs/heads/"])
+                    .cwd(self.root()),
+            )?
+            .stdout_lossy()
+            .lines()
+            .any(|line| line == old);
+        if !still {
+            let _ = self.set_config(&format!("remote.{}.bonsaiRenamedFrom", moved.remote), None);
+        }
         Ok(())
     }
+}
+
+/// Whether Git answered that the remote has no default branch it can
+/// follow, rather than failing to reach it.
+fn no_default(error: &Error) -> bool {
+    let text = error.to_string();
+    [
+        "Cannot determine remote HEAD",
+        "Multiple remote HEAD branches",
+        "Not a valid ref",
+    ]
+    .iter()
+    .any(|said| text.contains(said))
 }

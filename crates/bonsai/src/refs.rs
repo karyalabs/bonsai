@@ -6670,22 +6670,13 @@ impl Render for RefsPanel {
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let moved = moved.clone();
-                                        let action = action.clone();
-                                        // Undo would rename it back but keep
-                                        // the new upstream: record none.
-                                        this.model.update(cx, |model, cx| {
-                                            model.run_with(
-                                                action,
-                                                UndoHints {
-                                                    irreversible: true,
-                                                    ..UndoHints::default()
-                                                },
-                                                move |repository| {
-                                                    repository.follow_default_branch(&moved)
-                                                },
-                                                cx,
-                                            );
-                                        });
+                                        this.run(
+                                            action.clone(),
+                                            move |repository| {
+                                                repository.follow_default_branch(&moved)
+                                            },
+                                            cx,
+                                        );
                                     })),
                             ),
                         ),

@@ -67,6 +67,17 @@ fn follows_a_default_branch_the_remote_renamed() {
         "origin/main"
     );
     assert_eq!(defaults_moved(&repository.snapshot().unwrap()), Vec::new());
+    // Nothing tracks master any more, so the rename is forgotten.
+    let git_bin = Git::locate(None).unwrap();
+    assert!(
+        git_bin
+            .run(
+                &git_bin
+                    .command(["config", "remote.origin.bonsaiRenamedFrom"])
+                    .cwd(&work)
+            )
+            .is_err()
+    );
     // Following twice is refused rather than doing something else.
     assert!(repository.follow_default_branch(&moved[0]).is_err());
 }
@@ -163,5 +174,22 @@ fn a_remote_without_a_default_is_asked_once() {
                     .cwd(&work)
             )
             .is_err()
+    );
+}
+
+#[test]
+fn a_rename_fetched_without_pruning_shows_once_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, repository) = server_and_clone(dir.path());
+    git(&server, &["branch", "-m", "master", "main"]);
+    git(&server, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    repository.fetch(None, false, None, None).unwrap();
+    assert_eq!(defaults_moved(&repository.snapshot().unwrap()), Vec::new());
+    repository.fetch(None, true, None, None).unwrap();
+    let moved = defaults_moved(&repository.snapshot().unwrap());
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(
+        (moved[0].old.as_str(), moved[0].new.as_str()),
+        ("master", "main")
     );
 }
