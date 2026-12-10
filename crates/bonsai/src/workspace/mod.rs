@@ -1093,11 +1093,25 @@ impl Workspace {
                 },
             );
             let bisect_history = history.downgrade();
-            let bisect_events = cx.subscribe(&bisect, move |this, _, event: &BisectEvent, cx| {
-                let BisectEvent::ShowCommit(oid) = event;
-                let _ = bisect_history.update(cx, |history, cx| history.reveal(oid, cx));
-                this.set_section(Section::History, cx);
-            });
+            let bisect_model = model.entity_id();
+            let bisect_events =
+                cx.subscribe(
+                    &bisect,
+                    move |this, _, event: &BisectEvent, cx| match event {
+                        BisectEvent::ShowCommit(oid) => {
+                            let _ =
+                                bisect_history.update(cx, |history, cx| history.reveal(oid, cx));
+                            this.set_section(Section::History, cx);
+                        }
+                        BisectEvent::OpenAfter(name, path) => {
+                            this.open_after
+                                .push((bisect_model, name.clone(), path.clone()));
+                        }
+                        BisectEvent::RemoveWorktree { home, path } => {
+                            this.remove_bisect_worktree(home.clone(), path.clone(), cx);
+                        }
+                    },
+                );
             self.tabs.push(RepositoryTab {
                 id: self.next_tab_id,
                 title,
@@ -1590,6 +1604,70 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.show_purge(None, window, cx);
+    }
+
+    /// Removes a worktree Bonsai made to bisect in, through the worktree
+    /// it came from, then closes its tab and shows that one. One with work
+    /// of its own stays open, and says what.
+    fn remove_bisect_worktree(&mut self, home: PathBuf, path: PathBuf, cx: &mut Context<Self>) {
+        let git = match self.git.clone() {
+            Ok(git) => git,
+            Err(error) => {
+                self.message = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let removing = (home.clone(), path.clone());
+        let task = cx.background_spawn(async move {
+            Repository::discover(&git, &home)
+                .and_then(|repository| repository.remove_bisect_worktree(&path))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let (home, path) = removing;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.message = Some(
+                        format!(
+                            "Couldn't remove the bisect worktree at {}. {error}",
+                            path.display()
+                        )
+                        .into(),
+                    );
+                    if let Some(tab) = this
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.model.read(cx).repository().root() == path)
+                    {
+                        tab.bisect.update(cx, BisectBar::removal_failed);
+                    }
+                    cx.notify();
+                    return;
+                }
+                if let Some(index) = this
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.model.read(cx).repository().root() == path)
+                {
+                    this.close_tab(index, cx);
+                }
+                this.forget_recent(&path, cx);
+                if let Err(error) = this.open_path(&home, true, cx) {
+                    this.message = Some(error);
+                }
+                this.toasts.update(cx, |toasts, cx| {
+                    toasts.push(
+                        "workspace.bisect-worktree",
+                        Notice::new("Removed the bisect worktree")
+                            .timeout(std::time::Duration::from_secs(6)),
+                        cx,
+                    );
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Marks the commit checked out as bad and opens History to pick a

@@ -440,3 +440,104 @@ fn a_failed_take_back_keeps_the_bisect() {
 
     assert_eq!(repository.bisect_state().unwrap().unwrap(), before);
 }
+
+#[test]
+fn moves_a_bisect_to_its_own_worktree_leaving_changes_alone() {
+    let (dir, repository, commits) = fixture();
+    let root = dir.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let path = elsewhere.path().join("bisect");
+    // Work in progress that a bisect's checkouts would get in the way of.
+    std::fs::write(root.join("value.txt"), "half-done\n").unwrap();
+    repository
+        .bisect_mark_commit(&commits[15], BisectVerdict::Bad, BisectGoal::Bug)
+        .unwrap();
+
+    repository.move_bisect_to_worktree(&path).unwrap();
+    assert_eq!(repository.bisect_state().unwrap(), None);
+    assert_eq!(run(root, &["symbolic-ref", "--short", "HEAD"]), "main");
+    assert_eq!(
+        std::fs::read_to_string(root.join("value.txt")).unwrap(),
+        "half-done\n"
+    );
+
+    let worktree = Repository::discover(&git(), &path).unwrap();
+    assert_eq!(
+        worktree.bisect_worktree_home().as_deref(),
+        Some(repository.root())
+    );
+    assert_eq!(repository.bisect_worktree_home(), None);
+    let state = worktree
+        .bisect_mark_commit(&commits[0], BisectVerdict::Good, BisectGoal::Bug)
+        .unwrap();
+    assert_eq!(state.candidates, 15);
+    // The checkouts happen there.
+    assert_ne!(run(&path, &["rev-parse", "HEAD"]), commits[15]);
+    assert_eq!(run(root, &["rev-parse", "HEAD"]), commits[15]);
+
+    // Work of its own keeps it.
+    std::fs::write(path.join("log.txt"), "test output\n").unwrap();
+    let refused = repository.remove_bisect_worktree(&path).unwrap_err();
+    assert!(refused.to_string().contains("log.txt"), "{refused}");
+    std::fs::remove_file(path.join("log.txt")).unwrap();
+    run(&path, &["commit", "-q", "--allow-empty", "-m", "A note"]);
+    let refused = repository.remove_bisect_worktree(&path).unwrap_err();
+    assert!(refused.to_string().contains("no branch has"), "{refused}");
+    run(&path, &["switch", "-q", "-c", "note"]);
+
+    // Done, it goes through the worktree it came from, bisect and all.
+    repository.remove_bisect_worktree(&path).unwrap();
+    assert!(!path.exists());
+
+    // A folder that's taken gets a number.
+    let free = repository.bisect_worktree_path();
+    assert!(!free.exists());
+    assert!(free.to_string_lossy().ends_with("-bisect"));
+    std::fs::create_dir(&free).unwrap();
+    let next = repository.bisect_worktree_path();
+    std::fs::remove_dir(&free).unwrap();
+    assert!(next.to_string_lossy().ends_with("-bisect-2"));
+}
+
+#[test]
+fn leaves_a_bisect_where_it_was_when_it_cant_go_back() {
+    let (dir, repository, commits) = fixture();
+    let root = dir.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let path = elsewhere.path().join("bisect");
+    repository.bisect_start("main", &[&commits[0]]).unwrap();
+    let testing = run(root, &["rev-parse", "HEAD"]);
+    // A change to a file that differs where the bisect started: going
+    // back would overwrite it.
+    std::fs::write(root.join("value.txt"), "debugging\n").unwrap();
+
+    assert!(repository.move_bisect_to_worktree(&path).is_err());
+    assert!(!path.exists());
+    assert!(repository.bisect_state().unwrap().is_some());
+    assert_eq!(run(root, &["rev-parse", "HEAD"]), testing);
+    assert_eq!(
+        std::fs::read_to_string(root.join("value.txt")).unwrap(),
+        "debugging\n"
+    );
+    assert_eq!(repository.worktrees().unwrap().len(), 1);
+}
+
+#[test]
+fn removes_a_bisect_worktree_over_commits_no_branch_has() {
+    let (dir, repository, commits) = fixture();
+    let root = dir.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let path = elsewhere.path().join("bisect");
+    run(root, &["checkout", "-q", "--detach"]);
+    run(root, &["branch", "-q", "-D", "main"]);
+    repository.bisect_start("HEAD", &[&commits[0]]).unwrap();
+    repository.move_bisect_to_worktree(&path).unwrap();
+    // A file renamed while testing is listed by its new name.
+    run(&path, &["mv", "value.txt", "renamed.txt"]);
+    let refused = repository.remove_bisect_worktree(&path).unwrap_err();
+    assert!(refused.to_string().contains("renamed.txt"), "{refused}");
+    assert!(!refused.to_string().contains("and 1 more"), "{refused}");
+    run(&path, &["mv", "renamed.txt", "value.txt"]);
+    repository.remove_bisect_worktree(&path).unwrap();
+    assert!(!path.exists());
+}

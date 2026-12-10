@@ -2,6 +2,7 @@
 //! introduced a bug (CONTEXT.md: Bisect).
 
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use crate::{Error, InProgress, Oid, Repository, Result};
 
@@ -591,6 +592,186 @@ fn unquote_names(text: &str) -> Vec<String> {
         words.push(word);
     }
     words
+}
+
+/// The file in a worktree's own Git folder that says Bonsai made it to
+/// bisect in, holding the main worktree's path.
+const BISECT_WORKTREE_MARKER: &str = "bonsai-bisect";
+
+impl Repository {
+    /// A free folder next to this worktree for bisecting in: `<name>-bisect`,
+    /// numbered when taken, or still registered as a worktree after its
+    /// folder was deleted.
+    #[must_use]
+    pub fn bisect_worktree_path(&self) -> PathBuf {
+        let registered: Vec<PathBuf> = self
+            .worktrees()
+            .map_or_default(|list| list.into_iter().map(|w| w.path).collect());
+        let root = self.root();
+        let name = root
+            .file_name()
+            .map_or_else(|| "repository".into(), |name| name.to_string_lossy());
+        let parent = root.parent().unwrap_or(root);
+        (1..=1000)
+            .map(|n| {
+                parent.join(if n == 1 {
+                    format!("{name}-bisect")
+                } else {
+                    format!("{name}-bisect-{n}")
+                })
+            })
+            .find(|path| !path.exists() && !registered.contains(path))
+            .unwrap_or_else(|| parent.join(format!("{name}-bisect")))
+    }
+
+    /// Moves the bisect in progress to a new worktree at `path`, so its
+    /// checkouts leave this one, and its uncommitted changes, alone: the
+    /// marks are replayed there, and this worktree goes back to where the
+    /// bisect started.
+    ///
+    /// # Errors
+    /// When no bisect is in progress, or Git can't make the worktree or
+    /// replay the marks; this worktree's bisect is then left as it was.
+    pub fn move_bisect_to_worktree(&self, path: &Path) -> Result<()> {
+        if self.in_progress() != Some(InProgress::Bisect) {
+            return Err(Error::Refused("No bisect is in progress.".to_owned()));
+        }
+        let log = self.bisect_git(["bisect", "log"])?;
+        let git = self.git();
+        git.run(
+            &git.command([
+                OsString::from("worktree"),
+                "add".into(),
+                "--detach".into(),
+                path.as_os_str().to_owned(),
+                "HEAD".into(),
+            ])
+            .cwd(self.root()),
+        )?;
+        let moved = Self::discover(git, path).and_then(|worktree| {
+            std::fs::write(
+                worktree.git_dir().join(BISECT_WORKTREE_MARKER),
+                self.root().to_string_lossy().as_bytes(),
+            )
+            .map_err(|source| Error::Io {
+                path: worktree.git_dir().join(BISECT_WORKTREE_MARKER),
+                source,
+            })?;
+            worktree.bisect_replay(&log)
+        });
+        // Going back can fail too, such as for a file changed while
+        // testing a commit: then nothing has moved.
+        if let Err(error) = moved.and_then(|()| self.bisect_reset()) {
+            let _ = self.remove_worktree(path, true);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Removes the worktree at `path` that Bonsai made to bisect in, with
+    /// its bisect, unless something there would be lost: changed or new
+    /// files, or commits made there that no branch or tag has.
+    ///
+    /// # Errors
+    /// When the worktree has such work, saying what, or Git fails.
+    pub fn remove_bisect_worktree(&self, path: &Path) -> Result<()> {
+        let git = self.git();
+        let there = |args: &[&str]| -> Result<String> {
+            Ok(git.run(&git.command(args).cwd(path))?.stdout_lossy())
+        };
+        let changed = there(&["status", "--porcelain", "-z", "--untracked-files=normal"])?;
+        let mut changed_names: Vec<&str> = Vec::new();
+        let mut records = changed.split('\0');
+        while let Some(record) = records.next() {
+            if let Some(name) = record.get(3..).filter(|name| !name.is_empty()) {
+                changed_names.push(name);
+            }
+            // A rename or copy is followed by its old name, with no status.
+            if record.starts_with(['R', 'C'])
+                || record.get(1..2).is_some_and(|y| y == "R" || y == "C")
+            {
+                records.next();
+            }
+        }
+        let changed = changed_names;
+        if !changed.is_empty() {
+            let shown = changed
+                .iter()
+                .take(3)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = changed.len().saturating_sub(3);
+            return Err(Error::Refused(format!(
+                "It has changes of its own: {shown}{}. Keep what you need, discard the rest, then try again.",
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            )));
+        }
+        // The commits the bisect tests are in its own refs, or where it
+        // started, even when no branch has them.
+        let mut keep = vec![
+            "rev-list".to_owned(),
+            "--max-count=1".to_owned(),
+            "HEAD".to_owned(),
+            "--not".to_owned(),
+            "--glob=refs/bisect/*".to_owned(),
+            "--branches".to_owned(),
+            "--tags".to_owned(),
+            "--remotes".to_owned(),
+        ];
+        if let Ok(start) = there(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "BISECT_START",
+        ]) && let Ok(start) = std::fs::read_to_string(start.trim())
+            && start.trim().len() >= 40
+            && start.trim().chars().all(|c| c.is_ascii_hexdigit())
+        {
+            keep.push(start.trim().to_owned());
+        }
+        let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+        let unsaved = there(&keep)?;
+        if !unsaved.trim().is_empty() {
+            return Err(Error::Refused(
+                "It has commits no branch has. Make a branch for them there, then try again."
+                    .to_owned(),
+            ));
+        }
+        // Checked above; `--force` also lets Git remove one with
+        // submodules, which it refuses otherwise.
+        git.run(
+            &git.command([
+                OsString::from("worktree"),
+                "remove".into(),
+                "--force".into(),
+                path.as_os_str().to_owned(),
+            ])
+            .cwd(self.root()),
+        )?;
+        Ok(())
+    }
+
+    /// For a worktree Bonsai made to bisect in: the worktree it was moved
+    /// from, which removing this one goes through.
+    #[must_use]
+    pub fn bisect_worktree_home(&self) -> Option<PathBuf> {
+        let bytes = std::fs::read(self.git_dir().join(BISECT_WORKTREE_MARKER)).ok()?;
+        let home = PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
+        if home.exists() {
+            return Some(home);
+        }
+        // Moved or renamed since: the main worktree will do.
+        self.worktrees()
+            .ok()?
+            .into_iter()
+            .map(|worktree| worktree.path)
+            .find(|path| path != self.root() && path.exists())
+    }
 }
 
 #[cfg(test)]
