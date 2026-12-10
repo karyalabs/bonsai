@@ -11,7 +11,6 @@ fn git(dir: &Path, args: &[&str]) -> String {
             "-c",
             "init.defaultBranch=main",
         ])
-        .args(["-c", "protocol.file.allow=always"])
         .args(args)
         .current_dir(dir)
         .output()
@@ -58,11 +57,14 @@ fn stages_around_a_repository_inside() {
 
     let snapshot = repository.snapshot().unwrap();
     assert_eq!(
-        repository.nested_repositories(&snapshot.changes, &snapshot.submodules),
+        repository.nested_repositories(&snapshot.changes),
         [NestedRepository {
             path: PathBuf::from("vendor/lib"),
             url: Some("https://example.com/lib.git".into()),
             staged: false,
+            present: true,
+            unborn: false,
+            unpushed: true,
         }]
     );
 
@@ -88,7 +90,7 @@ fn adds_one_staged_by_mistake_as_a_submodule() {
     // As a plain `git add` does, with a warning nobody reads.
     git(&root, &["add", "vendor/lib"]);
     let snapshot = repository.snapshot().unwrap();
-    let nested = repository.nested_repositories(&snapshot.changes, &snapshot.submodules);
+    let nested = repository.nested_repositories(&snapshot.changes);
     assert_eq!(nested.len(), 1);
     assert!(nested[0].staged);
 
@@ -103,8 +105,87 @@ fn adds_one_staged_by_mistake_as_a_submodule() {
     );
     assert!(root.join("vendor/lib/lib.rs").exists(), "left in place");
     let snapshot = repository.snapshot().unwrap();
-    assert_eq!(
-        repository.nested_repositories(&snapshot.changes, &snapshot.submodules),
-        []
+    assert_eq!(repository.nested_repositories(&snapshot.changes), []);
+}
+
+#[test]
+fn tells_real_submodules_and_unusable_ones_apart() {
+    let (dir, root, repository) = setup();
+    // A real submodule beside a mistaken one.
+    let other = dir.path().join("other");
+    git(dir.path(), &["init", "-q", other.to_str().unwrap()]);
+    git(&other, &["commit", "-q", "--allow-empty", "-m", "Other"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            other.to_str().unwrap(),
+            "real",
+        ],
     );
+    git(&root, &["add", "vendor/lib"]);
+    // One with no commits, and one whose remote has a password in it.
+    let empty = root.join("empty");
+    git(&root, &["init", "-q", empty.to_str().unwrap()]);
+    let secret = root.join("secret");
+    git(&root, &["init", "-q", secret.to_str().unwrap()]);
+    git(&secret, &["commit", "-q", "--allow-empty", "-m", "S"]);
+    git(
+        &secret,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://ada:tok3n@example.com/s.git",
+        ],
+    );
+    let local = root.join("local");
+    git(&root, &["init", "-q", local.to_str().unwrap()]);
+    git(&local, &["commit", "-q", "--allow-empty", "-m", "L"]);
+    git(&local, &["remote", "add", "origin", "../lib.git"]);
+
+    let snapshot = repository.snapshot().unwrap();
+    let nested = repository.nested_repositories(&snapshot.changes);
+    let by_path = |path: &str| nested.iter().find(|n| n.path == Path::new(path)).unwrap();
+    assert!(
+        nested.iter().all(|n| n.path != Path::new("real")),
+        "{nested:?}"
+    );
+    assert!(nested[0].staged, "staged first");
+    assert_eq!(nested[0].path, Path::new("vendor/lib"));
+    assert!(by_path("empty").unborn);
+    assert_eq!(
+        by_path("secret").url.as_deref(),
+        Some("https://example.com/s.git")
+    );
+    assert_eq!(by_path("local").url, None);
+
+    // A staged one whose repository is gone offers nothing but unstaging.
+    std::fs::remove_dir_all(root.join("vendor/lib/.git")).unwrap();
+    let snapshot = repository.snapshot().unwrap();
+    let gone = repository
+        .nested_repositories(&snapshot.changes)
+        .into_iter()
+        .find(|n| n.path == Path::new("vendor/lib"))
+        .unwrap();
+    assert!(!gone.present);
+    assert_eq!(gone.url, None, "never the outer repository's own");
+}
+
+#[test]
+fn stages_names_as_they_are() {
+    let (_dir, root, repository) = setup();
+    for name in ["a*", ":colon", "with space"] {
+        std::fs::write(root.join(name), "x\n").unwrap();
+    }
+    repository.stage(&[PathBuf::from("a*")]).unwrap();
+    assert_eq!(staged(&root), "a*\n", "no glob");
+    repository
+        .stage(&[PathBuf::from(":colon"), PathBuf::from("with space")])
+        .unwrap();
+    assert_eq!(staged(&root), ":colon\na*\nwith space\n");
 }
