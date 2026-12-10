@@ -5753,15 +5753,22 @@ impl RefsPanel {
                                             cx.notify();
                                         })),
                                 )
-                                .child(format!("Also remove {remote}/ branches you leave out"))
-                                .when(followed > 0, |this| {
-                                    this.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(c.muted_foreground)
-                                            .child("except ones your branches follow"),
-                                    )
-                                }),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(format!(
+                                            "Also remove {remote}/ branches you leave out"
+                                        ))
+                                        .when(followed > 0, |this| {
+                                            this.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(c.muted_foreground)
+                                                    .child("Ones your branches follow stay."),
+                                            )
+                                        }),
+                                ),
                         )
                     })
                 },
