@@ -166,6 +166,57 @@ pub fn lfs_pattern_for(path: &Path, all_of_type: bool) -> String {
     }
 }
 
+/// What Git LFS keeps on this computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LfsStorage {
+    pub files: usize,
+    pub bytes: u64,
+    /// How many files `git lfs prune` would delete, and their size as it
+    /// says it, such as `400 KB`.
+    pub prunable: usize,
+    pub prunable_size: String,
+}
+
+/// Reads `prune: 2 files would be pruned (400 KB), done.` from a dry run.
+#[must_use]
+pub fn parse_prune_dry_run(text: &str) -> (usize, String) {
+    text.lines()
+        .find_map(|line| {
+            let rest = line.trim().strip_prefix("prune: ")?;
+            let (count, rest) = rest.split_once(' ')?;
+            let rest = rest
+                .strip_prefix("files would be pruned (")
+                .or_else(|| rest.strip_prefix("file would be pruned ("))?;
+            let (size, _) = rest.split_once(')')?;
+            Some((count.parse().ok()?, size.to_owned()))
+        })
+        .unwrap_or((0, String::new()))
+}
+
+/// How many files a folder holds, at any depth, and their total size.
+fn dir_size(dir: &Path) -> (usize, u64) {
+    let mut files = 0;
+    let mut bytes = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                files += 1;
+                bytes += entry.metadata().map_or(0, |m| m.len());
+            }
+        }
+    }
+    (files, bytes)
+}
+
 impl Repository {
     fn lfs_git<I, S>(&self, args: I) -> Result<crate::Output>
     where
@@ -514,6 +565,68 @@ impl Repository {
         let text = output.stdout_lossy();
         let start = text.find("version ")?;
         parse_lfs_pointer(&text[start..])
+    }
+
+    /// How much room Git LFS files take here, and how many of them a prune
+    /// could free; `None` when the repository keeps no LFS files or Git
+    /// LFS isn't installed. Reads only this computer: the server is asked
+    /// when pruning.
+    ///
+    /// # Errors
+    /// When Git LFS can't work out what to keep.
+    pub fn lfs_storage(&self) -> Result<Option<LfsStorage>> {
+        if self.lfs_version().is_none() {
+            return Ok(None);
+        }
+        let env = self.lfs_git(["lfs", "env"])?;
+        let Some(dir) = env
+            .stdout_lossy()
+            .lines()
+            .find_map(|line| line.strip_prefix("LocalMediaDir="))
+            .map(|dir| std::path::PathBuf::from(dir.trim()))
+        else {
+            return Ok(None);
+        };
+        let (files, bytes) = dir_size(&dir);
+        if files == 0 {
+            return Ok(None);
+        }
+        // Only this computer: no asking the server, even when
+        // lfs.pruneVerifyRemoteAlways is set (Git LFS before 3.0 has no
+        // --no-verify-remote, and never asks unless told to).
+        let dry_run = |extra: &[&str]| {
+            let mut args = vec!["lfs", "prune", "--dry-run"];
+            args.extend_from_slice(extra);
+            self.git()
+                .run(&self.git().command(args).env("LC_ALL", "C").cwd(self.root()))
+        };
+        let dry = dry_run(&["--no-verify-remote"]).or_else(|_| dry_run(&[]))?;
+        let (prunable, prunable_size) = parse_prune_dry_run(&dry.stdout_lossy());
+        Ok(Some(LfsStorage {
+            files,
+            bytes,
+            prunable,
+            prunable_size,
+        }))
+    }
+
+    /// Deletes local copies of LFS files that only old, pushed commits
+    /// use (`git lfs prune --verify-remote`): files of recent commits,
+    /// unpushed ones, stashes and other worktrees stay, and each file is
+    /// checked to be on the server first.
+    ///
+    /// # Errors
+    /// When the server can't be reached or lacks a file, in which case
+    /// nothing is deleted.
+    pub fn lfs_prune(&self, cancel: Option<crate::CancelToken>) -> Result<()> {
+        self.require_lfs()?;
+        self.network(
+            ["lfs", "prune", "--verify-remote"]
+                .map(std::ffi::OsString::from)
+                .to_vec(),
+            None,
+            cancel,
+        )
     }
 
     /// Downloads the LFS files the checked-out commit needs.

@@ -176,3 +176,66 @@ fn reads_blobs_and_work_tree_files_as_pointers() {
         None
     );
 }
+
+#[test]
+fn frees_room_taken_by_old_pushed_lfs_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = dir.path().join("server.git");
+    run(dir.path(), &["init", "-q", "--bare", "server.git"]);
+    let root = dir.path().join("work");
+    std::fs::create_dir_all(&root).unwrap();
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    if repository.lfs_version().is_none() {
+        eprintln!("Git LFS isn't installed; skipping");
+        return;
+    }
+    for (key, value) in [
+        ("user.name", "Ada Lovelace"),
+        ("user.email", "ada@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(&root, &["config", key, value]);
+    }
+    // Nothing kept with LFS yet.
+    assert_eq!(repository.lfs_storage().unwrap(), None);
+    repository.lfs_track("*.bin").unwrap();
+    run(&root, &["commit", "-qm", "Store binaries with LFS"]);
+    for version in 1..=3 {
+        std::fs::write(
+            root.join("model.bin"),
+            format!("weights {version}\n").repeat(1000),
+        )
+        .unwrap();
+        run(&root, &["add", "model.bin"]);
+        run(&root, &["commit", "-qm", &format!("Model {version}")]);
+    }
+    let url = format!("file://{}", server.display());
+    run(&root, &["remote", "add", "origin", &url]);
+    run(&root, &["push", "-q", "origin", "main"]);
+    // Not pushed yet: stays.
+    std::fs::write(root.join("model.bin"), "weights 4\n".repeat(1000)).unwrap();
+    run(&root, &["commit", "-qam", "Model 4"]);
+
+    let storage = repository.lfs_storage().unwrap().unwrap();
+    assert_eq!(storage.files, 4);
+    assert_eq!(storage.prunable, 2, "{storage:?}");
+    repository.lfs_prune(None).unwrap();
+    let storage = repository.lfs_storage().unwrap().unwrap();
+    assert_eq!((storage.files, storage.prunable), (2, 0));
+    // The pushed versions can still be had again.
+    run(&root, &["lfs", "fetch", "origin", "HEAD~3"]);
+}
+
+#[test]
+fn reads_a_prune_dry_run() {
+    assert_eq!(
+        bonsai_git::parse_prune_dry_run(
+            "prune: 4 local objects, 2 retained, done.\nprune: 2 files would be pruned (400 KB), done.\n"
+        ),
+        (2, "400 KB".to_owned())
+    );
+    assert_eq!(
+        bonsai_git::parse_prune_dry_run("prune: 2 local objects, 2 retained, done.\n"),
+        (0, String::new())
+    );
+}
