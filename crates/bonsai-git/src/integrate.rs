@@ -958,6 +958,13 @@ impl Repository {
     /// resolved. A path the side deleted is removed.
     pub fn resolve_with(&self, paths: &[PathBuf], side: Side) -> Result<()> {
         for path in paths {
+            // `checkout --ours` leaves a submodule as it is, and adding it
+            // then records whatever its checkout is on.
+            let stage = if side == Side::Ours { 2 } else { 3 };
+            if let Some(commit) = self.submodule_side(path, stage)? {
+                self.resolve_submodule(path, &commit)?;
+                continue;
+            }
             let checkout = self.git().run_unchecked(
                 &self
                     .git()
