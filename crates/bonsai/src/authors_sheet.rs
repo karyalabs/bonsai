@@ -126,8 +126,17 @@ impl AuthorsSheet {
                 }
             }),
             cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
-                if matches!(event, RepositoryEvent::OperationFinished { .. }) {
+                if let RepositoryEvent::OperationFinished { error, .. } = event {
                     this.pick_up_outcome(cx);
+                    // It failed before writing anything, such as saving
+                    // the file for Undo.
+                    if matches!(this.phase, Phase::Mapping)
+                        && let Some(error) = error
+                        && this.mapped.lock().is_ok_and(|slot| slot.is_none())
+                    {
+                        this.phase = Phase::Failed(error.clone());
+                        cx.notify();
+                    }
                 }
             }),
         ];
@@ -299,29 +308,39 @@ impl AuthorsSheet {
                 move |repository| {
                     let result = repository
                         .combine_in_mailmap(&to, &from)
-                        .and_then(|count| {
+                        .map(|count| {
+                            let who = noun(count, "this identity", "these identities");
                             // Another mailmap Git reads can win, and `to`
                             // may itself be shown as someone else.
                             let mut asked = from.clone();
                             asked.push(to.clone());
-                            let shown = repository.mailmap_names(&asked)?;
-                            let elsewhere = shown.iter().any(|shown| *shown != to);
-                            let who = noun(count, "this identity", "these identities");
-                            Ok(if elsewhere {
-                                (
+                            match repository.mailmap_names(&asked) {
+                                Ok(shown) if shown.last().is_some_and(|me| *me != to) => (
                                     "Partly Combined",
                                     SharedString::from(format!(
-                                        "Bonsai wrote {who} into .mailmap, but history doesn't show all of them as {to}: another mailmap Git reads (mailmap.file or mailmap.blob) maps some of them, or {to} itself, differently."
+                                        "Bonsai wrote {who} into .mailmap, but a mailmap line shows {to} itself as {}, so history shows that instead. Undo puts .mailmap back.",
+                                        shown.last().map_or_default(ToString::to_string)
                                     )),
-                                )
-                            } else {
-                                (
+                                ),
+                                Ok(shown) if shown.iter().any(|shown| *shown != to) => (
+                                    "Partly Combined",
+                                    SharedString::from(format!(
+                                        "Bonsai wrote {who} into .mailmap, but another mailmap Git reads (mailmap.file or mailmap.blob) still shows some of them differently. Undo puts .mailmap back."
+                                    )),
+                                ),
+                                Ok(_) => (
                                     "Combined in .mailmap",
                                     SharedString::from(format!(
                                         "History now shows {who} as {to}. Nothing was rewritten: commit .mailmap from Changes to share it, or Undo."
                                     )),
-                                )
-                            })
+                                ),
+                                Err(error) => (
+                                    "Combined in .mailmap",
+                                    SharedString::from(format!(
+                                        "Bonsai wrote {who} into .mailmap, but couldn't check how history shows them: {error}"
+                                    )),
+                                ),
+                            }
                         })
                         .map_err(|e| e.to_string());
                     if let Ok(mut slot) = mapped.lock() {
@@ -347,24 +366,26 @@ impl AuthorsSheet {
                 move |repository| {
                     let result = repository
                         .separate_in_mailmap(&from)
-                        .and_then(|separated| {
-                            let still = repository
-                                .mailmap_names(&from)?
-                                .iter()
-                                .zip(&from)
-                                .filter(|(shown, identity)| shown != identity)
-                                .count();
+                        .map(|separated| {
+                            // Couldn't check: say what was done.
+                            let still = repository.mailmap_names(&from).map_or(0, |shown| {
+                                shown
+                                    .iter()
+                                    .zip(&from)
+                                    .filter(|(shown, identity)| shown != identity)
+                                    .count()
+                            });
                             let others = if separated.whole_emails > 0 {
                                 " Some lines were for a whole email, so other names with that email show as recorded too."
                             } else {
                                 ""
                             };
-                            Ok(match (separated.removed, still) {
+                            match (separated.removed, still) {
                                 (0, 0) => ("Already Separate", "History already shows them as recorded.".into()),
                                 (0, _) => ("Still Combined", "Their lines aren't in this repository's .mailmap: another mailmap Git reads (mailmap.file or mailmap.blob) combines them.".into()),
                                 (_, 0) => ("Separated in .mailmap", SharedString::from(format!("History shows them as recorded again.{others} Commit .mailmap from Changes to share it, or Undo."))),
                                 _ => ("Partly Separated", SharedString::from(format!("Bonsai took their lines out of .mailmap, but another mailmap Git reads (mailmap.file or mailmap.blob) still combines some of them.{others}"))),
-                            })
+                            }
                         })
                         .map_err(|e| e.to_string());
                     if let Ok(mut slot) = mapped.lock() {
@@ -1336,6 +1357,15 @@ mod tests {
             Some("Combine authors in .mailmap".to_owned()),
             "Undo puts .mailmap back"
         );
+        model.update(cx, |model, cx| assert!(model.undo(cx)));
+        cx.run_until_parked();
+        assert!(
+            !root.join(".mailmap").exists(),
+            "Undo takes the new file away"
+        );
+        model.update(cx, |model, cx| assert!(model.redo(cx)));
+        cx.run_until_parked();
+        assert!(root.join(".mailmap").exists());
         assert_eq!(
             git(root, &["log", "-1", "--use-mailmap", "--format=%aN <%aE>"]).trim(),
             "Ada <ada@home.example>"
@@ -1365,6 +1395,28 @@ mod tests {
         assert_eq!(
             git(root, &["log", "-1", "--use-mailmap", "--format=%aN"]).trim(),
             "Ada Work"
+        );
+        // Separating again changes nothing, so there's nothing to undo.
+        again.update(cx, |sheet, cx| {
+            sheet.phase = Phase::Pick;
+            sheet.separate(cx);
+        });
+        cx.run_until_parked();
+        again.update(cx, |sheet, _| {
+            assert!(
+                matches!(sheet.phase(), Phase::Mapped("Already Separate", _)),
+                "{:?}",
+                sheet.phase()
+            );
+        });
+        // So Undo undoes the real separate, bringing the line back.
+        model.update(cx, |model, cx| assert!(model.undo(cx)));
+        cx.run_until_parked();
+        assert!(
+            std::fs::read_to_string(root.join(".mailmap"))
+                .unwrap()
+                .contains("ada@corp.example"),
+            "the last undo is still the real change"
         );
     }
 }

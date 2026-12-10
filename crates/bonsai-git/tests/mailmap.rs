@@ -115,3 +115,46 @@ fn refuses_a_mailmap_it_cant_safely_change() {
         assert!(!dir.path().join("elsewhere").exists());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn keeps_the_file_mode_and_refuses_a_left_out_mailmap() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("mode");
+    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    let file = root.join(".mailmap");
+    std::fs::write(&file, "Bo <bo@x.io>\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let ada = Identity::new("Ada", "ada@x.io");
+    let old = Identity::new("Ada", "old@x.io");
+    repository
+        .combine_in_mailmap(&ada, std::slice::from_ref(&old))
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    git(&root, &["add", ".mailmap"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "user.name=A",
+            "-c",
+            "user.email=a@x",
+            "commit",
+            "-qm",
+            "map",
+        ],
+    );
+    git(&root, &["update-index", "--skip-worktree", ".mailmap"]);
+    std::fs::remove_file(&file).unwrap();
+    let error = repository
+        .combine_in_mailmap(&ada, std::slice::from_ref(&old))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("left out"), "{error}");
+    assert!(!file.exists());
+}

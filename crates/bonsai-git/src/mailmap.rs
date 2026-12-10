@@ -31,6 +31,9 @@ fn parse_line(line: &str) -> Option<Entry> {
         ));
         rest = &rest[close + 1..];
     }
+    if pairs.first().is_some_and(|(_, email)| email.is_empty()) {
+        return None;
+    }
     match pairs.as_slice() {
         [(name, email)] => Some(Entry {
             proper_name: name.clone(),
@@ -100,7 +103,7 @@ impl Repository {
         if let Ok(meta) = std::fs::symlink_metadata(&path)
             && !meta.file_type().is_file()
         {
-            return refuse("it's a link or not a plain file, and Git doesn't read links there.");
+            return refuse("it's a link or not a plain file.");
         }
         let flags = self
             .git()
@@ -111,6 +114,9 @@ impl Repository {
                     .cwd(self.root()),
             )?
             .stdout_lossy();
+        if flags.starts_with("M ") {
+            return refuse("it has a merge conflict. Resolve it first.");
+        }
         if flags.starts_with("S ") {
             return refuse(
                 "it's left out of the working tree (sparse checkout or skip-worktree), so the committed one would look replaced.",
@@ -134,17 +140,12 @@ impl Repository {
         if !text.is_empty() {
             text.push_str(ending);
         }
-        // Written aside and moved over, so it's never half written.
+        // Written in place, keeping the file's mode; read_mailmap has
+        // refused a link.
         let path = self.mailmap_path();
-        let aside = self.root().join(".mailmap.bonsai-new");
-        let io = |source| Error::Io {
+        std::fs::write(&path, text).map_err(|source| Error::Io {
             path: path.clone(),
             source,
-        };
-        std::fs::write(&aside, text).map_err(io)?;
-        std::fs::rename(&aside, &path).map_err(|source| {
-            let _ = std::fs::remove_file(&aside);
-            io(source)
         })?;
         Ok(())
     }
