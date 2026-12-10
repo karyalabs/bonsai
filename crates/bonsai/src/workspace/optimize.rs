@@ -111,6 +111,8 @@ impl OptimizeDialog {
             let RepositoryEvent::OperationFinished { name, error, .. } = event else {
                 return;
             };
+            // Any operation may have finished or paused one.
+            this.read_blocker(cx);
             if name.as_ref() == DOWNLOAD {
                 // Stays "downloading" until the new count is in.
                 this.download_error = error
@@ -412,7 +414,27 @@ impl OptimizeDialog {
     /// Asks, or stops asking, whether to let go of the recovery history.
     pub fn set_confirm_free(&mut self, confirm: bool, cx: &mut Context<Self>) {
         self.confirm_free = confirm;
+        if confirm {
+            self.read_blocker(cx);
+        }
         cx.notify();
+    }
+
+    /// Reads again what stops freeing the recovery history: a paused
+    /// operation finished elsewhere, or one started.
+    fn read_blocker(&mut self, cx: &mut Context<Self>) {
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn(async move { repository.free_history_blocker() });
+        cx.spawn(async move |this, cx| {
+            let blocker = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.free_blocker != blocker {
+                    this.free_blocker = blocker;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Lets go of Git's recovery history now and optimizes, once asked:
@@ -662,7 +684,7 @@ impl OptimizeDialog {
                 .pt(px(2.))
                 .text_xs()
                 .text_color(c.muted_foreground)
-                .child(format!("To free it now: {blocker}"));
+                .child(blocker.to_string());
         }
         if !self.confirm_free {
             return div().flex().pt(px(2.)).child(

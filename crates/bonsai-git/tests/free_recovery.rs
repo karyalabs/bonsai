@@ -184,9 +184,35 @@ fn waits_for_a_paused_rebase_or_a_running_command_in_any_worktree() {
     std::fs::write(root.join(".git/index.lock"), "").unwrap();
     assert!(matches!(
         repository.free_history_blocker(),
-        Some(FreeHistoryBlocker::Busy(_))
+        Some(FreeHistoryBlocker::Busy { .. })
     ));
     std::fs::remove_file(root.join(".git/index.lock")).unwrap();
+
+    // A bisect, seen from the other worktree: the main one is named.
+    git(root, &["bisect", "start"]);
+    let from_other = Repository::open(&Git::locate(None).unwrap(), &other).unwrap();
+    match from_other.free_history_blocker() {
+        Some(FreeHistoryBlocker::Paused(path)) => {
+            assert_eq!(path, std::fs::canonicalize(root).unwrap());
+        }
+        blocker => panic!("{blocker:?}"),
+    }
+    git(root, &["bisect", "reset"]);
+
+    // A worktree whose folder was deleted, with a lock left in it.
+    let gone = dir.path().join("gone");
+    git(
+        root,
+        &["worktree", "add", "-q", "--detach", gone.to_str().unwrap()],
+    );
+    let gone = std::fs::canonicalize(&gone).unwrap();
+    std::fs::write(root.join(".git/worktrees/gone/index.lock"), "").unwrap();
+    std::fs::remove_dir_all(&gone).unwrap();
+    assert_eq!(
+        repository.free_history_blocker(),
+        Some(FreeHistoryBlocker::MissingWorktree(gone))
+    );
+    git(root, &["worktree", "prune"]);
 
     // Nothing in the way: the other worktree's detached commit stays too.
     assert_eq!(repository.free_history_blocker(), None);
