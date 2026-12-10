@@ -274,7 +274,14 @@ pub(super) enum Queue {
 /// line (1), the removed line (2), the added line (3) and another
 /// unchanged one (4).
 pub(super) const FILE: &str = "src/a.rs";
-const PATCH: &str = "@@ -1,3 +1,3 @@\n one\n-two\n+2\n three";
+pub(super) const PATCH: &str = "@@ -1,3 +1,3 @@\n one\n-two\n+2\n three";
+/// [`FILE`] before the pull request and with it, whole, as Azure DevOps
+/// gives a file: by its blob.
+const OLD_BLOB: (&str, &str) = ("5f3b8a10", "one\ntwo\nthree\n");
+const NEW_BLOB: (&str, &str) = ("e21e56d1", "one\n2\nthree\n");
+/// The row that is the unchanged line after the change, line 3 of both
+/// files.
+pub(super) const LAST_ROW: usize = 4;
 /// The row of [`FILE`]'s diff that is the line added, line 2 of the new
 /// file.
 pub(super) const ADDED_ROW: usize = 3;
@@ -294,6 +301,10 @@ pub(super) struct LineThread {
     pub(super) new_line: Option<u32>,
     /// The line in the old file, for a removed line.
     pub(super) old_line: Option<u32>,
+    /// The first line of a comment on several lines, which end at the
+    /// line above: in the new file, or (a removed line) in the old one.
+    pub(super) new_start: Option<u32>,
+    pub(super) old_start: Option<u32>,
     pub(super) resolved: bool,
     /// Each comment's id, author (`grace` or `ada`) and words, oldest
     /// first.
@@ -387,6 +398,9 @@ pub(super) struct World {
     pub(super) deletes_merged_branches: bool,
     /// Its description.
     pub(super) description: String,
+    /// Whether the base branch holds a merge back until every thread on
+    /// the diff is resolved, on GitHub's fake.
+    pub(super) requires_resolved_threads: bool,
     /// The threads on lines of its diff, oldest first.
     pub(super) threads: Vec<LineThread>,
     /// The id the next line comment gets.
@@ -416,6 +430,8 @@ enum Write {
         path: String,
         new_line: Option<u32>,
         old_line: Option<u32>,
+        /// The first line of several, as `(new, old)`.
+        start: (Option<u32>, Option<u32>),
         body: String,
     },
     /// In the thread that line comment `to` is in.
@@ -466,6 +482,7 @@ impl World {
             mutations: Vec::new(),
             deletes_merged_branches: false,
             description: "About **feature**.".to_owned(),
+            requires_resolved_threads: false,
             threads: Vec::new(),
             next_id: 101,
         }
@@ -500,9 +517,25 @@ impl World {
             path: path.to_owned(),
             new_line,
             old_line,
+            new_start: None,
+            old_start: None,
             resolved: false,
             comments: vec![(id, who, body.to_owned())],
         });
+        id
+    }
+
+    /// `who` comments on lines `start` to `end` of the new [`FILE`], as
+    /// one comment. Returns the new thread's id.
+    pub(super) fn start_thread_on_lines(
+        &mut self,
+        who: &'static str,
+        start: u32,
+        end: u32,
+        body: &str,
+    ) -> u64 {
+        let id = self.start_thread(who, Some(end), None, body);
+        self.thread_mut(id).expect("just added").new_start = Some(start);
         id
     }
 
@@ -577,25 +610,54 @@ impl World {
                 } else {
                     format!(r#""in_reply_to_id":{root},"#)
                 };
+                // A comment on several lines says where they start.
+                let start = match (thread.new_start, thread.old_start) {
+                    (Some(start), _) => format!(r#""start_line":{start},"start_side":"RIGHT","#),
+                    (None, Some(start)) => format!(r#""start_line":{start},"start_side":"LEFT","#),
+                    (None, None) => r#""start_line":null,"start_side":null,"#.to_owned(),
+                };
                 format!(
-                    r#"{{"id":{id},"pull_request_review_id":{},{reply}"path":"{path}","line":{number},"side":"{side}","commit_id":"abc1","user":{{"login":"{username}","type":"User"}},"body":{body},"created_at":"{at}"}}"#,
+                    r#"{{"id":{id},"pull_request_review_id":{},{reply}{start}"path":"{path}","line":{number},"side":"{side}","commit_id":"abc1","user":{{"login":"{username}","type":"User"}},"body":{body},"created_at":"{at}"}}"#,
                     id + 1000
                 )
             }
             // A note of a discussion, with where on the diff it is.
-            ProviderKind::GitLab => format!(
-                r#"{{"id":{id},"type":"DiffNote","body":{body},"system":false,"author":{{"username":"{username}","name":"{display}"}},"created_at":"{at}","resolvable":true,"resolved":{},"position":{{"base_sha":"base0","start_sha":"base0","head_sha":"abc1","position_type":"text","old_path":"{path}","new_path":"{path}","old_line":{},"new_line":{}}}}}"#,
-                thread.resolved,
-                line(thread.old_line),
-                line(thread.new_line),
-            ),
+            ProviderKind::GitLab => {
+                // A note on several lines names both ends of them.
+                let range = if thread.new_start.is_some() || thread.old_start.is_some() {
+                    format!(
+                        r#"{{"start":{{"line_code":"s","type":{},"old_line":{},"new_line":{}}},"end":{{"line_code":"e","type":null,"old_line":{},"new_line":{}}}}}"#,
+                        if thread.new_start.is_some() {
+                            r#""new""#
+                        } else {
+                            r#""old""#
+                        },
+                        line(thread.old_start),
+                        line(thread.new_start),
+                        line(thread.old_line),
+                        line(thread.new_line),
+                    )
+                } else {
+                    "null".to_owned()
+                };
+                format!(
+                    r#"{{"id":{id},"type":"DiffNote","body":{body},"system":false,"author":{{"username":"{username}","name":"{display}"}},"created_at":"{at}","resolvable":true,"resolved":{},"position":{{"base_sha":"base0","start_sha":"base0","head_sha":"abc1","position_type":"text","old_path":"{path}","new_path":"{path}","old_line":{},"new_line":{},"line_range":{range}}}}}"#,
+                    thread.resolved,
+                    line(thread.old_line),
+                    line(thread.new_line),
+                )
+            }
             // Only a thread's first comment says where it is and whether
             // it is resolved; a reply names what it answers.
             ProviderKind::Bitbucket => {
+                // `start_from` and `start_to` are where a comment on
+                // several lines starts, and null on one line's.
                 let inline = format!(
-                    r#""inline":{{"path":"{path}","from":{},"to":{}}}"#,
+                    r#""inline":{{"path":"{path}","from":{},"to":{},"start_from":{},"start_to":{}}}"#,
                     line(thread.old_line.filter(|_| thread.new_line.is_none())),
-                    line(thread.new_line)
+                    line(thread.new_line),
+                    line(thread.old_start),
+                    line(thread.new_start),
                 );
                 let rest = if id == root {
                     format!(
@@ -665,12 +727,12 @@ impl World {
                 let place = match (thread.new_line, thread.old_line) {
                     (Some(new), _) => format!(
                         r#""rightFileStart":{},"rightFileEnd":{}"#,
-                        position(new),
+                        position(thread.new_start.unwrap_or(new)),
                         position(new)
                     ),
                     (None, old) => format!(
                         r#""leftFileStart":{},"leftFileEnd":{}"#,
-                        position(old.unwrap_or_default()),
+                        position(thread.old_start.or(old).unwrap_or_default()),
                         position(old.unwrap_or_default())
                     ),
                 };
@@ -785,9 +847,15 @@ impl World {
                 host.set(
                     "/pullRequests/1/iterations/1/changes",
                     format!(
-                        r#"{{"changeEntries":[{{"changeTrackingId":1,"changeId":1,"item":{{"objectId":"e21e56d1","path":"/{FILE}"}},"changeType":"edit"}}]}}"#
+                        r#"{{"changeEntries":[{{"changeTrackingId":1,"changeId":1,"item":{{"objectId":"{}","originalObjectId":"{}","path":"/{FILE}"}},"changeType":"edit"}}]}}"#,
+                        NEW_BLOB.0, OLD_BLOB.0
                     ),
                 );
+                // The changes come with no lines: the file's two blobs
+                // do, whole.
+                for (id, text) in [OLD_BLOB, NEW_BLOB] {
+                    host.set(key(format!("/blobs/{id}?")), text.to_owned());
+                }
                 // One list holds the conversation's threads and the
                 // diff's.
                 let mut threads = general;
@@ -1461,14 +1529,30 @@ impl World {
             (false, "null".to_owned())
         };
         let state = self.state.to_uppercase();
+        // The first [`THREADS_A_PAGE`] review threads, and whether there
+        // are more: GitHub gives no more than that at once.
         let threads: Vec<String> = self
             .threads
             .iter()
+            .take(THREADS_A_PAGE)
             .map(|thread| format!(r#"{{"isResolved":{}}}"#, thread.resolved))
             .collect();
         let threads = threads.join(",");
+        let more = self.threads.len() > THREADS_A_PAGE;
+        let rule = if self.requires_resolved_threads {
+            r#"{"requiredApprovingReviewCount":null,"requiredStatusCheckContexts":[],"requiresConversationResolution":true}"#
+        } else {
+            "null"
+        };
+        let merge_state = if self.requires_resolved_threads
+            && self.threads.iter().any(|thread| !thread.resolved)
+        {
+            "BLOCKED"
+        } else {
+            "CLEAN"
+        };
         format!(
-            r#"{{"data":{{"repository":{{"viewerPermission":"ADMIN","pullRequest":{{"state":"{state}","isDraft":false,"viewerCanMergeAsAdmin":false,"isCrossRepository":{cross},"maintainerCanModify":{can_modify},"headRepository":{head},"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"isMergeQueueEnabled":{enabled},"isInMergeQueue":{queued},"mergeQueueEntry":{entry},"baseRefName":"main","baseRef":{{"refUpdateRule":null}},"reviewRequests":{{"nodes":[]}},"latestOpinionatedReviews":{{"nodes":[]}},"reviewThreads":{{"nodes":[{threads}]}},"commits":{{"nodes":[{{"commit":{{"statusCheckRollup":null}}}}]}}}}}}}}}}"#
+            r#"{{"data":{{"repository":{{"viewerPermission":"ADMIN","pullRequest":{{"state":"{state}","isDraft":false,"viewerCanMergeAsAdmin":false,"isCrossRepository":{cross},"maintainerCanModify":{can_modify},"headRepository":{head},"mergeable":"MERGEABLE","mergeStateStatus":"{merge_state}","reviewDecision":null,"isMergeQueueEnabled":{enabled},"isInMergeQueue":{queued},"mergeQueueEntry":{entry},"baseRefName":"main","baseRef":{{"refUpdateRule":{rule}}},"reviewRequests":{{"nodes":[]}},"latestOpinionatedReviews":{{"nodes":[]}},"reviewThreads":{{"pageInfo":{{"hasNextPage":{more},"endCursor":"{THREADS_A_PAGE}"}},"nodes":[{threads}]}},"commits":{{"nodes":[{{"commit":{{"statusCheckRollup":null}}}}]}}}}}}}}}}"#
         )
     }
 
@@ -1516,10 +1600,15 @@ impl World {
                         "LEFT" => (None, line("/line")),
                         _ => (line("/line"), None),
                     };
+                    let start = match text("/start_side").as_str() {
+                        "LEFT" => (None, line("/start_line")),
+                        _ => (line("/start_line"), None),
+                    };
                     Some(Write::LineComment {
                         path: text("/path"),
                         new_line,
                         old_line,
+                        start,
                         body: text("/body"),
                     })
                 } else if post && let Some(to) = number("/pulls/1/comments/", "/replies") {
@@ -1553,6 +1642,10 @@ impl World {
                             path: text("/position/new_path"),
                             new_line: line("/position/new_line"),
                             old_line: line("/position/old_line"),
+                            start: (
+                                line("/position/line_range/start/new_line"),
+                                line("/position/line_range/start/old_line"),
+                            ),
                             body: text("/body"),
                         }
                     } else {
@@ -1606,10 +1699,28 @@ impl World {
                 };
                 if post && path.ends_with("/pullrequests/1/comments") {
                     if sent.get("inline").is_some_and(|inline| !inline.is_null()) {
+                        // Several lines start before the line they end
+                        // at, on a side the comment is on.
+                        let ends = [
+                            (line("/inline/start_to"), line("/inline/to")),
+                            (line("/inline/start_from"), line("/inline/from")),
+                        ];
+                        let misplaced = ends.iter().any(|(start, end)| match (start, end) {
+                            (Some(start), Some(end)) => start >= end,
+                            (Some(_), None) => true,
+                            _ => false,
+                        });
+                        if misplaced {
+                            return Some(error(
+                                400,
+                                "A multi-line comment starts before the line it ends at.",
+                            ));
+                        }
                         Some(Write::LineComment {
                             path: text("/inline/path"),
                             new_line: line("/inline/to"),
                             old_line: line("/inline/from"),
+                            start: (line("/inline/start_to"), line("/inline/start_from")),
                             body: text("/content/raw"),
                         })
                     } else {
@@ -1662,6 +1773,7 @@ impl World {
                             path: text("/comments/0/path"),
                             new_line: line("/comments/0/new_position"),
                             old_line: line("/comments/0/old_position"),
+                            start: (None, None),
                             body: text("/comments/0/body"),
                         }
                     } else {
@@ -1675,12 +1787,49 @@ impl World {
                     .get("threadContext")
                     .filter(|context| !context.is_null());
                 if post && path.ends_with("/pullRequests/1/threads") && context.is_some() {
+                    // A thread on a file is on lines of one side of it:
+                    // from a first position to a last, each a line of
+                    // that file and a character of the line, counted
+                    // from 1, under the file's path from the root.
+                    let side = |start: &str, end: &str, lines: u32| {
+                        let at = |name: &str| {
+                            let position = format!("/threadContext/{name}");
+                            (
+                                line(&format!("{position}/line")),
+                                line(&format!("{position}/offset")),
+                            )
+                        };
+                        match (at(start), at(end)) {
+                            ((None, None), (None, None)) => Ok(None),
+                            ((Some(first), Some(_)), (Some(last), Some(_)))
+                                if first <= last && last <= lines =>
+                            {
+                                Ok(Some((first, last)))
+                            }
+                            _ => Err(()),
+                        }
+                    };
+                    let old_lines = u32::try_from(OLD_BLOB.1.lines().count()).unwrap_or(0);
+                    let new_lines = u32::try_from(NEW_BLOB.1.lines().count()).unwrap_or(0);
+                    let right = side("rightFileStart", "rightFileEnd", new_lines);
+                    let left = side("leftFileStart", "leftFileEnd", old_lines);
+                    let file = text("/threadContext/filePath");
+                    let (Ok(right), Ok(left), true) = (right, left, file.starts_with('/')) else {
+                        return Some(Write::Refused(
+                            400,
+                            r#"{"$id":"1","message":"The thread context is not valid.","typeKey":"InvalidArgumentValueException","errorCode":0,"eventId":0}"#
+                                .to_owned(),
+                        ));
+                    };
+                    let several = |ends: Option<(u32, u32)>| {
+                        ends.filter(|(first, last)| first != last)
+                            .map(|(first, _)| first)
+                    };
                     Some(Write::LineComment {
-                        path: text("/threadContext/filePath")
-                            .trim_start_matches('/')
-                            .to_owned(),
-                        new_line: line("/threadContext/rightFileEnd/line"),
-                        old_line: line("/threadContext/leftFileEnd/line"),
+                        path: file.trim_start_matches('/').to_owned(),
+                        new_line: right.map(|(_, last)| last),
+                        old_line: left.map(|(_, last)| last),
+                        start: (several(right), several(left)),
                         body: text("/comments/0/content"),
                     })
                 } else if post && let Some(to) = number("/pullRequests/1/threads/", "/comments") {
@@ -1999,10 +2148,16 @@ impl Fake {
                     path,
                     new_line,
                     old_line,
+                    start,
                     body,
                 } => {
                     let id = world.start_thread_in(&path, "ada", new_line, old_line, &body);
-                    let thread = world.threads.last().expect("just added").clone();
+                    // The same line twice is a comment on one line.
+                    let (new_start, old_start) = start;
+                    let made = world.threads.last_mut().expect("just added");
+                    made.new_start = new_start.filter(|start| Some(*start) != new_line);
+                    made.old_start = old_start.filter(|start| Some(*start) != old_line);
+                    let thread = made.clone();
                     Some(match world.kind {
                         ProviderKind::GitLab | ProviderKind::AzureDevOps => world.thread(&thread),
                         // The review made for it; its comments are read
