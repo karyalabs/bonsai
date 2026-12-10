@@ -67,7 +67,7 @@ fn plural(count: usize, one: &str, many: &str) -> String {
     }
 }
 
-/// What a finished run found, in a sentence or two.
+/// What a finished run found, in a sentence or a few.
 #[must_use]
 pub fn summary(learned: &LearnedResolutions) -> String {
     let mut text = if learned.merges == 0 {
@@ -77,12 +77,7 @@ pub fn summary(learned: &LearnedResolutions) -> String {
             "None of the {} had conflicts, so there was nothing to learn.",
             plural(learned.merges, "merge", "merges")
         )
-    } else if learned.learned == 0 {
-        format!(
-            "Nothing new to learn: Git already remembers how the {} with conflicts were resolved.",
-            plural(learned.conflicted, "merge", "merges")
-        )
-    } else {
+    } else if learned.learned > 0 {
         format!(
             "Git now remembers {} from {}. {} of the {} looked at had conflicts.",
             plural(learned.learned, "new resolution", "new resolutions"),
@@ -90,22 +85,33 @@ pub fn summary(learned: &LearnedResolutions) -> String {
             learned.conflicted,
             plural(learned.merges, "merge", "merges"),
         )
+    } else if learned.already_known > 0 && learned.left_out == 0 && learned.failed == 0 {
+        "Nothing new to learn: Git already remembers how these conflicts were resolved.".to_owned()
+    } else {
+        "Git learned no new resolutions.".to_owned()
     };
+    if learned.learned > 0 && learned.already_known > 0 {
+        let _ = write!(
+            text,
+            " {} already remembered.",
+            if learned.already_known == 1 {
+                "1 was".to_owned()
+            } else {
+                format!("{} were", learned.already_known)
+            }
+        );
+    }
     if learned.left_out > 0 {
         let _ = write!(
             text,
-            " {} left out: binary, deleted, a symlink, or committed with conflict markers.",
-            if learned.left_out == 1 {
-                "1 file was".to_owned()
-            } else {
-                format!("{} files were", learned.left_out)
-            }
+            " {} couldn't be learned: Git remembers only text conflicts, not binary files, files deleted or renamed on one side, symlinks or submodules, or files committed with conflict markers in them.",
+            plural(learned.left_out, "conflicted file", "conflicted files")
         );
     }
     if learned.failed > 0 {
         let _ = write!(
             text,
-            " {} couldn't be merged again here, such as for files this clone hasn't downloaded.",
+            " {} couldn't be merged again here, such as for history this clone doesn't have.",
             plural(learned.failed, "merge", "merges")
         );
     }
@@ -167,16 +173,13 @@ impl LearnResolutionsDialog {
         self.phase = Phase::Running;
         let repository = self.model.read(cx).repository().clone();
         let turn_on = self.turn_on && !self.enabled;
+        // With no setting, Git turns rerere on once it remembers anything,
+        // so leaving it off has to be said.
+        let keep_off = !self.turn_on && !self.enabled;
         let progress = self.progress.clone();
         let cancel = self.cancel.clone();
         let run = cx.background_spawn(async move {
-            if turn_on {
-                // A remembered resolution is staged too, as Repository
-                // Settings does.
-                repository.set_local_config("rerere.enabled", Some("true"))?;
-                repository.set_local_config("rerere.autoUpdate", Some("true"))?;
-            }
-            repository.learn_resolutions(
+            let learned = repository.learn_resolutions(
                 LEARN_FROM_MERGES,
                 &|step| {
                     if let Ok(mut slot) = progress.lock() {
@@ -184,16 +187,25 @@ impl LearnResolutionsDialog {
                     }
                 },
                 &cancel,
-            )
+            )?;
+            if turn_on {
+                // A remembered resolution is staged too, as Repository
+                // Settings does.
+                repository.set_local_config("rerere.enabled", Some("true"))?;
+                repository.set_local_config("rerere.autoUpdate", Some("true"))?;
+            } else if keep_off {
+                repository.set_local_config("rerere.enabled", Some("false"))?;
+            }
+            Ok::<_, bonsai_git::Error>((learned, repository.rerere_enabled()))
         });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = run.await;
             let _ = this.update(cx, |this, cx| {
-                if turn_on && result.is_ok() {
-                    this.enabled = true;
-                }
                 this.phase = match result {
-                    Ok(learned) => Phase::Finished(learned),
+                    Ok((learned, enabled)) => {
+                        this.enabled = enabled;
+                        Phase::Finished(learned)
+                    }
                     Err(error) => Phase::Failed(error.to_string().into()),
                 };
                 cx.notify();
@@ -277,7 +289,7 @@ impl Render for LearnResolutionsDialog {
                                                 .child("Remember conflict resolutions here"),
                                         )
                                         .child(div().text_xs().text_color(c.muted_foreground).child(
-                                            "It's off, so Git won't use what it learns until it's on. You can change this in Repository Settings.",
+                                            "It's off now, so Git won't use what it learns until it's on. When it's on, Git resolves a conflict it remembers and stages the result for you. You can change this in Repository Settings.",
                                         )),
                                 ),
                         )
@@ -290,7 +302,7 @@ impl Render for LearnResolutionsDialog {
                     _ if self.cancel.is_cancelled() => "Stopping…".to_owned(),
                     None => "Finding merges…".to_owned(),
                     Some(step) => format!(
-                        "Merged {} of {} again, {} learned so far…",
+                        "Checked {} of {}, {} learned so far…",
                         step.done,
                         plural(step.total, "merge", "merges"),
                         plural(step.learned, "resolution", "resolutions"),
@@ -352,7 +364,7 @@ impl Render for LearnResolutionsDialog {
                     .child("Learn Resolutions from Past Merges"),
             )
             .child(dialog_description("learn-resolutions.description", cx).child(format!(
-                "Bonsai merges each of the last {LEARN_FROM_MERGES} merges on this branch again in a scratch folder and, where they conflicted, has Git remember how they were resolved. When the same conflict comes back, in a rebase, cherry-pick or another merge, Git resolves it that way for you. Your files and branches aren't touched."
+                "Bonsai merges up to the last {LEARN_FROM_MERGES} merges on this branch again in a scratch folder and, where they conflicted, has Git remember how they were resolved. When the same conflict comes back, in a rebase, cherry-pick or another merge, Git resolves it that way for you. Your files and branches aren't touched."
             )))
             .child(body)
             .child(footer)
