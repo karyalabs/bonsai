@@ -185,7 +185,7 @@ impl CloneDialog {
     /// Looks for a known repository whose remote is the URL being cloned.
     fn find_local_copy(&mut self, cx: &mut Context<Self>) {
         let url = self.url.read(cx).value().trim().to_owned();
-        if url.is_empty() {
+        if url.is_empty() || self.known.is_empty() {
             self.local_copy = None;
             self.local_task = None;
             return;

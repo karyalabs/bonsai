@@ -84,7 +84,10 @@ fn a_shared_clone_stops_borrowing() {
     );
 
     repository.stop_borrowing_objects().unwrap();
-    assert!(repository.borrowed_objects().unwrap().is_empty());
+    assert_eq!(
+        repository.borrowed_objects().unwrap(),
+        Vec::<std::path::PathBuf>::new()
+    );
     std::fs::remove_dir_all(dir.join("server.git")).unwrap();
     assert_eq!(run(&shared, &["rev-list", "--count", "HEAD"]), "3");
     run(&shared, &["fsck", "--no-dangling", "--no-progress"]);
