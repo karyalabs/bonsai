@@ -345,7 +345,7 @@ pub fn rebase_todo_running(
 fn test_line(run: &str) -> String {
     format!(
         "exec unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_EDITOR \
-         GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION BONSAI_REBASE_STEPS BONSAI_REBASE_TEST; {run}\n"
+         GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION; {run}\n"
     )
 }
 
