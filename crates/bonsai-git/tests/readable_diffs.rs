@@ -134,7 +134,7 @@ fn never_stops_a_diff_and_passes_text_through() {
     assert!(diff.contains("-<key>a</key>\n+<key>b</key>"), "{diff}");
     if !bonsai_git::tool_available("plutil") {
         assert!(
-            diff.contains("Bonsai could not show this file as text"),
+            diff.contains("Bonsai couldn’t show this file as text"),
             "{diff}"
         );
     }

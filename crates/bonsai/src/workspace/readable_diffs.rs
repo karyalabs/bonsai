@@ -44,7 +44,7 @@ fn caption(state: &ReadableState) -> String {
             "Needs {}, which isn't on this Mac.{}",
             kind.tool,
             if state.on {
-                " These files show as stored until it is."
+                " Binary files of this kind show a checksum until it is."
             } else {
                 ""
             }
@@ -61,11 +61,11 @@ fn caption(state: &ReadableState) -> String {
     ];
     if state.set_by_repository > 0 {
         parts.push(format!(
-            "The repository already sets how {} diffed; this overrides it.",
+            "The repository already sets how {} diffed; this overrides that.",
             if state.set_by_repository == 1 {
-                "1 is".to_owned()
+                "1 of them is".to_owned()
             } else {
-                format!("{} are", state.set_by_repository)
+                format!("{} of them are", state.set_by_repository)
             }
         ));
     }

@@ -584,6 +584,15 @@ impl DiffPane {
                         || name.starts_with(READABLE_OPERATION))
                         && this.target.is_some()
                 }
+                RepositoryEvent::OperationFinished {
+                    name,
+                    error: Some(error),
+                    ..
+                } if name.starts_with(READABLE_OPERATION) => {
+                    this.readable_error = Some(error.clone());
+                    cx.notify();
+                    false
+                }
                 RepositoryEvent::OperationFinished { .. } => false,
             };
             if reload {
@@ -1274,6 +1283,10 @@ impl DiffPane {
             ..options.clone()
         };
         let try_raw = !options.no_textconv;
+        let work_tree_side = matches!(
+            target,
+            DiffTarget::Unstaged(_) | DiffTarget::Untracked(_) | DiffTarget::WorkTreeSince { .. }
+        );
         let converter_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let failed_flag = converter_failed.clone();
         let task = cx.background_spawn(async move {
@@ -1282,7 +1295,7 @@ impl DiffPane {
                 // A diff driver that fails stops the whole diff: show
                 // files as stored instead, and say so.
                 .or_else(|error| {
-                    if try_raw {
+                    if try_raw && driver_failed(&error) {
                         let raw = repository.diff_noting(&target, raw_options);
                         if raw.is_ok() {
                             failed_flag.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1349,7 +1362,12 @@ impl DiffPane {
                         converted.retain(|(path, driver)| {
                             !(driver.starts_with("bonsai-")
                                 && index_line(&patch, path).is_some_and(|index| {
-                                    preview_repository.text_as_stored(path, &index)
+                                    index.is_empty()
+                                        || preview_repository.text_as_stored(
+                                            path,
+                                            &index,
+                                            work_tree_side,
+                                        )
                                 }))
                         });
                         // A binary Mac file, when none is converted yet.
@@ -1475,7 +1493,18 @@ impl DiffPane {
     ) {
         let repository = repository.clone();
         let task = cx.background_spawn(async move {
-            match repository.diff(&target, options) {
+            let raw = DiffOptions {
+                no_textconv: true,
+                ..options.clone()
+            };
+            let words = repository.diff(&target, options).or_else(|error| {
+                if driver_failed(&error) {
+                    repository.diff(&target, raw)
+                } else {
+                    Err(error)
+                }
+            });
+            match words {
                 Ok(DiffOutput::Patch(text)) => Ok(bonsai_git::parse_word_diff(&text)),
                 Ok(DiffOutput::TooLarge { .. }) => Err(SharedString::from(
                     "This diff is too large to show as words.",
@@ -2106,6 +2135,11 @@ impl DiffPane {
     /// The strip about a text converter: what it does to the diff.
     fn converted_text(&self) -> Option<String> {
         let ((path, driver), more) = self.converted.split_first()?;
+        let driver = if driver.starts_with("bonsai-") {
+            "Readable Diffs"
+        } else {
+            driver.as_str()
+        };
         let name = path.file_name().map_or_else(
             || path.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
@@ -4820,7 +4854,7 @@ impl Render for DiffPane {
                             .child(div().flex_1().min_w_0().child(match error {
                                 Some(error) => format!("Couldn't show {name} as text: {error}"),
                                 None => format!(
-                                    "{name} is binary. Show {} as text in this repository? You can change it in Readable Diffs.",
+                                    "{name} is binary. Show {} as text in this copy of the repository? You can change it in Readable Diffs.",
                                     kind.name.to_lowercase()
                                 ),
                             }))
@@ -5090,25 +5124,39 @@ fn ends_in_two_sections(patch: &str, range: &DiffLineRange, mode: ApplyMode) -> 
         .all(|end| partial_patch(patch, range.path(), end, end, mode).is_some())
 }
 
-/// The `index <old>..<new>` of `file`'s part of the patch `text`.
+/// The `index <old>..<new>` of `file`'s part of the patch `text` (as
+/// the new or the old name): empty for a part with no content change,
+/// such as a pure rename.
+/// Whether a diff failed because a diff driver couldn't convert a file.
+fn driver_failed(error: &bonsai_git::Error) -> bool {
+    let text = error.to_string();
+    text.contains("unable to read files to diff") || text.contains("textconv")
+}
+
 fn index_line(text: &str, file: &std::path::Path) -> Option<String> {
-    let header = format!(" b/{}", file.to_string_lossy());
+    let name = file.to_string_lossy();
+    let (old, new) = (format!("a/{name} "), format!(" b/{name}"));
     let mut inside = false;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            inside = rest.ends_with(header.as_str());
+            if inside {
+                // A rename or mode change with no content.
+                return Some(String::new());
+            }
+            inside = rest.starts_with(old.as_str()) || rest.ends_with(new.as_str());
             continue;
         }
         if inside {
             if let Some(index) = line.strip_prefix("index ") {
                 return Some(index.split(' ').next().unwrap_or(index).to_owned());
             }
-            if line.starts_with("@@") || line.starts_with("--- ") {
-                return None;
+            if line.starts_with("@@") || line.starts_with("--- ") || line.starts_with("GIT binary")
+            {
+                return Some(String::new());
             }
         }
     }
-    None
+    inside.then(String::new)
 }
 
 #[cfg(test)]

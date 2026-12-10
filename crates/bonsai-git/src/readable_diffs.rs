@@ -32,10 +32,11 @@ pub struct ReadableKind {
 macro_rules! readable_command {
     ($convert:literal) => {
         concat!(
-            "sh -c '[ -s \"$0\" ] || exit 0; ",
-            "LC_ALL=C tr -d \"\\000\" < \"$0\" | cmp -s - \"$0\" && exec cat \"$0\"; ",
+            "sh -c 'f=\"$0\"; case \"$f\" in -*) f=\"./$f\";; esac; ",
+            "[ -s \"$f\" ] || exit 0; ",
+            "[ \"$(head -c 8000 \"$f\" | LC_ALL=C tr -dc \"\\000\" | wc -c)\" -eq 0 ] && exec cat \"$f\"; ",
             $convert,
-            " 2>/dev/null || echo \"(Bonsai could not show this file as text. Checksum: $(cksum < \"$0\"))\"'"
+            " 2>/dev/null || echo \"(Bonsai couldn’t show this file as text. Checksum: $(cksum < \"$f\"))\"'"
         )
     };
 }
@@ -48,7 +49,7 @@ pub const READABLE_KINDS: &[ReadableKind] = &[
         shows: "Binary .plist files as XML.",
         patterns: &["*.plist"],
         tool: "plutil",
-        command: readable_command!("plutil -convert xml1 -o - \"$0\""),
+        command: readable_command!("plutil -convert xml1 -o - \"$f\""),
     },
     ReadableKind {
         id: "strings",
@@ -57,16 +58,16 @@ pub const READABLE_KINDS: &[ReadableKind] = &[
         patterns: &["*.strings"],
         tool: "plutil",
         command: readable_command!(
-            "{ if head -c 6 \"$0\" | grep -q bplist; then plutil -convert xml1 -o - \"$0\"; else iconv -f UTF-16 -t UTF-8 \"$0\"; fi; }"
+            "{ if head -c 6 \"$f\" | grep -q bplist; then plutil -convert xml1 -o - \"$f\"; else iconv -f UTF-16 -t UTF-8 \"$f\"; fi; }"
         ),
     },
     ReadableKind {
         id: "documents",
         name: "Documents",
-        shows: "The text of Word, RTF and OpenDocument files.",
-        patterns: &["*.docx", "*.doc", "*.rtf", "*.odt"],
+        shows: "The text of Word and OpenDocument files.",
+        patterns: &["*.docx", "*.doc", "*.odt"],
         tool: "textutil",
-        command: readable_command!("textutil -convert txt -stdout \"$0\""),
+        command: readable_command!("textutil -convert txt -stdout \"$f\""),
     },
     ReadableKind {
         id: "sqlite",
@@ -74,7 +75,9 @@ pub const READABLE_KINDS: &[ReadableKind] = &[
         shows: "The tables and rows of a database, as SQL.",
         patterns: &["*.sqlite", "*.sqlite3", "*.db3"],
         tool: "sqlite3",
-        command: readable_command!("sqlite3 -readonly \"$0\" .dump"),
+        command: readable_command!(
+            "sqlite3 -batch -init /dev/null -readonly \"file:$f?immutable=1\" .dump"
+        ),
     },
 ];
 
@@ -183,10 +186,21 @@ impl Repository {
     }
 
     /// Whether the object `oid` looks binary to Git (a NUL in its first
-    /// 8000 bytes); `None` when it can't be read.
+    /// 8000 bytes); `None` when it can't be read. Objects over 16 MB count
+    /// as binary without being read.
     #[must_use]
     pub fn blob_is_binary(&self, oid: &str) -> Option<bool> {
         let git = self.git().without_log();
+        let size: u64 = git
+            .run(&git.command(["cat-file", "-s", oid]).cwd(self.root()))
+            .ok()?
+            .stdout_lossy()
+            .trim()
+            .parse()
+            .ok()?;
+        if size > 16 << 20 {
+            return Some(true);
+        }
         let output = git
             .run(&git.command(["cat-file", "blob", oid]).cwd(self.root()))
             .ok()?;
@@ -385,20 +399,29 @@ impl Repository {
     /// Whether `path` is text as stored on both sides of the change whose
     /// `index` line is `index` (`<old>..<new>`): a readable-diff converter
     /// passes such a file through unchanged, so its diff can be staged.
-    /// A side not in the object store yet is read from the work tree.
+    /// A file with a filter, such as Git LFS, isn't: Git converts what
+    /// the filter gives. With `work_tree`, a side not in the object store
+    /// is read from the work tree.
     #[must_use]
-    pub fn text_as_stored(&self, path: &Path, index: &str) -> bool {
+    pub fn text_as_stored(&self, path: &Path, index: &str, work_tree: bool) -> bool {
         let Some((old, new)) = index.split_once("..") else {
             return false;
         };
+        let filtered = attributes_of(self, &[crate::diff::path_bytes(path)])
+            .iter()
+            .any(|(name, value)| name == "filter" && value != "unspecified" && value != "unset");
+        if filtered {
+            return false;
+        }
         [old, new].iter().all(|oid| {
             if oid.bytes().all(|b| b == b'0') {
                 return true;
             }
             match self.blob_is_binary(oid) {
                 Some(binary) => !binary,
-                None => std::fs::read(self.root().join(path))
+                None if work_tree => std::fs::read(self.root().join(path))
                     .is_ok_and(|bytes| !bytes.iter().take(8000).any(|&b| b == 0)),
+                None => false,
             }
         })
     }
