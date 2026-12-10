@@ -75,6 +75,8 @@ impl CommandRecord {
             | "blame" | "shortlog" | "describe" | "check-ignore" | "check-ref-format" | "var"
             | "show-ref" | "name-rev" | "count-objects" | "diff-tree" | "diff-index"
             | "diff-files" | "fast-export" | "grep" | "merge-tree" | "check-mailmap" => true,
+            // Git's own command list, from `--list-cmds=…`.
+            sub if sub.starts_with("--list-cmds=") => true,
             "config" => rest
                 .iter()
                 .any(|a| a.starts_with("--get") || *a == "--list" || *a == "-l"),
