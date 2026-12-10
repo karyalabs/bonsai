@@ -26,6 +26,7 @@ pub mod dock;
 pub mod existing_sign_in;
 pub mod file_icon;
 pub mod files;
+pub mod git_settings_sheet;
 pub mod global_inbox;
 pub mod global_inbox_view;
 pub mod history;

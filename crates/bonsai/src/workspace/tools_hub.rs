@@ -249,6 +249,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 "Identity, signing, hooks, LFS, sparse checkout and maintenance.",
                 LucideIcon::Settings2,
             ),
+            tool(
+                "repository.git-settings",
+                "Git Settings",
+                "Every setting Git uses here, where it's written, and aliases.",
+                LucideIcon::FileCog,
+            ),
         ],
     ),
     (

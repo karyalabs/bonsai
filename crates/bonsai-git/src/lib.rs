@@ -14,6 +14,7 @@ mod clone;
 mod codeowners;
 mod commit;
 mod compare;
+mod config_list;
 mod conflict;
 mod deleted;
 mod diff;
@@ -86,6 +87,7 @@ pub use clone::{CloneOptions, CloneProgress, RemoteRefs, clone_name};
 pub use codeowners::{CODEOWNERS_PATHS, CodeOwners};
 pub use commit::{CommitOptions, Signing};
 pub use compare::Comparison;
+pub use config_list::{ConfigEntry, ConfigScope, NewSettingScope};
 pub use conflict::{Conflict, Resolution, Segment, parse_conflicts, resolve_conflicts, side_name};
 pub use deleted::{DeletedFile, parse_deleted};
 pub use diff::{

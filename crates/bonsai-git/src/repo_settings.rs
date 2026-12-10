@@ -202,10 +202,21 @@ impl Repository {
             .run_unchecked(&self.git().command(args).cwd(self.root()))
     }
 
+    /// [`Self::config_git`], kept out of the activity log: settings can
+    /// hold passwords and tokens.
+    fn private_config_git<I, S>(&self, args: I) -> Result<crate::Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<std::ffi::OsString>,
+    {
+        self.git()
+            .run_unchecked(&self.git().command(args).cwd(self.root()).private())
+    }
+
     /// Reads this repository's settings and the hooks it has.
     pub fn repo_settings(&self) -> Result<RepoSettings> {
         let list = self
-            .config_git(["config", "--show-scope", "--list"])?
+            .private_config_git(["config", "--show-scope", "--list"])?
             .stdout_lossy();
         let hooks_dir = self.hooks_dir()?;
         Ok(RepoSettings {
