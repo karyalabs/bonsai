@@ -419,10 +419,13 @@ impl OptimizeDialog {
                     .justify_between()
                     .text_sm()
                     .child(div().text_color(c.muted_foreground).child("Borrowed objects"))
-                    .child(places.clone()),
+                    .child(match self.borrowed.len() {
+                        1 => "From 1 other repository".to_owned(),
+                        n => format!("From {n} other repositories"),
+                    }),
             )
             .child(div().text_xs().text_color(c.muted_foreground).child(format!(
-                "Part of this repository's history is stored in {places}. If that is deleted or cleaned up, this repository breaks. Copying it here makes this one stand alone, and takes more space."
+                "Part of this repository's history is stored in {places}. If that is deleted or cleaned up, this repository breaks. Copying those objects here makes this one stand alone, and takes more space."
             )))
             .when_some(self.borrow_error.clone(), |this, error| {
                 this.child(div().text_xs().text_color(c.destructive).child(error))
