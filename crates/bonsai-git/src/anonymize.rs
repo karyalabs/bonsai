@@ -33,8 +33,6 @@ impl Repository {
                 "--branches",
                 "--tags",
                 "--remotes",
-                "--glob=refs/notes/*",
-                "--glob=refs/replace/*",
             ])
             .cwd(self.root());
         if let Some(cancel) = cancel {
