@@ -147,7 +147,11 @@ impl Repository {
     /// Every blob version of at least [`SMALLEST`] on local branches and
     /// tags, which are what a move rewrites, grouped by extension pattern
     /// ignoring case.
-    fn history_blobs_by_pattern(&self, cancel: Option<&CancelToken>) -> Result<Groups> {
+    fn history_blobs_by_pattern(
+        &self,
+        revs: &[&str],
+        cancel: Option<&CancelToken>,
+    ) -> Result<Groups> {
         let git = self.git().without_log();
         let command = |args: &[&str]| {
             let command = git
@@ -159,15 +163,9 @@ impl Repository {
                 None => command,
             }
         };
-        let objects = git
-            .run(&command(&[
-                "rev-list",
-                "--objects",
-                "--branches",
-                "--tags",
-                "--missing=allow-any",
-            ]))?
-            .stdout;
+        let mut args = vec!["rev-list", "--objects", "--missing=allow-any"];
+        args.extend_from_slice(revs);
+        let objects = git.run(&command(&args))?.stdout;
         let sized = git.run(
             &command(&[
                 "cat-file",
@@ -226,7 +224,7 @@ impl Repository {
             .into_iter()
             .map(|p| p.to_lowercase())
             .collect();
-        let groups = self.history_blobs_by_pattern(cancel)?;
+        let groups = self.history_blobs_by_pattern(EVERYTHING, cancel)?;
         let mut candidates: Vec<LfsCandidate> = groups
             .into_iter()
             .map(|(pattern, group)| LfsCandidate {
@@ -278,6 +276,21 @@ impl Repository {
         );
         if let Some(rest) = text.split("Hook already exists:").nth(1) {
             let hook = rest.split_whitespace().next().unwrap_or("pre-push");
+            // A hook that already calls Git LFS is enough; set up only the
+            // filters.
+            let path = self.git_out(["rev-parse", "--git-path", &format!("hooks/{hook}")])?;
+            let path = String::from_utf8_lossy(&path).trim().to_owned();
+            let path = if Path::new(&path).is_absolute() {
+                PathBuf::from(path)
+            } else {
+                self.root().join(path)
+            };
+            if std::fs::read_to_string(&path)
+                .is_ok_and(|text| text.contains(&format!("git lfs {hook}")))
+            {
+                self.lfs_git(["lfs", "install", "--local", "--skip-repo"])?;
+                return Ok(());
+            }
             return Err(Error::Refused(format!(
                 "This repository already has a {hook} hook, so Git LFS can't add its own, which uploads LFS files when you push. Add the line git lfs {hook} \"$@\" to that hook, then try again."
             )));
@@ -322,9 +335,9 @@ impl Repository {
             return Err(refused(blocker.lfs_message()));
         }
         if self.head_detached() {
-            return Err(refused(DETACHED.to_owned()));
+            return Err(refused(LFS_DETACHED.to_owned()));
         }
-        let groups = self.history_blobs_by_pattern(None)?;
+        let groups = self.history_blobs_by_pattern(EVERYTHING, None)?;
         let wanted: BTreeSet<String> = patterns.iter().map(|p| p.to_lowercase()).collect();
         let chosen: Vec<&Group> = wanted.iter().filter_map(|p| groups.get(p)).collect();
         let moving: Vec<&(String, u64)> = chosen.iter().flat_map(|g| &g.blobs).collect();
@@ -335,6 +348,12 @@ impl Repository {
         }
         // Every spelling seen, since the match is case-sensitive.
         let include: BTreeSet<&String> = chosen.iter().flat_map(|g| &g.spellings).collect();
+        if self.untracked_attributes() {
+            return Err(refused(
+                ".gitattributes isn't committed, and the move would replace it. Commit it first."
+                    .to_owned(),
+            ));
+        }
         self.install_lfs_hooks()
             .map_err(|error| refused(error.to_string()))?;
 
@@ -369,9 +388,32 @@ impl Repository {
             include.as_str(),
             object_map.as_str(),
         ])
-        .map_err(failed)?;
-        let map = std::fs::read_to_string(&map_file).map_or_default(|text| read_object_map(&text));
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&map_file);
+            failed(error)
+        })?;
+        let map = std::fs::read_to_string(&map_file);
         let _ = std::fs::remove_file(&map_file);
+        let map = match map {
+            Ok(text) => read_object_map(&text),
+            Err(_) if !refs_before.keys().any(|r| r.starts_with("refs/remotes/")) => HashMap::new(),
+            Err(error) => {
+                return Err(failed(Error::Refused(format!(
+                    "Git LFS didn't say which commits it rewrote, so Bonsai can't tell which remote branches to push: {error}"
+                ))));
+            }
+        };
+        let updates = remote_updates(&refs_before, &map);
+        // Nothing else points at the rewritten remote commits until
+        // they're pushed; keep them from a prune.
+        for update in &updates {
+            if let (Some(rest), Some(new)) =
+                (update.name.strip_prefix("refs/remotes/"), &update.new)
+            {
+                self.git_out(["update-ref", &format!("{PUSH_REFS}{rest}"), new.as_str()])
+                    .map_err(failed)?;
+            }
+        }
         if self.work_dir().is_some() {
             // `migrate import` leaves pointer files in the working tree
             // (git-lfs 3.4); put the real contents back.
@@ -379,7 +421,14 @@ impl Repository {
         }
 
         progress(LfsMigrateStep::Verify);
-        let after = self.history_blobs_by_pattern(None).map_err(failed)?;
+        let mut revs = vec!["--branches", "--tags"];
+        revs.extend(
+            updates
+                .iter()
+                .filter_map(|u| u.new.as_ref())
+                .map(crate::Oid::as_str),
+        );
+        let after = self.history_blobs_by_pattern(&revs, None).map_err(failed)?;
         let left: usize = wanted
             .iter()
             .filter_map(|p| after.get(p))
@@ -397,8 +446,42 @@ impl Repository {
             versions: moving.len(),
             bytes: moving.iter().map(|(_, size)| size).sum(),
             refs: ref_changes(&refs_before, &refs_after),
-            remote_updates: remote_updates(&refs_before, &map),
+            remote_updates: updates,
         })
+    }
+
+    /// Whether Git runs `args` without an error.
+    fn git_ok<const N: usize>(&self, args: [&str; N]) -> bool {
+        self.git()
+            .run_unchecked(&self.git().command(args).cwd(self.root()))
+            .is_ok_and(|output| output.status.success())
+    }
+
+    /// Whether the work tree has a `.gitattributes` Git doesn't track.
+    fn untracked_attributes(&self) -> bool {
+        self.work_dir()
+            .is_some_and(|dir| dir.join(".gitattributes").exists())
+            && !self.git_ok(["ls-files", "--error-unmatch", "--", ".gitattributes"])
+    }
+
+    /// Forgets the rewritten commits kept for a push to `remote`, or to
+    /// every remote, once pushed or restored.
+    ///
+    /// # Errors
+    /// When Git can't list or delete the refs.
+    pub fn drop_lfs_push_refs(&self, remote: Option<&str>) -> Result<()> {
+        let prefix = match remote {
+            Some(remote) => format!("{PUSH_REFS}{remote}/"),
+            None => PUSH_REFS.to_owned(),
+        };
+        let names = self.git_out(["for-each-ref", "--format=%(refname)", &prefix])?;
+        for name in String::from_utf8_lossy(&names)
+            .lines()
+            .filter(|l| !l.is_empty())
+        {
+            self.git_out(["update-ref", "-d", name])?;
+        }
+        Ok(())
     }
 
     /// Restores a move's backup, and takes back the `.gitattributes`
@@ -407,8 +490,13 @@ impl Repository {
     /// # Errors
     /// When the backup can't be read or Git fails.
     pub fn restore_lfs_backup(&self, bundle: &Path) -> Result<Vec<RefChange>> {
+        // Only a .gitattributes as committed is the move's to take back.
+        let as_committed = self.work_dir().is_some()
+            && self.git_ok(["ls-files", "--error-unmatch", "--", ".gitattributes"])
+            && self.git_ok(["diff", "--quiet", "HEAD", "--", ".gitattributes"]);
         let changes = self.restore_backup(bundle)?;
-        let Some(work_dir) = self.work_dir() else {
+        self.drop_lfs_push_refs(None)?;
+        let Some(work_dir) = self.work_dir().filter(|_| as_committed) else {
             return Ok(changes);
         };
         let attributes = work_dir.join(".gitattributes");
@@ -435,8 +523,15 @@ impl Repository {
     }
 }
 
+/// The revisions a move rewrites: `--everything` rewrites what remote
+/// branches reach too, though it only moves local refs.
+const EVERYTHING: &[&str] = &["--branches", "--tags", "--remotes"];
+
+/// Where rewritten remote commits wait for their push.
+const PUSH_REFS: &str = "refs/bonsai/lfs-push/";
+
 /// Why a detached HEAD stops a move.
-const DETACHED: &str =
+pub const LFS_DETACHED: &str =
     "HEAD isn't on a branch, so it would stay on the old history. Switch to a branch first.";
 
 #[cfg(test)]

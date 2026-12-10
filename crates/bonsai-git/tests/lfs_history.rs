@@ -118,6 +118,11 @@ fn moves_big_files_in_history_into_lfs() {
     assert_eq!(update.name, "refs/remotes/origin/main");
     assert_eq!(update.old.as_ref().unwrap().as_str(), pushed.trim());
     assert_eq!(git(&root, &["rev-parse", "origin/main"]), pushed);
+    // Kept from a prune until it's pushed.
+    assert_eq!(
+        git(&root, &["rev-parse", "refs/bonsai/lfs-push/origin/main"]).trim(),
+        update.new.as_ref().unwrap().as_str()
+    );
     assert_eq!(
         git(&root, &["rev-parse", "HEAD~1"]).trim(),
         update.new.as_ref().unwrap().as_str()
@@ -159,6 +164,7 @@ fn moves_big_files_in_history_into_lfs() {
         "600000\n"
     );
     assert!(!root.join(".gitattributes").exists());
+    assert_eq!(git(&root, &["for-each-ref", "refs/bonsai/lfs-push/"]), "");
     assert_eq!(git(&root, &["status", "--porcelain"]), "?? scratch.txt\n");
 }
 
@@ -188,7 +194,19 @@ fn refuses_before_any_backup() {
         matches!(&error, Error::Purge { backup: None, message } if message.contains("already has a pre-push hook")),
         "{error}"
     );
-    std::fs::remove_file(&hook).unwrap();
+
+    // One that calls Git LFS already is enough.
+    std::fs::write(&hook, "#!/bin/sh\nnpm test\ngit lfs pre-push \"$@\"\n").unwrap();
+
+    std::fs::write(root.join(".gitattributes"), "*.sh text eol=lf\n").unwrap();
+    let error = repository
+        .lfs_migrate_history(&["*.psd".into()], &backups, &|_| {})
+        .unwrap_err();
+    assert!(
+        error.to_string().contains(".gitattributes isn't committed"),
+        "{error}"
+    );
+    std::fs::remove_file(root.join(".gitattributes")).unwrap();
 
     git(&root, &["checkout", "-q", "--detach"]);
     assert!(repository.lfs_history_scan(None).unwrap().detached);
@@ -197,4 +215,11 @@ fn refuses_before_any_backup() {
         .unwrap_err();
     assert!(error.to_string().contains("isn't on a branch"), "{error}");
     assert!(!backups.exists());
+
+    git(&root, &["checkout", "-q", "main"]);
+    repository
+        .lfs_migrate_history(&["*.psd".into()], &backups, &|_| {})
+        .unwrap();
+    assert!(git(&root, &["show", "HEAD:a.psd"]).starts_with("version https://git-lfs"));
+    assert!(std::fs::read_to_string(&hook).unwrap().contains("npm test"));
 }

@@ -384,6 +384,7 @@ impl LfsSheet {
                 move |repository, progress, cancel| {
                     let outcome = repository
                         .push_rewritten(&remote, &branches, Some(progress), Some(cancel))
+                        .and_then(|()| repository.drop_lfs_push_refs(Some(&remote)))
                         .map_err(|e| e.to_string());
                     if let Ok(mut results) = results.lock() {
                         results.push((remote, outcome));
@@ -651,7 +652,7 @@ impl LfsSheet {
                     .iter()
                     .map(bonsai_git::PurgeBlocker::lfs_message)
                     .chain(scan.detached.then(|| {
-                        "HEAD isn't on a branch, so it would stay on the old history. Switch to a branch first.".to_owned()
+                        bonsai_git::LFS_DETACHED.to_owned()
                     }))
                     .map(|message| {
                 div()
@@ -698,13 +699,13 @@ impl LfsSheet {
         let name = self.repository_name(cx);
         let (versions, bytes) = self.picked_totals(scan);
         let mut warnings = vec![
-            "Every local branch and tag is rewritten, so commit hashes change and signatures on rewritten commits and tags are dropped. Stashes keep the old history.",
+            "Every branch and tag is rewritten, remote branches once you force push them, so commit hashes change and signatures on rewritten commits and tags are dropped. Stashes keep the old history.",
             "Bonsai saves a backup of every branch and tag first, adds the kinds to .gitattributes in every commit, and never pushes on its own.",
         ];
         let remotes = !self.remote_names(cx).is_empty();
         if remotes {
             warnings.push(
-                "Branches already on a remote need a force push afterwards, and anyone who cloned should clone again. The remote must accept Git LFS uploads. Remote branches you don't have locally keep the files.",
+                "Branches already on a remote need a force push afterwards, and anyone who cloned should clone again. The remote must accept Git LFS uploads.",
             );
         }
         div()
@@ -939,7 +940,7 @@ impl LfsSheet {
             )
             .when(!by_remote.is_empty(), |this| {
                 this.child(div().text_sm().child(
-                    "These remote branches still have the files in history. Force push to replace them and upload the LFS files; the lease stops if someone pushed since your last fetch.",
+                    "These remote branches still have the files in history. Force push to replace them and upload the LFS files; the push stops if someone has pushed since your last fetch.",
                 ))
                 .child(pushes)
             })
@@ -988,7 +989,7 @@ impl LfsSheet {
             .gap(px(10.))
             .child(dialog_title("lfs.title", cx).child("Restore from Backup?"))
             .child(dialog_description("lfs.restore-description", cx).child(format!(
-                "Every branch and tag in {file} goes back to where the backup has it, and .gitattributes loses the lines the move added. Commits made on them since the backup are no longer on those branches, though Recover Lost Commits can still find them."
+                "Every branch and tag in {file} goes back to where the backup has it, and .gitattributes loses the lines the move added. Commits made on them since the backup are no longer on those branches, though Recover Lost Commits can still find them. A remote you already force pushed to keeps the moved history until you push to it again."
             )))
             .child(
                 Confirm::new(

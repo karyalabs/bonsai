@@ -24,7 +24,8 @@ use std::{
 
 pub use authors::{AuthorReport, AuthorScan, AuthorStep, HistoryIdentity, Identity};
 pub use lfs_history::{
-    LfsCandidate, LfsHistoryScan, LfsMigrateReport, LfsMigrateStep, is_extension_pattern,
+    LFS_DETACHED, LfsCandidate, LfsHistoryScan, LfsMigrateReport, LfsMigrateStep,
+    is_extension_pattern,
 };
 pub use pattern::PurgeTarget;
 use pattern::bytes_to_os;
