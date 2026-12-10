@@ -123,7 +123,7 @@ pub use disk_usage::{BranchUsage, DiskUsage};
 pub use dropped::DroppedStash;
 pub use error::{Error, Result};
 pub use export_rules::{
-    ExportRule, ExportRuleKind, ExportRules, USUALLY_LEFT_OUT, attribute_pattern,
+    ExportRule, ExportRuleKind, ExportRules, USUALLY_LEFT_OUT, attribute_pattern, literal_pattern,
 };
 pub use external_tool::{EXTERNAL_TOOLS, ExternalTool};
 pub use fetch_scope::FetchScope;

@@ -36,6 +36,10 @@ pub struct ExportRulesDialog {
     pattern: Entity<InputState>,
     error: Option<SharedString>,
     busy: bool,
+    /// Counts loads, so an older one finishing late is dropped.
+    generation: usize,
+    /// The typed pattern to clear once its rule is added.
+    clear_typed: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -61,18 +65,27 @@ impl ExportRulesDialog {
                 .placeholder("A file, folder or pattern, such as docs or *.psd")
         });
         let subscriptions = vec![
-            cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
-                if let RepositoryEvent::OperationFinished { name, error, .. } = event
-                    && name.starts_with(EXPORT_RULES_OPERATION)
-                {
-                    this.busy = false;
-                    this.error.clone_from(error);
-                    this.load(cx);
-                }
-            }),
-            cx.subscribe_in(&pattern, window, |this, _, event, window, cx| match event {
+            cx.subscribe_in(
+                &model,
+                window,
+                |this, _, event: &RepositoryEvent, window, cx| {
+                    if let RepositoryEvent::OperationFinished { name, error, .. } = event
+                        && name.starts_with(EXPORT_RULES_OPERATION)
+                    {
+                        this.busy = false;
+                        this.error.clone_from(error);
+                        // A refused pattern stays, to fix.
+                        if std::mem::take(&mut this.clear_typed) && error.is_none() {
+                            this.pattern
+                                .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                        }
+                        this.load(cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(&pattern, window, |this, _, event, _, cx| match event {
                 InputEvent::PressEnter { .. } => {
-                    this.add_typed(ExportRuleKind::LeaveOut, window, cx);
+                    this.add_typed(ExportRuleKind::LeaveOut, cx);
                 }
                 InputEvent::Change => cx.notify(),
                 _ => {}
@@ -84,6 +97,8 @@ impl ExportRulesDialog {
             pattern,
             error: None,
             busy: false,
+            generation: 0,
+            clear_typed: false,
             _subscriptions: subscriptions,
         };
         this.load(cx);
@@ -96,11 +111,16 @@ impl ExportRulesDialog {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let generation = self.generation;
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn(async move { repository.export_rules() });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
                 this.rules = Some(result.map_err(|error| error.to_string().into()));
                 cx.notify();
             });
@@ -124,6 +144,8 @@ impl ExportRulesDialog {
             },
             pattern.trim()
         );
+        // Not on the undo list: the change is a file in Changes, to
+        // discard there.
         self.model.update(cx, |model, cx| {
             model.run_read_only(
                 name,
@@ -134,13 +156,12 @@ impl ExportRulesDialog {
         cx.notify();
     }
 
-    fn add_typed(&mut self, kind: ExportRuleKind, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_typed(&mut self, kind: ExportRuleKind, cx: &mut Context<Self>) {
         let pattern = self.pattern.read(cx).value().to_string();
         if pattern.trim().is_empty() || self.busy {
             return;
         }
-        self.pattern
-            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.clear_typed = true;
         self.add(pattern, kind, cx);
     }
 
@@ -237,7 +258,7 @@ impl Render for ExportRulesDialog {
                         )
                 });
                 let suggestions = rules.suggestions.iter().enumerate().map(|(ix, name)| {
-                    let pattern = format!("/{name}");
+                    let pattern = bonsai_git::literal_pattern(name);
                     Button::new(("export-rules.suggest", ix))
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Sm)
@@ -248,34 +269,40 @@ impl Render for ExportRulesDialog {
                             this.add(pattern.clone(), ExportRuleKind::LeaveOut, cx);
                         }))
                 });
-                let placeholders = rules.placeholders.iter().enumerate().map(|(ix, path)| {
-                    let pattern = format!("/{path}");
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
+                let placeholders =
+                    rules
+                        .placeholders
+                        .iter()
+                        .take(LISTED)
+                        .enumerate()
+                        .map(|(ix, path)| {
+                            let pattern = bonsai_git::literal_pattern(path);
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .truncate()
-                                .child(path.clone()),
-                        )
-                        .child(
-                            Button::new(("export-rules.fill", ix))
-                                .variant(ButtonVariant::Outline)
-                                .size(ButtonSize::Sm)
-                                .label("Fill In")
-                                .aria_label(SharedString::from(format!(
-                                    "Fill in version details in {path}"
-                                )))
-                                .disabled(self.busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.add(pattern.clone(), ExportRuleKind::FillIn, cx);
-                                })),
-                        )
-                });
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .truncate()
+                                        .child(path.clone()),
+                                )
+                                .child(
+                                    Button::new(("export-rules.fill", ix))
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Sm)
+                                        .label("Fill In")
+                                        .aria_label(SharedString::from(format!(
+                                            "Fill in version details in {path}"
+                                        )))
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.add(pattern.clone(), ExportRuleKind::FillIn, cx);
+                                        })),
+                                )
+                        });
                 let mut left_out = rules
                     .left_out
                     .iter()
@@ -287,10 +314,13 @@ impl Render for ExportRulesDialog {
                     left_out = format!("{left_out} and {} more", rules.left_out.len() - LISTED);
                 }
                 let summary = if rules.left_out.is_empty() {
-                    format!("An export has all {}.", files(rules.files))
+                    format!(
+                        "An export of the staged files has all {}.",
+                        files(rules.files)
+                    )
                 } else {
                     format!(
-                        "An export has {} of {}, leaving out {left_out}.",
+                        "An export of the staged files has {} of {}, leaving out {left_out}.",
                         rules.files - rules.left_out.len(),
                         files(rules.files)
                     )
@@ -319,8 +349,8 @@ impl Render for ExportRulesDialog {
                                     .variant(ButtonVariant::Outline)
                                     .label("Leave Out")
                                     .disabled(self.busy || !typed)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_typed(ExportRuleKind::LeaveOut, window, cx);
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.add_typed(ExportRuleKind::LeaveOut, cx);
                                     })),
                             )
                             .child(
@@ -328,8 +358,8 @@ impl Render for ExportRulesDialog {
                                     .variant(ButtonVariant::Outline)
                                     .label("Fill In")
                                     .disabled(self.busy || !typed)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_typed(ExportRuleKind::FillIn, window, cx);
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.add_typed(ExportRuleKind::FillIn, cx);
                                     })),
                             ),
                     )
@@ -354,13 +384,33 @@ impl Render for ExportRulesDialog {
                             .children(placeholders)
                     })
                     .child(div().h(px(4.)))
-                    .child(heading("AN EXPORT OF THE STAGED FILES"))
+                    .child(heading("ONCE THESE RULES ARE COMMITTED"))
+                    .when(rules.uncommitted, |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(c.warning)
+                                .child("Not committed yet. Export Files… and source downloads follow .gitattributes as it is in the commit being exported, so commit it first."),
+                        )
+                    })
+                    .when(rules.skipped_links, |this| {
+                        this.child(note(
+                            "A .gitattributes here is a link, which Git doesn't follow, so its rules don't count.".to_owned(),
+                        ))
+                    })
                     .child(div().text_sm().child(summary))
                     .when(!rules.filled_in.is_empty(), |this| {
-                        this.child(note(format!(
-                            "Version details are filled in for {}.",
-                            rules.filled_in.join(", ")
-                        )))
+                        let mut filled = rules
+                            .filled_in
+                            .iter()
+                            .take(LISTED)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if rules.filled_in.len() > LISTED {
+                            filled = format!("{filled} and {} more", rules.filled_in.len() - LISTED);
+                        }
+                        this.child(note(format!("Version details are filled in for {filled}.")))
                     })
                     .into_any_element()
             }
@@ -371,7 +421,7 @@ impl Render for ExportRulesDialog {
             .gap(px(14.))
             .child(dialog_title("export-rules.title", cx).child("Export Rules"))
             .child(dialog_description("export-rules.description", cx).child(
-                "Choose what Export Files… leaves out, and which files get version details filled in. The rules are kept in .gitattributes: commit it, and source downloads from GitHub, GitLab and others follow them too.",
+                "Choose what exported archives leave out, and which files get version details filled in. The rules are kept in .gitattributes: once it's committed, Export Files… and source downloads from GitHub, GitLab and others follow them.",
             ))
             .child(
                 div()

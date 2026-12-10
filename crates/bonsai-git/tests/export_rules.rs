@@ -61,9 +61,10 @@ fn leaves_out_and_fills_in_what_the_rules_say() {
         .unwrap();
     assert_eq!(
         std::fs::read_to_string(root.join(".gitattributes")).unwrap(),
-        "/.github export-ignore\ntests export-ignore\nVERSION export-subst\n"
+        "/.github export-ignore\ntests/ export-ignore\nVERSION export-subst\n"
     );
     let after = repository.export_rules().unwrap();
+    assert!(after.uncommitted);
     assert_eq!(after.rules.len(), 3);
     assert_eq!(
         after.left_out,
@@ -76,6 +77,7 @@ fn leaves_out_and_fills_in_what_the_rules_say() {
     // What git archive does once they're committed.
     run(root, &["add", ".gitattributes"]);
     run(root, &["commit", "-qm", "Export rules"]);
+    assert!(!repository.export_rules().unwrap().uncommitted);
     let archive = root.join("out.tar");
     repository.archive("HEAD", &archive, "app").unwrap();
     let bytes = std::fs::read(&archive).unwrap();
@@ -89,7 +91,7 @@ fn leaves_out_and_fills_in_what_the_rules_say() {
     let rule = after
         .rules
         .iter()
-        .find(|rule| rule.pattern == "tests")
+        .find(|rule| rule.pattern == "tests/")
         .unwrap()
         .clone();
     repository.remove_export_rule(&rule).unwrap();
@@ -116,4 +118,56 @@ fn removing_one_attribute_keeps_the_rest_of_its_line() {
         std::fs::read_to_string(root.join(".gitattributes")).unwrap(),
         "*.png binary\n"
     );
+}
+
+#[test]
+fn keeps_the_files_own_line_endings_and_quoting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    write(
+        root,
+        ".gitattributes",
+        "*.sh text eol=lf\r\n\"my docs\" export-ignore   -diff\r\n",
+    );
+    write(root, "my docs/a.txt", "x");
+    run(root, &["add", "."]);
+    let rules = repository.export_rules().unwrap();
+    assert_eq!(rules.rules[0].pattern, "my docs");
+    assert_eq!(rules.left_out, vec!["my docs/a.txt"]);
+    repository
+        .add_export_rule("notes", ExportRuleKind::LeaveOut)
+        .unwrap();
+    repository.remove_export_rule(&rules.rules[0]).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join(".gitattributes")).unwrap(),
+        "*.sh text eol=lf\r\n\"my docs\"   -diff\r\nnotes export-ignore\r\n"
+    );
+}
+
+#[test]
+fn refuses_what_git_would_ignore_and_tidies_up_its_own_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    write(root, "a.txt", "x");
+    run(root, &["add", "."]);
+    assert!(
+        repository
+            .add_export_rule("!a.txt", ExportRuleKind::LeaveOut)
+            .is_err()
+    );
+    assert!(
+        repository
+            .add_export_rule("./a.txt", ExportRuleKind::LeaveOut)
+            .is_err()
+    );
+    repository
+        .add_export_rule("a.txt", ExportRuleKind::LeaveOut)
+        .unwrap();
+    let rules = repository.export_rules().unwrap();
+    assert_eq!(rules.left_out, vec!["a.txt"]);
+    // The file Bonsai made goes again with its last rule.
+    repository.remove_export_rule(&rules.rules[0]).unwrap();
+    assert!(!root.join(".gitattributes").exists());
 }
