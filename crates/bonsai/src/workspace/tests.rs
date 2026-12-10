@@ -558,6 +558,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.local-history",
         "repository.learn-resolutions",
         "repository.readable-diffs",
+        "repository.conflict-forecast",
         "repository.branch-versions",
         "repository.optimize",
         "repository.check",
@@ -8128,4 +8129,56 @@ fn turns_on_readable_diffs_for_property_lists(cx: &mut TestAppContext) {
         converters,
         vec![("Info.plist".into(), "bonsai-plist".to_owned())]
     );
+}
+
+#[gpui_kit::test]
+fn forecasts_which_branches_conflict(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let git = Git::locate(None).unwrap();
+    let run = |args: &[&str]| {
+        let mut full = vec![
+            "-c",
+            "user.name=Ada",
+            "-c",
+            "user.email=ada@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        full.extend_from_slice(args);
+        git.run(&git.command(full).cwd(&root)).unwrap();
+    };
+    std::fs::write(root.join("a.txt"), "base\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-qm", "Start"]);
+    for side in ["left", "right"] {
+        run(&["switch", "-qc", side, "main"]);
+        std::fs::write(root.join("a.txt"), format!("{side}\n")).unwrap();
+        run(&["commit", "-qam", side]);
+    }
+    run(&["switch", "-q", "main"]);
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::ConflictForecast);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.conflict_forecast_dialog().cloned().unwrap()
+    });
+    dialog.read_with(cx, |dialog, _| {
+        let forecast = dialog.forecast().unwrap();
+        assert_eq!(forecast.trunk, "main");
+        assert_eq!(forecast.branches.len(), 2);
+        assert!(
+            forecast
+                .branches
+                .iter()
+                .all(|branch| branch.onto_trunk == bonsai_git::Forecast::Clean)
+        );
+        assert_eq!(forecast.pairs.len(), 1);
+        assert_eq!(forecast.pairs[0].files, vec!["a.txt".to_owned()]);
+    });
 }

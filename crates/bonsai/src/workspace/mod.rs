@@ -11,6 +11,7 @@ mod branch_versions;
 mod check;
 mod clean_up;
 mod clone;
+mod conflict_forecast;
 mod fetch_all;
 mod file_picker;
 mod git_flow;
@@ -33,6 +34,7 @@ pub use branch_versions::{BranchVersionsDialog, BranchVersionsEvent, tally};
 pub use check::{CheckDialog, CheckEvent, CheckStatus};
 pub use clean_up::{CleanUpDialog, CleanUpEvent};
 pub use clone::{CloneDialog, CloneEvent};
+pub use conflict_forecast::{ConflictForecastDialog, ConflictForecastEvent};
 pub use file_picker::file_items;
 pub use git_flow::{GIT_FLOW, GitFlowDialog, GitFlowEvent, GitFlowStatus};
 use gpui_icons::{LucideIcon, lucide};
@@ -267,6 +269,8 @@ pub struct Workspace {
     lost_files_handle: DialogHandle,
     lost_files: Option<(Entity<LostFilesDialog>, Subscription)>,
     readable_diffs_handle: DialogHandle,
+    conflict_forecast_handle: DialogHandle,
+    conflict_forecast: Option<(Entity<ConflictForecastDialog>, Subscription)>,
     readable_diffs: Option<(Entity<ReadableDiffsDialog>, Subscription)>,
     learn_resolutions_handle: DialogHandle,
     learn_resolutions: Option<(Entity<LearnResolutionsDialog>, Subscription)>,
@@ -444,6 +448,8 @@ impl Workspace {
             only_here: None,
             lost_files: None,
             readable_diffs_handle: DialogHandle::new(false),
+            conflict_forecast_handle: DialogHandle::new(false),
+            conflict_forecast: None,
             readable_diffs: None,
             learn_resolutions_handle: DialogHandle::new(false),
             learn_resolutions: None,
@@ -2582,6 +2588,72 @@ impl Workspace {
         .on_cancel(move |_, _, cx| {
             let _ = this.update(cx, |workspace, cx| {
                 workspace.learn_resolutions = None;
+                cx.notify();
+            });
+            true
+        })
+    }
+
+    /// Opens Conflict Forecast for the active repository.
+    pub fn show_conflict_forecast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| ConflictForecastDialog::new(model, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &ConflictForecastEvent, window, cx| match event {
+                ConflictForecastEvent::Done => {
+                    this.conflict_forecast_handle.close(window, cx);
+                    this.conflict_forecast = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.conflict_forecast = Some((dialog, events));
+        self.conflict_forecast_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn conflict_forecast_dialog(&self) -> Option<&Entity<ConflictForecastDialog>> {
+        self.conflict_forecast.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_conflict_forecast(
+        &mut self,
+        _: &commands::ConflictForecast,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_conflict_forecast(window, cx);
+    }
+
+    fn render_conflict_forecast(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.conflict-forecast.popup", "Conflict Forecast", cx)
+            .max_w(px(640.))
+            .when_some(
+                self.conflict_forecast
+                    .as_ref()
+                    .map(|(dialog, _)| dialog.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.conflict-forecast",
+            &self.conflict_forecast_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.conflict_forecast = None;
                 cx.notify();
             });
             true
@@ -7426,6 +7498,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_local_history))
             .on_action(cx.listener(Self::on_learn_resolutions))
             .on_action(cx.listener(Self::on_readable_diffs))
+            .on_action(cx.listener(Self::on_conflict_forecast))
             .on_action(cx.listener(Self::on_only_here))
             .on_action(cx.listener(Self::on_branch_versions))
             .on_action(cx.listener(Self::on_optimize))
@@ -7517,6 +7590,7 @@ impl Render for Workspace {
             .child(self.render_local_history(window, cx))
             .child(self.render_learn_resolutions(window, cx))
             .child(self.render_readable_diffs(window, cx))
+            .child(self.render_conflict_forecast(window, cx))
             .child(self.render_only_here(window, cx))
             .child(self.render_branch_versions(window, cx))
             .child(self.render_optimize(window, cx))

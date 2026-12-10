@@ -468,50 +468,7 @@ impl Repository {
         // The trial merge's objects go to a scratch store, so they aren't
         // left in the repository as lost files.
         let scratch = ScratchObjects::new(self, git)?;
-        let merge = git.run_unchecked(
-            &scratch.apply(
-                git.command([
-                    "merge-tree",
-                    "--write-tree",
-                    "-z",
-                    "--name-only",
-                    "--no-messages",
-                    &base,
-                    &head,
-                ])
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .cwd(self.root()),
-            ),
-        )?;
-        // 0 is a clean merge and 1 one with conflicts, after the tree it
-        // wrote; anything else, or a 1 without that, is a failure.
-        let fields: Vec<&[u8]> = merge.stdout.split(|&b| b == 0).collect();
-        let wrote_tree = fields
-            .first()
-            .is_some_and(|tree| tree.len() >= 40 && tree.iter().all(u8::is_ascii_hexdigit));
-        let conflicts = match merge.status.code() {
-            Some(0) if wrote_tree => Vec::new(),
-            Some(1) if wrote_tree => {
-                let mut files: Vec<String> = Vec::new();
-                for file in fields[1..].iter().take_while(|f| !f.is_empty()) {
-                    let file = String::from_utf8_lossy(file).into_owned();
-                    if !files.contains(&file) {
-                        files.push(file);
-                    }
-                }
-                if files.is_empty() {
-                    return Err(Error::Failed {
-                        record: Box::new(merge.record),
-                    });
-                }
-                files
-            }
-            _ => {
-                return Err(Error::Failed {
-                    record: Box::new(merge.record),
-                });
-            }
-        };
+        let conflicts = self.trial_conflicts(&scratch, &base, &head)?;
         let count = git.run(
             &git.command([
                 "rev-list",
@@ -530,5 +487,59 @@ impl Repository {
             behind,
             ahead,
         })
+    }
+
+    /// The files a trial merge of `head` into `base` (commits) conflicts
+    /// in, empty when it merges cleanly; its objects go to `scratch`.
+    pub(crate) fn trial_conflicts(
+        &self,
+        scratch: &ScratchObjects,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<String>> {
+        let git = self.git();
+        let merge = git.run_unchecked(
+            &scratch.apply(
+                git.command([
+                    "merge-tree",
+                    "--write-tree",
+                    "-z",
+                    "--name-only",
+                    "--no-messages",
+                    base,
+                    head,
+                ])
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .cwd(self.root()),
+            ),
+        )?;
+        // 0 is a clean merge and 1 one with conflicts, after the tree it
+        // wrote; anything else, or a 1 without that, is a failure.
+        let fields: Vec<&[u8]> = merge.stdout.split(|&b| b == 0).collect();
+        let wrote_tree = fields
+            .first()
+            .is_some_and(|tree| tree.len() >= 40 && tree.iter().all(u8::is_ascii_hexdigit));
+        match merge.status.code() {
+            Some(0) if wrote_tree => Ok(Vec::new()),
+            Some(1) if wrote_tree => {
+                let mut files: Vec<String> = Vec::new();
+                for file in fields[1..].iter().take_while(|f| !f.is_empty()) {
+                    let file = String::from_utf8_lossy(file).into_owned();
+                    if !files.contains(&file) {
+                        files.push(file);
+                    }
+                }
+                if files.is_empty() {
+                    Err(Error::Failed {
+                        record: Box::new(merge.record),
+                    })
+                } else {
+                    Ok(files)
+                }
+            }
+            _ => Err(Error::Failed {
+                record: Box::new(merge.record),
+            }),
+        }
     }
 }

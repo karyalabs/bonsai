@@ -76,6 +76,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::ChartColumn,
             ),
             tool(
+                "repository.conflict-forecast",
+                "Conflict Forecast",
+                "Which branches will conflict when they merge, with the main branch or each other.",
+                LucideIcon::GitMerge,
+            ),
+            tool(
                 "repository.branch-versions",
                 "Compare Branch Versions",
                 "What changed in a branch after a rebase or force push.",
