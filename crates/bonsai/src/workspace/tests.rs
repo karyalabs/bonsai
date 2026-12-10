@@ -1250,6 +1250,7 @@ mod hosted {
     };
 
     mod detail_rows;
+    mod flows;
     mod open_requests;
     mod open_screens;
     mod polls;

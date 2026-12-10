@@ -39,6 +39,7 @@ mod display;
 mod edit;
 mod files;
 mod fresh;
+mod keys;
 mod line_comments;
 mod lines;
 mod links;
@@ -616,6 +617,9 @@ pub struct HostedView {
     /// in it succeeds.
     open_after: Arc<Mutex<Option<(SharedString, PathBuf)>>>,
     _model_events: gpui_kit::Subscription,
+    /// Sends what is being written on ⌘Enter: see [`keys`]. Set on
+    /// first render, which has the window.
+    keys: Option<gpui_kit::Subscription>,
     /// Why the last merge, comment or close failed, by item.
     action_error: Option<(u64, SharedString)>,
     /// The new comment, created on first render.
@@ -840,6 +844,7 @@ impl HostedView {
         Self {
             open_after,
             _model_events: model_events,
+            keys: None,
             kind,
             env,
             model,

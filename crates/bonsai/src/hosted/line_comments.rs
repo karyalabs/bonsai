@@ -63,6 +63,13 @@ impl HostedView {
         self.line_composer.as_ref()
     }
 
+    /// Whether a box is open under a line of a diff, for a new comment
+    /// or a reply.
+    #[must_use]
+    pub fn has_line_box(&self) -> bool {
+        self.line_target.is_some() || self.reply_thread.is_some()
+    }
+
     /// Opens a comment box under a line of the selected pull request's diff,
     /// or closes it with `None`.
     pub fn set_line_target(&mut self, target: Option<LineTarget>, cx: &mut Context<Self>) {

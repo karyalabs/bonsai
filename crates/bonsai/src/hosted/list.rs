@@ -795,6 +795,7 @@ impl Render for HostedView {
         self.update_milestone_menu(cx);
         self.update_base_menu(cx);
         self.ensure_composer(window, cx);
+        self.watch_keys(window, cx);
         self.swap_unsent(window, cx);
         let search = self.ensure_search(window, cx);
         let theme = UiTheme::read(cx).clone();
