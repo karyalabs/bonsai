@@ -134,8 +134,16 @@ pub fn describe(found: &OnlyHere, root: &Path) -> Vec<String> {
                 Upstream::Gone => format!("{}: {n}, its remote branch was deleted", branch.name),
             });
         }
-        if found.unchecked > 0 {
-            lines.push(format!("{} older branches not checked", found.unchecked));
+        match found.unchecked {
+            0 => {}
+            1 => lines.push("1 older branch not checked".to_owned()),
+            n => lines.push(format!("{n} older branches not checked")),
+        }
+        if !found.unfetched.is_empty() {
+            lines.push(format!(
+                "Can't tell what {} has: none of its branches were fetched here",
+                found.unfetched.join(" or ")
+            ));
         }
         if found.tagged > 0 {
             lines.push(format!("{} only tags point to", commits(found.tagged)));
@@ -144,7 +152,7 @@ pub fn describe(found: &OnlyHere, root: &Path) -> Vec<String> {
         lines.push("No remote: all of its history is only here".to_owned());
     } else {
         lines.push(format!(
-            "Its only {} on this Mac too: all of its history is only here",
+            "Its only {}, not a server: all of its history is only here",
             match found.local_remotes.as_slice() {
                 [one] => format!("remote, {one}, is a folder"),
                 _ => "remotes are folders".to_owned(),
@@ -158,6 +166,18 @@ pub fn describe(found: &OnlyHere, root: &Path) -> Vec<String> {
     }
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     for work in &found.worktrees {
+        let path = std::fs::canonicalize(&work.path).unwrap_or_else(|_| work.path.clone());
+        let label = |line: String| {
+            if path == root {
+                line
+            } else {
+                format!("Worktree {}: {line}", home_relative(&work.path))
+            }
+        };
+        if let Some(error) = &work.error {
+            lines.push(label(format!("Couldn't check its changes: {error}")));
+            continue;
+        }
         let mut parts = Vec::new();
         if work.detached > 0 {
             parts.push(format!("{} on no branch", commits(work.detached)));
@@ -176,11 +196,7 @@ pub fn describe(found: &OnlyHere, root: &Path) -> Vec<String> {
         if work.detached == 0 {
             line.push_str(", not committed");
         }
-        let path = std::fs::canonicalize(&work.path).unwrap_or_else(|_| work.path.clone());
-        if path != root {
-            line = format!("Worktree {}: {line}", home_relative(&work.path));
-        }
-        lines.push(line);
+        lines.push(label(line));
     }
     lines
 }
@@ -330,11 +346,18 @@ impl Render for OnlyHereDialog {
             let at_risk: Vec<(PathBuf, RepositoryCheck)> =
                 self.at_risk().into_iter().cloned().collect();
             let safe = self.results().len() - at_risk.len();
+            let failed = at_risk
+                .iter()
+                .filter(|(_, check)| matches!(check, RepositoryCheck::Failed(_)))
+                .count();
+            let with_work = at_risk.len() - failed;
             let mut notes: Vec<String> = Vec::new();
-            match safe {
-                0 => {}
-                1 => notes.push("1 other repository has nothing only here.".to_owned()),
-                n => notes.push(format!("{n} other repositories have nothing only here.")),
+            if !at_risk.is_empty() {
+                match safe {
+                    0 => {}
+                    1 => notes.push("1 other repository has nothing only here.".to_owned()),
+                    n => notes.push(format!("{n} other repositories have nothing only here.")),
+                }
             }
             match self.missing() {
                 [] => {}
@@ -344,7 +367,7 @@ impl Render for OnlyHereDialog {
                     many.len()
                 )),
             }
-            notes.push("Ignored files, local settings and hooks aren't checked.".to_owned());
+            let unchecked_note = "Ignored files, local settings and hooks aren't checked.";
             if at_risk.is_empty() {
                 muted(match self.results().len() {
                     0 if self.missing().is_empty() => {
@@ -358,14 +381,25 @@ impl Render for OnlyHereDialog {
                         } else {
                             format!("{n} repositories")
                         },
-                        notes.join(" ")
+                        notes
+                            .iter()
+                            .map(String::as_str)
+                            .chain([unchecked_note])
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     ),
                 })
             } else {
-                let headline = match at_risk.len() {
+                notes.push(unchecked_note.to_owned());
+                let mut headline = match with_work {
+                    0 => String::new(),
                     1 => "1 repository has work only on this Mac.".to_owned(),
                     n => format!("{n} repositories have work only on this Mac."),
                 };
+                if failed > 0 {
+                    headline = format!("{headline} {failed} couldn't be checked.");
+                }
+                let headline = headline.trim().to_owned();
                 div()
                     .flex()
                     .flex_col()
@@ -526,16 +560,19 @@ mod tests {
                     detached: 0,
                     changed: 1,
                     untracked: 4,
+                    error: None,
                 },
                 WorktreeWork {
                     path: PathBuf::from("/nowhere/mill-review"),
                     detached: 2,
                     changed: 0,
                     untracked: 0,
+                    error: None,
                 },
             ],
             last_update: None,
             local_remotes: Vec::new(),
+            unfetched: vec!["upstream".into()],
         };
         assert_eq!(
             describe(&found, &root),
@@ -544,6 +581,7 @@ mod tests {
                 "main: 3 commits not pushed",
                 "fix: 2 commits, its remote branch was deleted",
                 "4 older branches not checked",
+                "Can't tell what upstream has: none of its branches were fetched here",
                 "1 commit only tags point to",
                 "2 stashes",
                 "1 changed file, 4 new files or folders, not committed",
@@ -557,9 +595,7 @@ mod tests {
         };
         assert_eq!(
             describe(&alone, &root),
-            [
-                "Its only remote, backup, is a folder on this Mac too: all of its history is only here"
-            ]
+            ["Its only remote, backup, is a folder, not a server: all of its history is only here"]
         );
         assert_eq!(updated_when(&alone), None);
     }

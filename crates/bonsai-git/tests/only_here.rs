@@ -170,12 +170,14 @@ fn finds_what_no_remote_has() {
                 detached: 0,
                 changed: 1,
                 untracked: 1,
+                error: None,
             },
             WorktreeWork {
                 path: linked,
                 detached: 1,
                 changed: 0,
-                untracked: 1
+                untracked: 1,
+                error: None,
             },
         ]
     );
@@ -226,4 +228,20 @@ fn reads_a_bare_repository() {
     let found = open(&mirror).only_here(None).unwrap();
     assert_eq!(found.worktrees, []);
     assert!(!found.has_remote, "its remote is a folder here");
+    // With a remote elsewhere but no remote branches, what it has can't
+    // be told.
+    git(
+        &mirror,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@example.com:team/mine.git",
+        ],
+    );
+    let found = open(&mirror).only_here(None).unwrap();
+    assert!(found.has_remote);
+    assert_eq!(found.unfetched, ["origin"]);
+    assert_eq!(found.branches, []);
+    assert!(!found.is_empty());
 }
