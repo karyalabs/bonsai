@@ -552,7 +552,10 @@ impl DiffPane {
                 RepositoryEvent::SnapshotChanged => matches!(
                     this.target,
                     Some(
-                        DiffTarget::Unstaged(_) | DiffTarget::Staged(_) | DiffTarget::Untracked(_)
+                        DiffTarget::Unstaged(_)
+                            | DiffTarget::Staged(_)
+                            | DiffTarget::Untracked(_)
+                            | DiffTarget::WorkTreeSince { .. }
                     )
                 ),
                 RepositoryEvent::OperationFinished {

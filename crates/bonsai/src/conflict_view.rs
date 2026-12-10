@@ -922,7 +922,7 @@ impl Render for ConflictView {
                                     .size(px(13.))
                                     .text_color(c.foreground),
                             )
-                            .label("Review My Changes")
+                            .label("Review Resolution")
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(
                                     Box::new(crate::commands::ReviewResolution),

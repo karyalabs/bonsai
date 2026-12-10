@@ -2366,8 +2366,6 @@ impl Workspace {
         self.save_bundle(false, cx);
     }
 
-    /// Saves a copy of the history with everything in it replaced, for a
-    /// bug report about Bonsai or Git that needs the history's shape.
     /// Shows what the person changed while resolving conflicts: the work
     /// tree against Git's own automatic merge, conflict markers and all.
     fn on_review_resolution(
@@ -2387,7 +2385,7 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 let Some(tree) = auto_merge else {
                     this.message = Some(
-                        "There's no automatic merge to compare with. Git keeps one while a merge, rebase, cherry-pick or revert waits on conflicts, from Git 2.33 and with its usual merge strategy.".into(),
+                        "Nothing to compare with. Git keeps its own merge only while conflicts are waiting (Git 2.33 or later, with its usual merge strategy).".into(),
                     );
                     cx.notify();
                     return;
@@ -2462,6 +2460,8 @@ impl Workspace {
         });
     }
 
+    /// Saves a copy of the history with everything in it replaced, for a
+    /// bug report about Bonsai or Git that needs the history's shape.
     fn on_anonymized_copy(
         &mut self,
         _: &commands::AnonymizedCopy,

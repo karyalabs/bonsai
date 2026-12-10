@@ -109,6 +109,18 @@ fn compares_a_resolution_with_gits_own_merge() {
         return;
     }
     let auto = repository.auto_merge().expect("Git's merge is kept");
+    // One left from an earlier command (a stash, say) isn't this merge's.
+    let auto_file = root.join(".git/AUTO_MERGE");
+    let written = std::fs::metadata(&auto_file).unwrap().modified().unwrap();
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&auto_file)
+        .unwrap();
+    file.set_modified(written - std::time::Duration::from_secs(3600))
+        .unwrap();
+    assert_eq!(repository.auto_merge(), None);
+    file.set_modified(written).unwrap();
+    assert_eq!(repository.auto_merge(), Some(auto.clone()));
     // Resolved by hand, with an extra edit Git didn't make.
     std::fs::write(root.join("app.rs"), "main and feature\nshared\nextra\n").unwrap();
     let bonsai_git::DiffOutput::Patch(patch) = repository
