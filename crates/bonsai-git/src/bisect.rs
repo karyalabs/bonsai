@@ -600,9 +600,13 @@ const BISECT_WORKTREE_MARKER: &str = "bonsai-bisect";
 
 impl Repository {
     /// A free folder next to this worktree for bisecting in: `<name>-bisect`,
-    /// numbered when taken.
+    /// numbered when taken, or still registered as a worktree after its
+    /// folder was deleted.
     #[must_use]
     pub fn bisect_worktree_path(&self) -> PathBuf {
+        let registered: Vec<PathBuf> = self
+            .worktrees()
+            .map_or_default(|list| list.into_iter().map(|w| w.path).collect());
         let root = self.root();
         let name = root
             .file_name()
@@ -616,7 +620,7 @@ impl Repository {
                     format!("{name}-bisect-{n}")
                 })
             })
-            .find(|path| !path.exists())
+            .find(|path| !path.exists() && !registered.contains(path))
             .unwrap_or_else(|| parent.join(format!("{name}-bisect")))
     }
 
@@ -655,11 +659,76 @@ impl Repository {
             })?;
             worktree.bisect_replay(&log)
         });
-        if let Err(error) = moved {
+        // Going back can fail too, such as for a file changed while
+        // testing a commit: then nothing has moved.
+        if let Err(error) = moved.and_then(|()| self.bisect_reset()) {
             let _ = self.remove_worktree(path, true);
             return Err(error);
         }
-        self.bisect_reset()
+        Ok(())
+    }
+
+    /// Removes the worktree at `path` that Bonsai made to bisect in, with
+    /// its bisect, unless something there would be lost: changed or new
+    /// files, or commits made there that no branch or tag has.
+    ///
+    /// # Errors
+    /// When the worktree has such work, saying what, or Git fails.
+    pub fn remove_bisect_worktree(&self, path: &Path) -> Result<()> {
+        let git = self.git();
+        let there = |args: &[&str]| -> Result<String> {
+            Ok(git.run(&git.command(args).cwd(path))?.stdout_lossy())
+        };
+        let changed = there(&["status", "--porcelain", "-z", "--untracked-files=normal"])?;
+        let changed: Vec<&str> = changed
+            .split('\0')
+            .filter_map(|record| record.get(3..))
+            .filter(|name| !name.is_empty())
+            .collect();
+        if !changed.is_empty() {
+            let shown = changed
+                .iter()
+                .take(3)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = changed.len().saturating_sub(3);
+            return Err(Error::Refused(format!(
+                "It has changes of its own: {shown}{}. Keep what you need, discard the rest, then try again.",
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            )));
+        }
+        let unsaved = there(&[
+            "rev-list",
+            "--max-count=1",
+            "HEAD",
+            "--not",
+            "--branches",
+            "--tags",
+            "--remotes",
+        ])?;
+        if !unsaved.trim().is_empty() {
+            return Err(Error::Refused(
+                "It has commits no branch has. Make a branch for them there, then try again."
+                    .to_owned(),
+            ));
+        }
+        // Checked above; `--force` also lets Git remove one with
+        // submodules, which it refuses otherwise.
+        git.run(
+            &git.command([
+                OsString::from("worktree"),
+                "remove".into(),
+                "--force".into(),
+                path.as_os_str().to_owned(),
+            ])
+            .cwd(self.root()),
+        )?;
+        Ok(())
     }
 
     /// For a worktree Bonsai made to bisect in: the worktree it was moved
@@ -667,10 +736,16 @@ impl Repository {
     #[must_use]
     pub fn bisect_worktree_home(&self) -> Option<PathBuf> {
         let bytes = std::fs::read(self.git_dir().join(BISECT_WORKTREE_MARKER)).ok()?;
-        // Paths that aren't UTF-8 read as no home: the worktree then
-        // stays, as any other.
-        let home = PathBuf::from(String::from_utf8(bytes).ok()?);
-        home.exists().then_some(home)
+        let home = PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
+        if home.exists() {
+            return Some(home);
+        }
+        // Moved or renamed since: the main worktree will do.
+        self.worktrees()
+            .ok()?
+            .into_iter()
+            .map(|worktree| worktree.path)
+            .find(|path| path != self.root() && path.exists())
     }
 }
 

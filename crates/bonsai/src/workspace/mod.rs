@@ -1606,34 +1606,57 @@ impl Workspace {
         self.show_purge(None, window, cx);
     }
 
-    /// Closes the tab of a worktree Bonsai made to bisect in, and removes
-    /// it through the worktree it came from, which opens if it's closed.
-    /// A worktree with changes of its own stays, and says so.
+    /// Removes a worktree Bonsai made to bisect in, through the worktree
+    /// it came from, then closes its tab and shows that one. One with work
+    /// of its own stays open, and says what.
     fn remove_bisect_worktree(&mut self, home: PathBuf, path: PathBuf, cx: &mut Context<Self>) {
-        let Ok(git) = self.git.clone() else { return };
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.model.read(cx).repository().root() == path)
-        {
-            self.close_tab(index, cx);
-        }
-        if let Err(error) = self.open_path(&home, true, cx) {
-            self.message = Some(error);
-        }
+        let git = match self.git.clone() {
+            Ok(git) => git,
+            Err(error) => {
+                self.message = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let removing = (home.clone(), path.clone());
         let task = cx.background_spawn(async move {
             Repository::discover(&git, &home)
-                .and_then(|repository| repository.remove_worktree(&path, false))
-                .map_err(|error| (error, path))
+                .and_then(|repository| repository.remove_bisect_worktree(&path))
         });
         cx.spawn(async move |this, cx| {
-            let Err((error, path)) = task.await else {
-                return;
-            };
+            let result = task.await;
+            let (home, path) = removing;
             let _ = this.update(cx, |this, cx| {
-                this.message = Some(
-                    format!("The bisect worktree at {} stays: {error}", path.display()).into(),
-                );
+                if let Err(error) = result {
+                    this.message = Some(
+                        format!(
+                            "Couldn't remove the bisect worktree at {}. {error}",
+                            path.display()
+                        )
+                        .into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                if let Some(index) = this
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.model.read(cx).repository().root() == path)
+                {
+                    this.close_tab(index, cx);
+                }
+                this.forget_recent(&path, cx);
+                if let Err(error) = this.open_path(&home, true, cx) {
+                    this.message = Some(error);
+                }
+                this.toasts.update(cx, |toasts, cx| {
+                    toasts.push(
+                        "workspace.bisect-worktree",
+                        Notice::new("Removed the bisect worktree")
+                            .timeout(std::time::Duration::from_secs(6)),
+                        cx,
+                    );
+                });
                 cx.notify();
             });
         })

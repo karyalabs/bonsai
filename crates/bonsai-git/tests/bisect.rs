@@ -475,12 +475,49 @@ fn moves_a_bisect_to_its_own_worktree_leaving_changes_alone() {
     assert_ne!(run(&path, &["rev-parse", "HEAD"]), commits[15]);
     assert_eq!(run(root, &["rev-parse", "HEAD"]), commits[15]);
 
+    // Work of its own keeps it.
+    std::fs::write(path.join("log.txt"), "test output\n").unwrap();
+    let refused = repository.remove_bisect_worktree(&path).unwrap_err();
+    assert!(refused.to_string().contains("log.txt"), "{refused}");
+    std::fs::remove_file(path.join("log.txt")).unwrap();
+    run(&path, &["commit", "-q", "--allow-empty", "-m", "A note"]);
+    let refused = repository.remove_bisect_worktree(&path).unwrap_err();
+    assert!(refused.to_string().contains("no branch has"), "{refused}");
+    run(&path, &["switch", "-q", "-c", "note"]);
+
     // Done, it goes through the worktree it came from, bisect and all.
-    repository.remove_worktree(&path, false).unwrap();
+    repository.remove_bisect_worktree(&path).unwrap();
     assert!(!path.exists());
 
-    // Somewhere taken gets a number.
+    // A folder that's taken gets a number.
     let free = repository.bisect_worktree_path();
     assert!(!free.exists());
-    assert!(free.to_string_lossy().contains("-bisect"));
+    assert!(free.to_string_lossy().ends_with("-bisect"));
+    std::fs::create_dir(&free).unwrap();
+    let next = repository.bisect_worktree_path();
+    std::fs::remove_dir(&free).unwrap();
+    assert!(next.to_string_lossy().ends_with("-bisect-2"));
+}
+
+#[test]
+fn leaves_a_bisect_where_it_was_when_it_cant_go_back() {
+    let (dir, repository, commits) = fixture();
+    let root = dir.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let path = elsewhere.path().join("bisect");
+    repository.bisect_start("main", &[&commits[0]]).unwrap();
+    let testing = run(root, &["rev-parse", "HEAD"]);
+    // A change to a file that differs where the bisect started: going
+    // back would overwrite it.
+    std::fs::write(root.join("value.txt"), "debugging\n").unwrap();
+
+    assert!(repository.move_bisect_to_worktree(&path).is_err());
+    assert!(!path.exists());
+    assert!(repository.bisect_state().unwrap().is_some());
+    assert_eq!(run(root, &["rev-parse", "HEAD"]), testing);
+    assert_eq!(
+        std::fs::read_to_string(root.join("value.txt")).unwrap(),
+        "debugging\n"
+    );
+    assert_eq!(repository.worktrees().unwrap().len(), 1);
 }

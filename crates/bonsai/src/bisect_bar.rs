@@ -237,7 +237,7 @@ impl BisectBar {
     pub fn move_to_worktree(&mut self, cx: &mut Context<Self>) {
         let path = self.model.read(cx).repository().bisect_worktree_path();
         let name: SharedString = format!(
-            "Move the bisect to {}",
+            "Move Bisect to {}",
             path.file_name().map_or_else(
                 || path.display().to_string(),
                 |n| n.to_string_lossy().into_owned()
@@ -245,8 +245,10 @@ impl BisectBar {
         )
         .into();
         cx.emit(BisectEvent::OpenAfter(name.clone(), path.clone()));
+        // Undo can't take a worktree back, and this one's HEAD only goes
+        // back to where the bisect started.
         self.model.update(cx, |model, cx| {
-            model.run(
+            model.run_read_only(
                 name,
                 move |repository| repository.move_bisect_to_worktree(&path),
                 cx,
@@ -401,7 +403,7 @@ impl Render for BisectBar {
         let mut actions = div().flex().items_center().gap(px(4.)).flex_shrink_0();
         if offer_move {
             let tip: SharedString =
-                "You have uncommitted changes. The bisect moves to a new worktree next to this one, and checks out commits there."
+                "You have uncommitted changes. The bisect moves to a new worktree next to this one and checks out commits there; untracked and ignored files, such as build output, and submodules don't come along."
                     .into();
             actions = actions.child(
                 div()
@@ -424,7 +426,7 @@ impl Render for BisectBar {
                     Button::new("bisect.finish")
                         .size(ButtonSize::Sm)
                         .label(if in_worktree {
-                            "Finish and Remove Worktree"
+                            "Finish and Remove"
                         } else {
                             "Finish"
                         })
@@ -466,7 +468,7 @@ impl Render for BisectBar {
                         .size(ButtonSize::Sm)
                         .variant(ButtonVariant::Ghost)
                         .label(if in_worktree {
-                            "Stop and Remove Worktree"
+                            "Stop and Remove"
                         } else {
                             "Stop"
                         })
