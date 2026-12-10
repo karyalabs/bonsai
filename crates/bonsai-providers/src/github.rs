@@ -2723,6 +2723,15 @@ impl<C: HttpClient> Provider for GitHub<C> {
         Box::pin(self.enqueue(token, full_name, number, expected_head))
     }
 
+    fn dequeue_pull_request<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.dequeue(token, full_name, number))
+    }
+
     fn can_set_draft(&self) -> bool {
         true
     }
@@ -4037,6 +4046,8 @@ struct PullRef {
     name: String,
     sha: Option<String>,
     repo: Option<FullName>,
+    /// The head as `owner:branch`.
+    label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -4101,11 +4112,12 @@ impl Pull {
             body: self.body.unwrap_or_default(),
             author: self.user.map_or_default(Author::into_person),
             state,
-            head_fork: self
-                .head
-                .repo
-                .map(|r| r.full_name)
-                .filter(|r| !r.eq_ignore_ascii_case(full_name)),
+            // No repository is a fork that is gone: still a fork, whose
+            // branch isn't this repository's branch of the same name.
+            head_fork: match self.head.repo {
+                Some(repo) => Some(repo.full_name).filter(|r| !r.eq_ignore_ascii_case(full_name)),
+                None => Some(crate::types::fork_from_label(self.head.label.as_deref())),
+            },
             head: self.head.name,
             head_sha: self.head.sha,
             base: self.base.name,

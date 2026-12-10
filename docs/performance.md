@@ -492,3 +492,34 @@ shows once the host has answered.
   "failed" under "Started again". `RunsView::read_until_queued` reads
   them a few more times (4, 12 and 28 seconds on), then leaves the host
   alone; a pull request's checks do the same after Re-run Failed Jobs.
+
+### Every host, and forks and merge queues
+
+Run on 2026-12-10. `workspace::tests::hosted::parity` drives the same
+flows (open a pull request and read its conversation, comment, approve,
+approve with a message, merge, a merge the host refuses, checks, the CI
+runs and a run's jobs) through the app against a fake of each host:
+GitHub, GitLab, Bitbucket, Gitea and Azure DevOps. The fakes are in
+`workspace::tests::hosted::hosts`: one `World` per host that answers
+reads from its state and changes it on writes, so what the app shows
+after a write is what the host would say, not what the app assumed.
+`workspace::tests::hosted::forks_and_queues` does the same for a fork's
+pull request and a merge queue on GitHub.
+
+| What | Host | Before | After |
+|---|---|---|---|
+| Approve, not asked to review | GitLab, Bitbucket | the approval sent, the reviewers' row empty | the approver listed as approved |
+| Approve with a message | GitHub, Gitea | the message sent and the box cleared, the message nowhere in the conversation | the message in the conversation, by when it was sent |
+| A merge the host refuses | GitHub, GitLab | "answered with HTTP 405" | the host's reason, or for GitLab's bare 405 what to look at |
+| A run's jobs | GitLab | last stage first | in the order they run |
+| Check Out a fork's pull request, then Push | every host with forks | `pr-<number>` with no upstream: Push published it as a new branch of the repository, and the pull request never saw the fix | a branch that follows the fork's: Pull brings what the author pushes, Push goes to the pull request. `pr-<number>` from the host's ref when the fork can't be fetched |
+| A fork's pull request | every host that says | whether maintainers can push was said only once it conflicted | said under its branches |
+| In a merge queue | GitHub | the button disabled, no way out; queued before it had a place, "Add to Merge Queue" again | "In the merge queue, #n in line" and Remove from Queue |
+| A queue change the host refuses | GitHub | its reason, with the button still as it was before | its reason, and the queue read again |
+| A pull request whose fork is gone | GitHub, GitLab, Bitbucket, Gitea | taken for the repository's own branch of that name: Check Out switched to that branch, and Delete Branch was offered for it after the merge | still a fork's: `pr-<number>` from the host's ref where there is one, and no branch to delete |
+| A fork's pull request | Azure DevOps | the same, for every fork | a fork's, with no Check Out (Azure publishes no ref for it) |
+
+What it costs: a GitHub or Gitea pull request's conversation now reads
+its reviews too (GitHub's is the reviewers' row's own request, so the
+two are one request, and a 304 on a reload); GitLab's reviewers' row
+reads the approvals beside the reviewers (1 more request).

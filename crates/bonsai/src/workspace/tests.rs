@@ -1347,6 +1347,7 @@ mod hosted {
 
     mod detail_rows;
     mod flows;
+    mod forks_and_queues;
     mod hosts;
     mod list_keys;
     mod open_requests;

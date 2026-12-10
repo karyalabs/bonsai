@@ -2434,11 +2434,12 @@ impl Pull {
             state,
             head_sha: self.source.commit.map(|c| c.hash),
             head: self.source.branch.name,
-            head_fork: self
-                .source
-                .repository
-                .map(|r| r.full_name)
-                .filter(|r| !r.eq_ignore_ascii_case(full_name)),
+            // No repository is a fork that is gone: still a fork, whose
+            // branch isn't this repository's branch of the same name.
+            head_fork: match self.source.repository {
+                Some(repo) => Some(repo.full_name).filter(|r| !r.eq_ignore_ascii_case(full_name)),
+                None => Some(crate::types::UNKNOWN_FORK.to_owned()),
+            },
             base: self.destination.branch.name,
             auto_merge: false,
             labels: Vec::new(),

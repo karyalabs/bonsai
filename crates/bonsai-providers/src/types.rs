@@ -2738,6 +2738,21 @@ pub trait Provider: Send + Sync {
         })
     }
 
+    /// Takes pull request `number` out of its base branch's merge queue.
+    fn dequeue_pull_request<'a>(
+        &'a self,
+        _token: &'a str,
+        _full_name: &'a str,
+        _number: u64,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.kind().name();
+        Box::pin(async move {
+            Err(Error::Rejected(format!(
+                "{name} pull requests can't be taken out of a merge queue from Bonsai."
+            )))
+        })
+    }
+
     fn can_set_draft(&self) -> bool {
         false
     }
@@ -2822,6 +2837,24 @@ pub trait Provider: Send + Sync {
     /// The ref a pull request's head can be fetched from, for one from a
     /// fork, such as `pull/7/head`. `None` when the provider has none.
     fn pull_request_ref(&self, number: u64) -> Option<String>;
+}
+
+/// What [`PullRequest::head_fork`] holds for a fork the host no longer
+/// names: one that was deleted, or that the account can't see. The pull
+/// request is still from a fork, and its branch is no branch of the
+/// repository it merges into, whatever that repository's branches are
+/// called.
+pub(crate) const UNKNOWN_FORK: &str = "unknown repository";
+
+/// The fork a pull request's head is in when the host gives its head as
+/// `owner:branch` and no repository: the owner, when there is one.
+pub(crate) fn fork_from_label(label: Option<&str>) -> String {
+    label
+        .and_then(|label| label.split_once(':'))
+        .map(|(owner, _)| owner)
+        .filter(|owner| !owner.is_empty())
+        .unwrap_or(UNKNOWN_FORK)
+        .to_owned()
 }
 
 /// A comment's id as [`Comment::id`] holds it: empty for 0, which a host

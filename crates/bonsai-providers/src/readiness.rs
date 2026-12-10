@@ -58,8 +58,11 @@ pub struct ForkHead {
 /// A base branch's merge queue, as one pull request sees it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MergeQueue {
-    /// Where the pull request is in the queue, as the host numbers it,
-    /// while it is in it.
+    /// Whether the pull request is in the queue.
+    pub queued: bool,
+    /// Where it is in the queue, as the host numbers it, when the host
+    /// says: GitHub can say a pull request is queued a moment before it
+    /// has a place.
     pub position: Option<u32>,
 }
 

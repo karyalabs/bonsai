@@ -68,13 +68,8 @@ impl<C: HttpClient> GitHub<C> {
         self.parse(&response.body)
     }
 
-    pub(super) async fn enqueue(
-        &self,
-        token: &str,
-        full_name: &str,
-        number: u64,
-        expected_head: Option<&str>,
-    ) -> Result<()> {
+    /// A pull request's GraphQL id, which its mutations name it by.
+    async fn pull_request_id(&self, token: &str, full_name: &str, number: u64) -> Result<String> {
         let (owner, name) = full_name.split_once('/').ok_or(Error::NotFound)?;
         let found: serde_json::Value = self
             .graphql(
@@ -83,10 +78,32 @@ impl<C: HttpClient> GitHub<C> {
                 json!({ "owner": owner, "name": name, "number": number }),
             )
             .await?;
-        let id = found["repository"]["pullRequest"]["id"]
+        found["repository"]["pullRequest"]["id"]
             .as_str()
-            .ok_or(Error::NotFound)?
-            .to_owned();
+            .map(str::to_owned)
+            .ok_or(Error::NotFound)
+    }
+
+    pub(super) async fn dequeue(&self, token: &str, full_name: &str, number: u64) -> Result<()> {
+        let id = self.pull_request_id(token, full_name, number).await?;
+        let _: serde_json::Value = self
+            .graphql(
+                token,
+                "mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { mergeQueueEntry { position } } }",
+                json!({ "id": id }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn enqueue(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+        expected_head: Option<&str>,
+    ) -> Result<()> {
+        let id = self.pull_request_id(token, full_name, number).await?;
         let _: serde_json::Value = self
             .graphql(
                 token,
@@ -267,11 +284,12 @@ fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
             _ => {}
         }
     }
+    // An entry is the queue's own word that it is queued, should the
+    // flag lag behind it.
+    let queued = pull.is_in_merge_queue || pull.merge_queue_entry.is_some();
     let merge_queue = pull.is_merge_queue_enabled.then(|| MergeQueue {
-        position: pull
-            .is_in_merge_queue
-            .then(|| pull.merge_queue_entry.map(|e| e.position))
-            .flatten(),
+        queued,
+        position: pull.merge_queue_entry.map(|e| e.position),
     });
     MergeReadiness {
         blockers,

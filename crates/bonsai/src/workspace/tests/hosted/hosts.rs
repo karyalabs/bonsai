@@ -170,6 +170,17 @@ pub(super) fn list(kind: ProviderKind, items: &[String]) -> String {
     }
 }
 
+/// A base branch's merge queue, as the pull request stands in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Queue {
+    /// The base branch has none.
+    None,
+    /// It has one, and the pull request isn't in it.
+    Empty,
+    /// The pull request is in it, at this place.
+    At(u32),
+}
+
 /// What a fake host holds: pull request 1, its conversation, who
 /// approved it and its checks. What's written to the host changes it, and
 /// the host answers from it from then on, as a real one would.
@@ -190,6 +201,24 @@ pub(super) struct World {
     /// Where its `lint` check stands: `failure`, `pending` or `success`.
     /// Its `core` check passed.
     pub(super) lint: &'static str,
+    /// The branch it comes from.
+    pub(super) head: &'static str,
+    /// Whether that branch is in Grace's fork, `grace/engine`, and not
+    /// in the repository itself, and then whether the fork lets
+    /// maintainers push to it. Every fake's pull request says it is from
+    /// a fork; GitHub's alone answers the rest about one.
+    pub(super) fork: Option<bool>,
+    /// Whether the fork is gone since: deleted, with the pull request
+    /// still open. The host then names no repository for its branch.
+    /// Azure DevOps has no such pull request to show.
+    pub(super) fork_gone: bool,
+    /// The base branch's merge queue, when it has one, and where the
+    /// pull request is in it while it is. GitHub's fake alone has one.
+    pub(super) queue: Queue,
+    /// The GraphQL mutations GitHub's fake was sent, by name.
+    pub(super) mutations: Vec<&'static str>,
+    /// Whether the repository deletes branches once they're merged.
+    pub(super) deletes_merged_branches: bool,
 }
 
 /// What a write to a fake host asks for.
@@ -210,6 +239,12 @@ impl World {
             review_message: None,
             merged_with: None,
             lint: "failure",
+            head: "feature",
+            fork: None,
+            fork_gone: false,
+            queue: Queue::None,
+            mutations: Vec::new(),
+            deletes_merged_branches: false,
         }
     }
 
@@ -252,7 +287,50 @@ impl World {
 
     /// The pull request as the host writes it now.
     fn pull(&self) -> String {
-        let pull = pull(self.kind, self.state);
+        let mut pull = pull(self.kind, self.state);
+        if self.kind == ProviderKind::GitHub {
+            pull = pull.replace(
+                r#""head":{"ref":"feature""#,
+                &format!(r#""head":{{"ref":"{}""#, self.head),
+            );
+        }
+        if self.fork.is_some() {
+            // Where each host says whose repository the branch is in:
+            // Grace's fork, or nothing once the fork is gone.
+            let gone = self.fork_gone;
+            let (own, fork) = match self.kind {
+                ProviderKind::GitHub | ProviderKind::Gitea => (
+                    r#""repo":{"full_name":"ada/engine"}"#,
+                    if gone {
+                        r#""repo":null,"label":"grace:feature""#
+                    } else {
+                        r#""repo":{"full_name":"grace/engine"}"#
+                    },
+                ),
+                ProviderKind::GitLab => (
+                    r#""source_project_id":1"#,
+                    if gone {
+                        r#""source_project_id":null"#
+                    } else {
+                        r#""source_project_id":2"#
+                    },
+                ),
+                ProviderKind::Bitbucket => (
+                    r#""repository":{"full_name":"ada/engine"}"#,
+                    if gone {
+                        r#""repository":null"#
+                    } else {
+                        r#""repository":{"full_name":"grace/engine"}"#
+                    },
+                ),
+                ProviderKind::AzureDevOps => (
+                    r#""sourceRefName":"refs/heads/feature""#,
+                    r#""sourceRefName":"refs/heads/feature","forkSource":{"name":"refs/heads/feature","repository":{"id":"f0f0a1b2","name":"engine-fork","project":{"id":"a7573007","name":"Fiber"}}}"#,
+                ),
+            };
+            assert!(pull.contains(own), "{pull}");
+            pull = pull.replacen(own, fork, 1);
+        }
         if !self.approved {
             return pull;
         }
@@ -319,9 +397,11 @@ impl World {
                 );
                 host.set(
                     "/repos/ada/engine",
-                    r#"{"delete_branch_on_merge":false}"#.to_owned(),
+                    format!(
+                        r#"{{"delete_branch_on_merge":{}}}"#,
+                        self.deletes_merged_branches
+                    ),
                 );
-                host.set("/graphql", r#"{"data":{}}"#.to_owned());
             }
             ProviderKind::GitLab => {
                 host.set("/merge_requests?state=opened", list(kind, &open));
@@ -440,6 +520,66 @@ impl World {
         }
     }
 
+    /// What GitHub's GraphQL API answers `request` with, changed by it
+    /// when it is a mutation.
+    fn graphql(&mut self, request: &Request) -> String {
+        let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        let query = sent["query"].as_str().unwrap_or_default();
+        if query.contains("enqueuePullRequest") {
+            self.mutations.push("enqueuePullRequest");
+            assert_eq!(sent["variables"]["id"], "PR_1");
+            if self.queue == Queue::None {
+                return r#"{"data":null,"errors":[{"message":"The base branch has no merge queue"}]}"#
+                    .to_owned();
+            }
+            self.queue = Queue::At(1);
+            return r#"{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"position":1}}}}"#
+                .to_owned();
+        }
+        if query.contains("dequeuePullRequest") {
+            self.mutations.push("dequeuePullRequest");
+            assert_eq!(sent["variables"]["id"], "PR_1");
+            if !matches!(self.queue, Queue::At(_)) {
+                return r#"{"data":null,"errors":[{"message":"The pull request is not in the merge queue"}]}"#
+                    .to_owned();
+            }
+            self.queue = Queue::Empty;
+            return r#"{"data":{"dequeuePullRequest":{"mergeQueueEntry":null}}}"#.to_owned();
+        }
+        if query.contains("mergeStateStatus") {
+            return self.readiness();
+        }
+        if query.contains("pullRequest(number: $number) { id }") {
+            return r#"{"data":{"repository":{"pullRequest":{"id":"PR_1"}}}}"#.to_owned();
+        }
+        r#"{"data":{}}"#.to_owned()
+    }
+
+    /// GitHub's answer about the pull request's merge.
+    fn readiness(&self) -> String {
+        let (cross, can_modify, head) = match self.fork {
+            Some(_) if self.fork_gone => (true, false, "null"),
+            Some(can_modify) => (
+                true,
+                can_modify,
+                r#"{"url":"https://github.com/grace/engine","sshUrl":"git@github.com:grace/engine.git","owner":{"login":"grace"}}"#,
+            ),
+            None => (
+                false,
+                false,
+                r#"{"url":"https://github.com/ada/engine","sshUrl":"git@github.com:ada/engine.git","owner":{"login":"ada"}}"#,
+            ),
+        };
+        let (enabled, queued, entry) = match self.queue {
+            Queue::None => (false, false, "null".to_owned()),
+            Queue::Empty => (true, false, "null".to_owned()),
+            Queue::At(position) => (true, true, format!(r#"{{"position":{position}}}"#)),
+        };
+        format!(
+            r#"{{"data":{{"repository":{{"viewerPermission":"ADMIN","pullRequest":{{"isDraft":false,"viewerCanMergeAsAdmin":false,"isCrossRepository":{cross},"maintainerCanModify":{can_modify},"headRepository":{head},"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"isMergeQueueEnabled":{enabled},"isInMergeQueue":{queued},"mergeQueueEntry":{entry},"baseRefName":"main","baseRef":{{"refUpdateRule":null}},"reviewRequests":{{"nodes":[]}},"latestOpinionatedReviews":{{"nodes":[]}},"reviewThreads":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"statusCheckRollup":null}}}}]}}}}}}}}}}"#
+        )
+    }
+
     /// What `request`, which isn't a GET, asks this host for.
     fn write(&self, request: &Request) -> Option<Write> {
         use bonsai_providers::Method;
@@ -537,6 +677,9 @@ impl Fake {
         let written = world.clone();
         host.on_write(move |host, request| {
             let mut world = written.lock().unwrap();
+            if world.kind == ProviderKind::GitHub && request.url.ends_with("/graphql") {
+                return Some(world.graphql(request));
+            }
             let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
             let answer = match world.write(request)? {
                 Write::Comment(body) => {

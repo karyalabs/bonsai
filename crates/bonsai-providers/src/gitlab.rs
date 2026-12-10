@@ -3628,6 +3628,9 @@ impl MergeRequest {
                 (Some(source), Some(target)) if source != target => {
                     Some(format!("project {source}"))
                 }
+                // A source project that is gone: still a fork, whose
+                // branch isn't this project's branch of the same name.
+                (None, Some(_)) => Some(crate::types::UNKNOWN_FORK.to_owned()),
                 _ => None,
             },
             base: self.target_branch,
