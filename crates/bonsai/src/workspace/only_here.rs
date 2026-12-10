@@ -313,7 +313,7 @@ fn display_name(path: &Path) -> String {
     )
 }
 
-fn home_relative(path: &Path) -> String {
+pub(crate) fn home_relative(path: &Path) -> String {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .and_then(|home| {

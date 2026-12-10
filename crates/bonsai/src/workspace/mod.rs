@@ -4869,6 +4869,18 @@ impl Workspace {
             .or_else(home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
         let dialog = cx.new(|cx| CloneDialog::new(git, parent, window, cx));
+        // Open and recent repositories, to copy objects from.
+        let mut known: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .map(|tab| tab.model.read(cx).repository().root().to_path_buf())
+            .collect();
+        for path in &self.session.recents {
+            if !known.contains(path) && path.is_dir() {
+                known.push(path.clone());
+            }
+        }
+        dialog.update(cx, |dialog, cx| dialog.set_known_repositories(known, cx));
         if let Some(url) = url {
             dialog.update(cx, |dialog, cx| dialog.set_url(url, window, cx));
         }
@@ -7491,6 +7503,7 @@ pub fn past_tense(operation: &str) -> String {
         ("Revert", "Reverted"),
         ("Discard", "Discarded"),
         ("Download", "Downloaded"),
+        ("Copy", "Copied"),
         ("Stash", "Stashed"),
         ("Apply", "Applied"),
         ("Restore", "Restored"),

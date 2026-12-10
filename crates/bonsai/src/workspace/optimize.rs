@@ -28,6 +28,8 @@ pub const DOWNLOAD: &str = "Download missing files";
 pub const PRUNE_LFS: &str = "Free Git LFS space";
 /// Letting go of Git's recovery history now, then optimizing.
 pub const FREE_HISTORY: &str = "Free recovery history";
+/// Copying in the objects this repository borrows from another one.
+pub const COPY_BORROWED: &str = "Copy borrowed objects";
 
 /// What a partial clone left on the server: file versions missing from
 /// the current branch's history, and from all of it.
@@ -86,6 +88,10 @@ pub struct OptimizeDialog {
     confirm_free: bool,
     /// What stops that now, read with the breakdown.
     free_blocker: Option<FreeHistoryBlocker>,
+    /// Object folders this repository borrows from (alternates), and
+    /// why copying them in last failed.
+    borrowed: Vec<std::path::PathBuf>,
+    borrow_error: Option<SharedString>,
     _events: Subscription,
 }
 
@@ -134,6 +140,13 @@ impl OptimizeDialog {
                     this.measure(cx);
                 }
                 cx.notify();
+            } else if name.as_ref() == COPY_BORROWED {
+                this.borrow_error.clone_from(error);
+                this.measure_borrowed(cx);
+                if matches!(this.status, OptimizeStatus::Ready(_)) {
+                    this.measure(cx);
+                }
+                cx.notify();
             } else if name.as_ref() == OPTIMIZE || name.as_ref() == FREE_HISTORY {
                 this.confirm_free = false;
                 if let Some(error) = error {
@@ -167,8 +180,11 @@ impl OptimizeDialog {
             prune_error: None,
             confirm_free: false,
             free_blocker: None,
+            borrowed: Vec::new(),
+            borrow_error: None,
             _events: events,
         };
+        this.measure_borrowed(cx);
         this.measure(cx);
         this.measure_left(cx);
         this.measure_lfs(cx);
@@ -335,6 +351,95 @@ impl OptimizeDialog {
             );
         });
         cx.notify();
+    }
+
+    fn measure_borrowed(&mut self, cx: &mut Context<Self>) {
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn(async move { repository.borrowed_objects() });
+        cx.spawn(async move |this, cx| {
+            let borrowed = task.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                this.borrowed = borrowed;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The object folders this repository borrows from.
+    #[must_use]
+    pub fn borrowed(&self) -> &[std::path::PathBuf] {
+        &self.borrowed
+    }
+
+    /// Copies the borrowed objects in, so this repository stands alone.
+    pub fn copy_borrowed(&mut self, cx: &mut Context<Self>) {
+        if self.borrowed.is_empty() || self.busy(cx) {
+            return;
+        }
+        self.borrow_error = None;
+        self.model.update(cx, |model, cx| {
+            model.run(
+                COPY_BORROWED,
+                bonsai_git::Repository::stop_borrowing_objects,
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    fn borrowed_row(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let copying = self.model.read(cx).is_pending(COPY_BORROWED);
+        let places = self
+            .borrowed
+            .iter()
+            .map(|path| {
+                // Name the repository, not its objects folder.
+                let shown = path
+                    .ancestors()
+                    .find(|dir| {
+                        dir.file_name()
+                            .is_some_and(|name| name != "objects" && name != ".git")
+                    })
+                    .unwrap_or(path);
+                super::only_here::home_relative(shown)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .pt(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_sm()
+                    .child(div().text_color(c.muted_foreground).child("Borrowed objects"))
+                    .child(places.clone()),
+            )
+            .child(div().text_xs().text_color(c.muted_foreground).child(format!(
+                "Part of this repository's history is stored in {places}. If that is deleted or cleaned up, this repository breaks. Copying it here makes this one stand alone, and takes more space."
+            )))
+            .when_some(self.borrow_error.clone(), |this, error| {
+                this.child(div().text_xs().text_color(c.destructive).child(error))
+            })
+            .child(
+                div().flex().child(
+                    Button::new("optimize.copy-borrowed")
+                        .variant(ButtonVariant::Outline)
+                        .label(if copying {
+                            "Copying…"
+                        } else {
+                            "Copy Them Here"
+                        })
+                        .disabled(copying || self.busy(cx))
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_borrowed(cx))),
+                ),
+            )
     }
 
     #[must_use]
@@ -845,6 +950,9 @@ impl Render for OptimizeDialog {
                 })
                 .when_some(self.lfs.clone(), |this, lfs| {
                     this.child(self.lfs_row(&lfs, cx))
+                })
+                .when(!self.borrowed.is_empty(), |this| {
+                    this.child(self.borrowed_row(cx))
                 })
                 .when_some(
                     self.lfs_error.clone().filter(|_| self.lfs.is_none()),

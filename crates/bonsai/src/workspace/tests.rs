@@ -8512,3 +8512,113 @@ fn removes_commits_a_branch_has_twice(cx: &mut TestAppContext) {
         assert_eq!(dialog.found().map(|found| found.groups.len()), Some(0));
     });
 }
+
+#[gpui_kit::test]
+fn clones_by_copying_from_a_clone_already_here(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let git = Git::locate(None).unwrap();
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        git.run(&git.command(args).cwd(cwd)).unwrap();
+    };
+    let source = dir.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    run(&source, &["init", "-q", "-b", "main"]);
+    std::fs::write(source.join("README.md"), "hi").unwrap();
+    run(&source, &["add", "."]);
+    run(
+        &source,
+        &[
+            "-c",
+            "user.name=B",
+            "-c",
+            "user.email=b@example.com",
+            "commit",
+            "-qm",
+            "first",
+        ],
+    );
+    let url = format!("file://{}", source.display());
+    let first = dir.path().join("first");
+    run(dir.path(), &["clone", "-q", &url, "first"]);
+    let parent = dir.path().join("clones");
+    std::fs::create_dir(&parent).unwrap();
+    let session = Session {
+        clone_parent: Some(parent.clone()),
+        ..Session::default()
+    };
+    let (workspace, cx) = setup(cx, session, None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&first), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::CloneRepository);
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.clone_dialog().cloned().unwrap()
+    });
+    cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.set_url(&url, window, cx)));
+    cx.run_until_parked();
+    let found = dialog.read_with(cx, |dialog, _| {
+        dialog.local_copy().map(std::path::Path::to_path_buf)
+    });
+    assert_eq!(
+        found.map(|path| path.canonicalize().unwrap()),
+        Some(first.canonicalize().unwrap())
+    );
+    dialog.update(cx, super::clone::CloneDialog::start);
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if workspace.read_with(cx, |workspace, _| workspace.tab_titles().len()) == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let clone = parent.join("source");
+    assert!(clone.join("README.md").exists());
+    // It doesn't depend on the other clone.
+    assert!(!clone.join(".git/objects/info/alternates").exists());
+}
+
+#[gpui_kit::test]
+fn copies_in_objects_a_shared_clone_borrows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let git = Git::locate(None).unwrap();
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        git.run(&git.command(args).cwd(cwd)).unwrap();
+    };
+    let source = dir.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    run(&source, &["init", "-q", "-b", "main"]);
+    std::fs::write(source.join("README.md"), "hi").unwrap();
+    run(&source, &["add", "."]);
+    run(
+        &source,
+        &[
+            "-c",
+            "user.name=B",
+            "-c",
+            "user.email=b@example.com",
+            "commit",
+            "-qm",
+            "first",
+        ],
+    );
+    run(dir.path(), &["clone", "-q", "--shared", "source", "shared"]);
+    let shared = dir.path().join("shared");
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&shared), cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(commands::OptimizeRepository);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.optimize_dialog().cloned().unwrap()
+    });
+    dialog.read_with(cx, |dialog, _| assert_eq!(dialog.borrowed().len(), 1));
+    dialog.update(cx, super::optimize::OptimizeDialog::copy_borrowed);
+    cx.run_until_parked();
+    dialog.read_with(cx, |dialog, _| assert_eq!(dialog.borrowed().len(), 0));
+    std::fs::remove_dir_all(&source).unwrap();
+    run(&shared, &["fsck", "--no-progress"]);
+}

@@ -94,6 +94,12 @@ pub struct CloneDialog {
     check_task: Option<Task<()>>,
     /// The branch or tag to check out, offered once the URL is checked.
     branch: Entity<SelectState>,
+    /// Repositories on this Mac Bonsai knows, to copy objects from.
+    known: Vec<PathBuf>,
+    /// One of them that clones the URL, and whether to copy from it.
+    local_copy: Option<PathBuf>,
+    reuse_local: bool,
+    local_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -124,6 +130,7 @@ impl CloneDialog {
                     }
                     this.clear_failure();
                     this.check_later(window, cx);
+                    this.find_local_copy(cx);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.start(cx),
@@ -154,8 +161,62 @@ impl CloneDialog {
             check_cancel: None,
             check_task: None,
             branch,
+            known: Vec::new(),
+            local_copy: None,
+            reuse_local: true,
+            local_task: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The repositories on this Mac to look in for a copy of the one
+    /// being cloned.
+    pub fn set_known_repositories(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.known = paths;
+        self.find_local_copy(cx);
+    }
+
+    /// The local repository objects will be copied from, if any.
+    #[must_use]
+    pub fn local_copy(&self) -> Option<&Path> {
+        self.local_copy.as_deref()
+    }
+
+    /// Looks for a known repository whose remote is the URL being cloned.
+    fn find_local_copy(&mut self, cx: &mut Context<Self>) {
+        let url = self.url.read(cx).value().trim().to_owned();
+        if url.is_empty() {
+            self.local_copy = None;
+            self.local_task = None;
+            return;
+        }
+        let known = self.known.clone();
+        let git = self.git.clone();
+        // Reading paths touches the disk: off the main thread.
+        let task = cx.background_spawn(async move {
+            let wanted = remote_key(&url, None)?;
+            known.into_iter().find(|path| {
+                let Ok(output) = git.run_unchecked(
+                    &git.command(["config", "--get-regexp", r"^remote\..*\.url$"])
+                        .cwd(path),
+                ) else {
+                    return false;
+                };
+                output.status.success()
+                    && output.stdout_lossy().lines().any(|line| {
+                        line.split_once(' ').is_some_and(|(_, remote)| {
+                            remote_key(remote, Some(path)).as_deref() == Some(wanted.as_str())
+                        })
+                    })
+            })
+        });
+        self.local_task = Some(cx.spawn(async move |this, cx| {
+            let found = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.local_copy = found;
+                cx.notify();
+            });
+        }));
     }
 
     /// Puts the cursor in the URL field, or the name when a URL is set.
@@ -179,6 +240,7 @@ impl CloneDialog {
                 .update(cx, |name, cx| name.set_value(derived, window, cx));
         }
         self.check_later(window, cx);
+        self.find_local_copy(cx);
         cx.notify();
     }
 
@@ -391,6 +453,7 @@ impl CloneDialog {
             branch: self.chosen_branch(cx),
             single_branch: self.options.single_branch && self.branch_chosen(cx),
             start_from: self.start_from(cx),
+            reuse_from: self.local_copy.clone().filter(|_| self.reuse_local),
             ..self.options.clone()
         };
         let from_bundle = options.start_from.is_some();
@@ -739,6 +802,28 @@ impl Render for CloneDialog {
                         "All history, with older versions of files downloaded when you open them.",
                         c.muted_foreground,
                     ))
+                    .when_some(self.local_copy.clone(), |column, local| {
+                        let name = local.file_name().map_or_else(
+                            || local.display().to_string(),
+                            |name| name.to_string_lossy().into_owned(),
+                        );
+                        column.child(option_row(
+                            Checkbox::new("clone.reuse-local")
+                                .checked(self.reuse_local)
+                                .disabled(running)
+                                .aria_label("Copy from the clone on this Mac")
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.reuse_local = *checked;
+                                    cx.notify();
+                                })),
+                            "Copy from the clone on this Mac",
+                            format!(
+                                "Copies what it can from {name} ({}) instead of downloading it. The new clone doesn't depend on it afterwards.",
+                                super::only_here::home_relative(&local)
+                            ),
+                            c.muted_foreground,
+                        ))
+                    })
                     .child(option_row(
                         Checkbox::new("clone.submodules")
                             .checked(self.options.submodules)
@@ -989,6 +1074,33 @@ fn holds_repository(path: &Path) -> bool {
 }
 
 /// A checkbox with a label and a quieter line explaining it.
+/// What a remote URL is compared by: a hosted repository's host and
+/// path, however it's spelled, or a repository on disk by its real path
+/// (`relative_to` resolves a remote's relative path).
+fn remote_key(url: &str, relative_to: Option<&Path>) -> Option<String> {
+    let url = url.trim();
+    if let Some(key) = crate::remote_browser::repository_key(url) {
+        return Some(key);
+    }
+    let path = url.strip_prefix("file://").unwrap_or(url);
+    if path.is_empty() || path.contains("::") {
+        return None;
+    }
+    let path = Path::new(path);
+    let path = match relative_to {
+        Some(base) if path.is_relative() => base.join(path),
+        _ => path.to_path_buf(),
+    };
+    let real = path.canonicalize().ok()?;
+    // `x` and `x/.git` are the same repository.
+    let real = if real.file_name().is_some_and(|name| name == ".git") {
+        real.parent().map(Path::to_path_buf).unwrap_or(real)
+    } else {
+        real
+    };
+    Some(format!("file:{}", real.display()))
+}
+
 fn option_row(
     checkbox: Checkbox,
     label: &'static str,

@@ -10,6 +10,7 @@ mod anonymize;
 mod archive;
 mod bisect;
 mod blame;
+mod borrowed;
 mod branch;
 mod clone;
 mod codeowners;
