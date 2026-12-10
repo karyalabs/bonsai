@@ -2273,6 +2273,50 @@ mod hosted {
     }
 
     #[gpui_kit::test]
+    fn offers_the_trailers_the_history_uses(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = root.join("engine");
+        Repository::init(&Git::locate(None).unwrap(), &local, Some("main")).unwrap();
+        git(&local, &["config", "user.name", "Ada"]);
+        git(&local, &["config", "user.email", "ada@example.com"]);
+        for message in [
+            "Start\n\nReviewed-by: Grace <grace@example.com>",
+            "Speed up\n\nReviewed-by: Alan <alan@example.com>\nFixes: #4",
+            "Tidy\n\nSigned-off-by: Ada <ada@example.com>",
+        ] {
+            git(&local, &["commit", "-q", "--allow-empty", "-m", message]);
+        }
+        let (workspace, cx) = setup(cx, Session::default(), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_path(&local, true, cx).unwrap();
+        });
+        cx.run_until_parked();
+        let changes = workspace.read_with(cx, |w, _| w.tabs[w.active].changes.clone());
+        let composer = changes
+            .read_with(cx, |changes, _| changes.composer().cloned())
+            .expect("the commit box is shown");
+        composer.read_with(cx, |composer, _| {
+            let keys: Vec<&str> = composer.trailers().iter().map(|t| t.key.as_str()).collect();
+            assert_eq!(keys, ["Reviewed-by", "Fixes"]);
+            assert_eq!(
+                composer.trailers()[0].values,
+                ["Alan <alan@example.com>", "Grace <grace@example.com>"]
+            );
+        });
+        composer.update_in(cx, |composer, window, cx| {
+            composer.add_trailer_line("Reviewed-by: Grace <grace@example.com>", false, window, cx);
+            composer.add_trailer_line("Fixes: ", true, window, cx);
+        });
+        composer.read_with(cx, |composer, cx| {
+            assert_eq!(
+                composer.message(cx),
+                "\n\nReviewed-by: Grace <grace@example.com>\nFixes:"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     fn absorbs_staged_fixes_into_the_commits_they_fix(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();

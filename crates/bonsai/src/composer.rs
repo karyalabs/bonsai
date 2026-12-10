@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use bonsai_git::{AbsorbPlan, CommitOptions, CommitWarning, Head, Signing};
+use bonsai_git::{AbsorbPlan, CommitOptions, CommitWarning, Head, Signing, TrailerKind};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -31,6 +31,19 @@ const SUMMARY_SOFT_LIMIT: usize = 50;
 const SUMMARY_HARD_LIMIT: usize = 72;
 const RECENT_MESSAGES: usize = 10;
 const RECENT_AUTHORS: usize = 12;
+
+/// Trailer keys offered when the history uses none.
+const COMMON_TRAILERS: [(&str, &str); 6] = [
+    ("Reviewed-by", "Who reviewed the change"),
+    ("Tested-by", "Who tested it"),
+    ("Acked-by", "Who agreed with it"),
+    ("Reported-by", "Who reported the problem"),
+    ("Fixes", "The issue or commit it fixes"),
+    ("Refs", "A related issue or link"),
+];
+
+/// Values shown under each trailer key.
+const TRAILER_VALUES_SHOWN: usize = 4;
 
 /// Why Commit can't act yet; shown as its tooltip.
 const NEEDS_STAGED: &str = "Stage a file to commit";
@@ -102,7 +115,7 @@ pub fn add_trailer(body: &str, trailer: &str) -> String {
 }
 
 /// Whether a line reads as a Git trailer, such as `Co-authored-by: …`.
-fn is_trailer(line: &str) -> bool {
+pub(crate) fn is_trailer(line: &str) -> bool {
     line.split_once(": ").is_some_and(|(key, _)| {
         !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     })
@@ -263,6 +276,9 @@ pub struct CommitComposer {
     /// People who recently committed here, offered as co-authors.
     authors: Vec<(String, String)>,
     authors_menu: Entity<MenuState>,
+    /// Trailers recent commits here use, offered with their values.
+    trailers: Vec<TrailerKind>,
+    trailers_menu: Entity<MenuState>,
     /// The recent messages follow Conventional Commits: offer types.
     conventional: bool,
     types_menu: Entity<MenuState>,
@@ -317,6 +333,7 @@ impl CommitComposer {
         });
         let recent_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(360.)));
         let authors_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(320.)));
+        let trailers_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(280.)));
         let issues_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(360.)));
         let commit_menu = cx.new(|cx| MenuState::new(Vec::new(), cx));
         let types_menu = cx.new(|cx| MenuState::new(Vec::new(), cx).width(px(300.)));
@@ -419,6 +436,8 @@ impl CommitComposer {
             prepared: None,
             authors: Vec::new(),
             authors_menu,
+            trailers: Vec::new(),
+            trailers_menu,
             conventional: false,
             types_menu,
             hosted: None,
@@ -703,13 +722,15 @@ impl CommitComposer {
                 repository
                     .recent_authors(RECENT_AUTHORS)
                     .unwrap_or_default(),
+                repository.recent_trailers().unwrap_or_default(),
                 repository.commit_template().ok().flatten(),
                 repository.prepared_message(),
                 repository.comment_prefix(),
             )
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (signing, sign_off, recent, authors, template, prepared, comment) = task.await;
+            let (signing, sign_off, recent, authors, trailers, template, prepared, comment) =
+                task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.signing = signing;
                 if this.sign_off != sign_off {
@@ -718,6 +739,7 @@ impl CommitComposer {
                 }
                 this.recent = recent;
                 this.authors = authors;
+                this.trailers = trailers;
                 // A new template fills an untouched message box.
                 let untouched = this.is_untouched(cx);
                 this.template = template;
@@ -729,6 +751,7 @@ impl CommitComposer {
                 this.conventional = uses_conventional_commits(&this.recent);
                 this.rebuild_recent_menu(cx);
                 this.rebuild_authors_menu(cx);
+                this.rebuild_trailers_menu(cx);
                 this.rebuild_types_menu(cx);
                 cx.notify();
             });
@@ -823,6 +846,98 @@ impl CommitComposer {
             .collect();
         self.authors_menu
             .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    fn rebuild_trailers_menu(&mut self, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let heading = MenuItem::label("composer.trailers", "Add Trailer");
+        // Puts `Key: ` at the end of the description to type a value into.
+        let start = |id: (&'static str, usize), key: String| {
+            let this = this.clone();
+            MenuItem::new(id, "New Value…").on_click(move |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.add_trailer_line(&format!("{key}: "), true, window, cx);
+                });
+            })
+        };
+        let items: Vec<MenuItem> = if self.trailers.is_empty() {
+            std::iter::once(heading)
+                .chain(
+                    COMMON_TRAILERS
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (key, about))| {
+                            let this = this.clone();
+                            MenuItem::new(("composer.trailer.common", index), *key)
+                                .description(*about)
+                                .on_click(move |_, window, cx| {
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.add_trailer_line(
+                                            &format!("{key}: "),
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                })
+                        }),
+                )
+                .collect()
+        } else {
+            std::iter::once(heading)
+                .chain(self.trailers.iter().enumerate().map(|(index, kind)| {
+                    let values = kind
+                        .values
+                        .iter()
+                        .take(TRAILER_VALUES_SHOWN)
+                        .enumerate()
+                        .map(|(at, value)| {
+                            let this = this.clone();
+                            let line = format!("{}: {value}", kind.key);
+                            MenuItem::new(
+                                ("composer.trailer.value", index * 16 + at),
+                                value.clone(),
+                            )
+                            .on_click(move |_, window, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.add_trailer_line(&line, false, window, cx);
+                                });
+                            })
+                        })
+                        .chain(std::iter::once(start(
+                            ("composer.trailer.new", index),
+                            kind.key.clone(),
+                        )));
+                    MenuItem::submenu(("composer.trailer", index), kind.key.clone(), values)
+                }))
+                .collect()
+        };
+        self.trailers_menu
+            .update(cx, |menu, cx| menu.set_items(items, cx));
+    }
+
+    /// Adds a trailer line to the description; with `typing`, leaves the
+    /// cursor after it to type its value.
+    pub fn add_trailer_line(
+        &mut self,
+        line: &str,
+        typing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let body = add_trailer(&self.body.read(cx).value(), line);
+        self.body.update(cx, |input, cx| {
+            input.set_value(body, window, cx);
+            if typing {
+                input.focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn trailers(&self) -> &[TrailerKind] {
+        &self.trailers
     }
 
     pub fn set_hosted_env(&mut self, env: HostedEnv, cx: &mut Context<Self>) {
@@ -1684,6 +1799,29 @@ impl Render for CommitComposer {
                                         .text_color(c.muted_foreground),
                                 ),
                         )
+                    })
+                    .child({
+                        let theme = theme.clone();
+                        let open = self.trailers_menu.read(cx).is_open();
+                        Menu::new(&self.trailers_menu, "Add trailer")
+                            .trigger_style_with(move |button| {
+                                with_menu_tip(
+                                    style_button(
+                                        button,
+                                        false,
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::IconSm,
+                                        &theme,
+                                    ),
+                                    "Add trailer",
+                                    open,
+                                )
+                            })
+                            .trigger(
+                                lucide(LucideIcon::Tags)
+                                    .size(px(15.))
+                                    .text_color(c.muted_foreground),
+                            )
                     })
                     .when(!self.issues.is_empty(), |this| {
                         let theme = theme.clone();

@@ -3005,6 +3005,7 @@ impl DiffPane {
             .message
             .split_once('\n')
             .map_or((details.message.as_str(), ""), |(s, b)| (s, b.trim()));
+        let (prose, trailers) = split_trailers(body);
         let short = |oid: &bonsai_git::Oid| oid.as_str().chars().take(7).collect::<String>();
         let dark = theme.mode == crate::ui::theme::ThemeMode::Dark;
         let full_hash = details.oid.as_str().to_owned();
@@ -3214,12 +3215,37 @@ impl DiffPane {
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .child(summary.to_owned()),
             )
-            .when(!body.is_empty(), |this| {
+            .when(!prose.is_empty(), |this| {
                 this.child(
                     div()
                         .text_sm()
                         .text_color(c.muted_foreground)
-                        .child(body.to_owned()),
+                        .child(prose.to_owned()),
+                )
+            })
+            .when(!trailers.is_empty(), |this| {
+                this.child(
+                    div()
+                        .id("diff.commit.trailers")
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .text_xs()
+                        .children(trailers.iter().enumerate().map(|(index, (key, value))| {
+                            div()
+                                .id(("diff.commit.trailer", index))
+                                .flex()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .w(px(120.))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .text_color(c.muted_foreground)
+                                        .child((*key).to_owned()),
+                                )
+                                .child(div().flex_1().min_w_0().child((*value).to_owned()))
+                        })),
                 )
             })
             .children(note)
@@ -5319,6 +5345,38 @@ pub fn line_link(
     Some(web.file_lines(&revision, range.path(), Some(lines)))
 }
 
+/// A commit description split into its prose and the trailers that end
+/// it (`Reviewed-by: …`), as (key, value). Trailers count only as a last
+/// paragraph of nothing else.
+#[must_use]
+pub fn split_trailers(body: &str) -> (&str, Vec<(&str, &str)>) {
+    let body = body.trim_end();
+    let lines: Vec<&str> = body.lines().collect();
+    let count = lines
+        .iter()
+        .rev()
+        .take_while(|line| crate::composer::is_trailer(line))
+        .count();
+    let start = lines.len() - count;
+    if count == 0 || (start > 0 && !lines[start - 1].trim().is_empty()) {
+        return (body, Vec::new());
+    }
+    let trailers = lines[start..]
+        .iter()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(": ")?;
+            Some((key, value.trim()))
+        })
+        .collect();
+    // The prose is everything before the trailers' first line.
+    let prose = body
+        .split_inclusive('\n')
+        .take(start)
+        .map(str::len)
+        .sum::<usize>();
+    (body[..prose].trim_end(), trailers)
+}
+
 /// The people a commit message credits with `Co-authored-by` trailers, as
 /// (name, email), without the author and each person once.
 #[must_use]
@@ -5530,6 +5588,24 @@ index 0000000..2222222
             &elsewhere,
             ApplyMode::Stage
         ));
+    }
+
+    #[test]
+    fn splits_the_trailers_off_a_description() {
+        assert_eq!(
+            super::split_trailers("Why.\n\nReviewed-by: Grace\nFixes: #4\n"),
+            ("Why.", vec![("Reviewed-by", "Grace"), ("Fixes", "#4")])
+        );
+        assert_eq!(
+            super::split_trailers("Reviewed-by: Grace"),
+            ("", vec![("Reviewed-by", "Grace")])
+        );
+        // A line like a trailer at the end of prose stays prose.
+        assert_eq!(
+            super::split_trailers("It works.\nNote: mostly"),
+            ("It works.\nNote: mostly", vec![])
+        );
+        assert_eq!(super::split_trailers(""), ("", vec![]));
     }
 
     #[test]
