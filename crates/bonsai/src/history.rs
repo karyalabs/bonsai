@@ -168,7 +168,8 @@ pub struct Search {
 /// rest of the text, `changed:` those whose changed lines match the rest
 /// as a regular expression, and `lines:path:10-20` (or `lines:path:10-20@revision`)
 /// follows those lines, `function:path:42` the function around line 42 and
-/// `function:path:name` the function called `name`. Otherwise these narrow the search and combine:
+/// `function:path:name` the function called `name`, and `conflict:path`
+/// the commits on each side of the operation in progress that changed it. Otherwise these narrow the search and combine:
 /// `author:`, `committer:`, `path:`, `object:` (a file version's ID, as
 /// Find Commits with This Version fills in), `since:` (or `after:`) and
 /// `until:` (or `before:`),
@@ -192,6 +193,11 @@ pub fn parse_search(text: &str) -> Search {
     }
     if let Some(lines) = text.strip_prefix("lines:") {
         search.filter.lines = parse_lines(lines.trim());
+        return search;
+    }
+    if let Some(path) = text.strip_prefix("conflict:") {
+        let path = path.trim();
+        search.filter.conflict = (!path.is_empty()).then(|| PathBuf::from(path));
         return search;
     }
     if let Some(function) = text.strip_prefix("function:") {
@@ -1509,6 +1515,7 @@ impl HistoryView {
         );
         let decorated_only = self.decorated_only;
         let follows_path = self.search.filter.path.is_some()
+            || self.search.filter.conflict.is_some()
             || self.search.filter.lines.is_some()
             || self.search.filter.function.is_some();
         items.push(
@@ -1545,6 +1552,11 @@ impl HistoryView {
             self.paging = Paging::More;
             self.load(0, PAGE, cx);
             cx.notify();
+            return;
+        }
+        // Why It Conflicts again: the operation may have changed since.
+        if parse_search(text) == self.search && self.search.filter.conflict.is_some() {
+            self.reload(cx);
             return;
         }
         self.set_search(text, cx);
@@ -3105,6 +3117,8 @@ impl HistoryView {
         ci: (Option<CheckState>, bool),
         // Whether a push would send it.
         unpushed: bool,
+        // The operation in progress, to name a conflict's sides.
+        operation: Option<bonsai_git::InProgress>,
         theme: &UiTheme,
     ) -> gpui_kit::AnyElement {
         let Some(commit) = commit else {
@@ -3160,6 +3174,34 @@ impl HistoryView {
                                 .size(px(12.))
                                 .flex_shrink_0()
                                 .text_color(c.primary),
+                        )
+                    })
+                    .when_some(commit.side, |this, side| {
+                        // The conflict resolver's colours for each side.
+                        let color = if side == bonsai_git::Side::Ours {
+                            c.success
+                        } else {
+                            c.info
+                        };
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(color.opacity(0.5))
+                                .text_xs()
+                                .text_color(color)
+                                .child(
+                                    // What comes in is the commit's undoing.
+                                    if side == bonsai_git::Side::Theirs
+                                        && operation == Some(bonsai_git::InProgress::Revert)
+                                    {
+                                        "Being Reverted"
+                                    } else {
+                                        bonsai_git::side_name(side, operation)
+                                    },
+                                ),
                         )
                     })
                     .child(div().min_w_0().truncate().child(commit.summary.clone())),
@@ -3271,6 +3313,7 @@ impl Render for HistoryView {
         let labels = self.labels.clone();
         let ci = self.ci.clone();
         let unpushed = self.unpushed_commits(cx);
+        let operation = self.model.read(cx).snapshot().and_then(|s| s.operation);
         let row_theme = theme.clone();
         let view = cx.entity().downgrade();
         let len = commits.len();
@@ -3280,6 +3323,8 @@ impl Render for HistoryView {
             "No commits yet."
         } else if self.search.filter.object.is_some() {
             "No commit has this version. It may not be committed yet."
+        } else if self.search.filter.conflict.is_some() {
+            "Neither side changed this file since they split."
         } else {
             "No commits match."
         };
@@ -3294,7 +3339,14 @@ impl Render for HistoryView {
                     .map_or(&[][..], Vec::as_slice);
                 let state = commit.and_then(|c| ci.get(c.oid.as_str()).copied());
                 let ahead = commit.is_some_and(|c| unpushed.contains(&c.oid));
-                Self::render_row(commit, refs, (state, !ci.is_empty()), ahead, &row_theme)
+                Self::render_row(
+                    commit,
+                    refs,
+                    (state, !ci.is_empty()),
+                    ahead,
+                    operation,
+                    &row_theme,
+                )
             },
         )
         .empty(
@@ -3590,6 +3642,7 @@ mod tests {
             author_email: "ada@example.com".into(),
             author_time: 0,
             summary: oid.into(),
+            side: None,
         }
     }
 

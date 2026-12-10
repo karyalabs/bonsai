@@ -348,6 +348,8 @@ pub enum ChangesEvent {
     Stash(Vec<PathBuf>),
     /// The active row is this conflicted file: show the resolver.
     Conflict(PathBuf, bonsai_git::ConflictKind),
+    /// Why It Conflicts was chosen: show this search in History.
+    SearchHistory(String),
     /// Steps… was chosen on a paused rebase: change what it does next.
     EditRemainingSteps(Entity<RepositoryModel>),
 }
@@ -1541,6 +1543,29 @@ impl ChangesView {
                         }
                     }),
             );
+            // Only operations with a commit coming in, not a stash's.
+            let incoming = matches!(
+                operation,
+                Some(
+                    InProgress::Merge
+                        | InProgress::Rebase
+                        | InProgress::CherryPick
+                        | InProgress::Revert
+                )
+            );
+            if let [path] = targets.conflicted.as_slice()
+                && incoming
+            {
+                let search = format!("conflict:{}", path.to_string_lossy());
+                items.push(
+                    MenuItem::new("changes.why-conflict", "Why It Conflicts")
+                        .icon(LucideIcon::GitCompareArrows)
+                        .description("The commits on each side that changed this file")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(ChangesEvent::SearchHistory(search.clone()));
+                        })),
+                );
+            }
             if let [path] = targets.conflicted.as_slice() {
                 items.push(self.merge_rule_menu(path, cx));
             }

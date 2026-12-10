@@ -861,3 +861,89 @@ fn follows_one_function_by_a_line_in_it_or_its_name() {
             .contains("no function named fn gone")
     );
 }
+
+#[test]
+fn lists_each_sides_commits_that_changed_a_conflicted_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    let commit = |file: &str, text: &str, message: &str| {
+        std::fs::write(root.join(file), text).unwrap();
+        run(root, &["add", "."]);
+        run(root, &["commit", "-qm", message]);
+    };
+    commit("a.txt", "one\n", "Start");
+    run(root, &["switch", "-qc", "side"]);
+    commit("a.txt", "side\n", "Side edits a");
+    commit("b.txt", "b\n", "Side adds b");
+    commit("a.txt", "side again\n", "Side edits a again");
+    run(root, &["switch", "-q", "main"]);
+    commit("a.txt", "main\n", "Main edits a");
+    let conflict = || -> Result<Vec<(String, Option<bonsai_git::Side>)>, String> {
+        let filter = LogFilter {
+            conflict: Some("a.txt".into()),
+            ..LogFilter::default()
+        };
+        let mut reader = repository
+            .log_reader(&LogScope::All, &filter)
+            .map_err(|error| error.to_string())?;
+        Ok(reader
+            .next_page(100)
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.summary, c.side))
+            .collect())
+    };
+    assert!(
+        conflict()
+            .unwrap_err()
+            .starts_with("Nothing is being merged")
+    );
+    let failing = |args: &[&str]| {
+        let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+        full.extend_from_slice(args);
+        let _ = git().run(&git().command(full).cwd(root));
+    };
+    failing(&["merge", "-q", "side"]);
+    let mut sides = conflict().unwrap();
+    sides.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sides,
+        [
+            ("Main edits a".to_owned(), Some(bonsai_git::Side::Ours)),
+            ("Side edits a".to_owned(), Some(bonsai_git::Side::Theirs)),
+            (
+                "Side edits a again".to_owned(),
+                Some(bonsai_git::Side::Theirs)
+            ),
+        ]
+    );
+    // A cherry-pick: only the picked commit comes in.
+    run(root, &["merge", "--abort"]);
+    failing(&["cherry-pick", "side"]);
+    let mut sides = conflict().unwrap();
+    sides.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sides,
+        [
+            ("Main edits a".to_owned(), Some(bonsai_git::Side::Ours)),
+            (
+                "Side edits a again".to_owned(),
+                Some(bonsai_git::Side::Theirs)
+            ),
+        ]
+    );
+    run(root, &["cherry-pick", "--abort"]);
+    // A rebase: the commit being replayed is the other side.
+    run(root, &["switch", "-q", "side"]);
+    failing(&["rebase", "-q", "main"]);
+    let mut sides = conflict().unwrap();
+    sides.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sides,
+        [
+            ("Main edits a".to_owned(), Some(bonsai_git::Side::Ours)),
+            ("Side edits a".to_owned(), Some(bonsai_git::Side::Theirs)),
+        ]
+    );
+}
