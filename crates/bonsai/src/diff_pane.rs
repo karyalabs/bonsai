@@ -418,6 +418,8 @@ pub struct DiffPane {
     readable: Option<(SharedString, &'static bonsai_git::ReadableKind)>,
     /// Why showing it as text failed.
     readable_error: Option<SharedString>,
+    /// Takes the keyboard from a button that goes away when clicked.
+    focus: gpui_kit::FocusHandle,
     /// A diff driver failed, so the diff shows files as stored.
     converter_failed: bool,
     /// Shows the words that changed, in flowing lines, instead of the
@@ -643,6 +645,7 @@ impl DiffPane {
             show_raw: false,
             readable: None,
             readable_error: None,
+            focus: cx.focus_handle(),
             converter_failed: false,
             show_words: false,
             words: None,
@@ -4731,6 +4734,7 @@ impl Render for DiffPane {
         }
         let toolbar = self.render_toolbar(&theme, cx);
         div()
+            .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
@@ -4863,7 +4867,10 @@ impl Render for DiffPane {
                                     .variant(ButtonVariant::Ghost)
                                     .size(ButtonSize::Sm)
                                     .label("Show as Text")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        // The button goes, and with it the
+                                        // keyboard unless the pane takes it.
+                                        window.focus(&this.focus, cx);
                                         this.show_readable(kind, cx);
                                     })),
                             ),
