@@ -1232,9 +1232,31 @@ fn counts_lines_that_read_like_a_files_header() {
     assert_eq!(count_lines("@@ -1,3 +1,3 @@\n a\n\n--- b\n+++ c"), (1, 1));
     // A combined diff's header doesn't say how long: all are lines.
     assert_eq!(count_lines("@@@ -1,2 -1,2 +1,2 @@@\n--- a\n+++ b"), (1, 1));
-    // No header of any kind: lines alone.
-    assert_eq!(count_lines("--- a\n+++ b\n c"), (1, 1));
     assert_eq!(count_lines(""), (0, 0));
+}
+
+/// With no hunk header there is nothing to tell a line's place by: a
+/// file's `---` and `+++` aren't counted, as they weren't before hunks
+/// were counted by their headers.
+#[test]
+fn does_not_count_a_files_header_in_a_diff_without_hunk_headers() {
+    assert_eq!(count_lines("--- a/x\n+++ b/x\n-gone\n+here\n kept"), (1, 1));
+    assert_eq!(count_lines("--- a\n+++ b\n c"), (0, 0));
+    assert_eq!(count_lines("+a\n+b\n-c"), (2, 1));
+}
+
+/// A combined diff's `@@@` doesn't say how long its hunk is, so its
+/// lines run to the next hunk; or to the next file, whose header isn't
+/// lines.
+#[test]
+fn does_not_count_the_next_files_header_in_a_combined_diff() {
+    let combined = "diff --cc a.rs\nindex 1,2..3\n--- a/a.rs\n+++ b/a.rs\n@@@ -1,2 -1,2 +1,2 @@@\n- a\n -b\n++c\ndiff --cc b.rs\nindex 4,5..6\n--- a/b.rs\n+++ b/b.rs\n@@@ -1 -1 +1 @@@\n--x\n++y\n";
+    assert_eq!(count_lines(combined), (2, 2));
+    // The same after a hunk whose header is otherwise unreadable.
+    assert_eq!(
+        count_lines("@@ here @@\n-a\n+b\ndiff --git a/y b/y\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d"),
+        (2, 2)
+    );
 }
 
 #[test]

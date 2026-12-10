@@ -875,7 +875,8 @@ pub fn count_lines(patch: &str) -> (u32, u32) {
         /// new still to come.
         Hunk(u32, u32),
         /// In a hunk whose header doesn't say how long it is: every
-        /// line up to the next `@@` is taken as its own.
+        /// line up to the next `@@`, or the next file's `diff` line,
+        /// is taken as its own.
         Unsized,
     }
     let mut counts = (0, 0);
@@ -894,6 +895,13 @@ pub fn count_lines(patch: &str) -> (u32, u32) {
         let (old, new) = match at {
             At::Between => continue,
             At::Hunk(old, new) => (old, new),
+            // No line of a hunk reads `diff …`: each has a sign or a
+            // space before it. It opens the next file, whose `---` and
+            // `+++` are its header's.
+            At::Unsized if line.starts_with("diff ") => {
+                at = At::Between;
+                continue;
+            }
             At::Unsized => (u32::MAX, u32::MAX),
         };
         let (old, new) = match line.as_bytes().first() {
@@ -921,12 +929,16 @@ pub fn count_lines(patch: &str) -> (u32, u32) {
     if hunks {
         return counts;
     }
-    // No hunk header at all: lines alone, with no header to mistake.
+    // No hunk header at all, so nothing says where a line is: one that
+    // reads like a file's `---` or `+++` is taken for it, as it was
+    // before hunks were counted by their headers.
     patch.lines().fold((0, 0), |(added, removed), line| {
-        match line.as_bytes().first() {
-            Some(b'+') => (added + 1, removed),
-            Some(b'-') => (added, removed + 1),
-            _ => (added, removed),
+        if line.starts_with('+') && !line.starts_with("+++") {
+            (added + 1, removed)
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            (added, removed + 1)
+        } else {
+            (added, removed)
         }
     })
 }
