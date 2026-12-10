@@ -128,3 +128,40 @@ fn leaves_pattern_checkouts_alone() {
     );
     assert!(root.join("docs/b.md").exists());
 }
+
+#[test]
+fn says_which_changed_files_git_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("kept");
+    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    for path in ["app/main.rs", "libs/net/lib.rs"] {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "x\n").unwrap();
+    }
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "Start"]);
+    // A submodule entry, pointing at any commit.
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let head = String::from_utf8(head.stdout).unwrap();
+    let entry = format!("160000,{},vendor", head.trim());
+    git(&root, &["update-index", "--add", "--cacheinfo", &entry]);
+    git(&root, &["commit", "-q", "-m", "Vendor"]);
+    assert_eq!(
+        repository.top_level_folders().unwrap(),
+        ["app", "libs"],
+        "submodules aren't folders"
+    );
+    std::fs::write(root.join("libs/net/lib.rs"), "changed\n").unwrap();
+    let error = repository
+        .set_sparse_folders(&["app".to_owned()], None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("kept 1 changed file"), "{error}");
+    assert!(error.contains("libs/net/lib.rs"), "{error}");
+    assert_eq!(repository.sparse_checkout().unwrap().folders, ["app"]);
+}
