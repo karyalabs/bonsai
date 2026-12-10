@@ -1,6 +1,9 @@
 //! Cloning a repository from a URL, with progress and cancellation.
 
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use crate::{CancelToken, Error, Git, Repository, Result};
 
@@ -114,6 +117,11 @@ pub struct CloneOptions {
     /// it, the clone downloads everything: see
     /// [`Repository::forget_clone_bundle`].
     pub start_from: Option<String>,
+    /// Another clone of the same repository on this Mac to copy objects
+    /// from instead of downloading them (`--reference-if-able` with
+    /// `--dissociate`): the new clone ends up with its own copy and
+    /// doesn't depend on the other afterwards. Skipped if it's gone.
+    pub reuse_from: Option<PathBuf>,
 }
 
 /// Why a clone can't start from the bundle file at `path`, or `None` when
@@ -206,6 +214,12 @@ impl CloneOptions {
         }
         if self.files_on_demand {
             args.push("--filter=blob:none".to_owned());
+        }
+        // A partial clone's repack leaves out what a promisor remote could
+        // send again, so borrowed objects would be downloaded anyway.
+        if let Some(other) = self.reuse_from.as_ref().filter(|_| !self.files_on_demand) {
+            args.push(format!("--reference-if-able={}", other.display()));
+            args.push("--dissociate".to_owned());
         }
         if self.submodules {
             args.push("--recurse-submodules".to_owned());
@@ -370,6 +384,7 @@ impl Repository {
                 shallow: false,
                 files_on_demand: false,
                 start_from: None,
+                reuse_from: None,
                 ..options
             }
         } else {

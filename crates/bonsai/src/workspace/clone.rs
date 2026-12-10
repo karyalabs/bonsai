@@ -94,6 +94,14 @@ pub struct CloneDialog {
     check_task: Option<Task<()>>,
     /// The branch or tag to check out, offered once the URL is checked.
     branch: Entity<SelectState>,
+    /// Repositories on this Mac Bonsai knows, to copy objects from.
+    known: Vec<KnownRepository>,
+    /// One of them that clones the URL, as shown and as Git is given it
+    /// (its Git folder: a linked worktree can't be a reference), and
+    /// whether to copy from it.
+    local_copy: Option<(PathBuf, PathBuf)>,
+    reuse_local: bool,
+    known_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -124,6 +132,7 @@ impl CloneDialog {
                     }
                     this.clear_failure();
                     this.check_later(window, cx);
+                    this.find_local_copy(cx);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.start(cx),
@@ -154,7 +163,60 @@ impl CloneDialog {
             check_cancel: None,
             check_task: None,
             branch,
+            known: Vec::new(),
+            local_copy: None,
+            reuse_local: true,
+            known_task: None,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// The repositories on this Mac to look in for a copy of the one
+    /// being cloned. Their remotes are read once, off the main thread, so
+    /// typing a URL only looks them up.
+    pub fn set_known_repositories(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.known = Vec::new();
+        self.find_local_copy(cx);
+        if paths.is_empty() {
+            self.known_task = None;
+            return;
+        }
+        let git = self.git.clone();
+        let task = cx.background_spawn(async move { index_known(&git, paths) });
+        self.known_task = Some(cx.spawn(async move |this, cx| {
+            let known = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.known = known;
+                this.find_local_copy(cx);
+            });
+        }));
+    }
+
+    /// The local repository objects will be copied from, if any.
+    #[must_use]
+    pub fn local_copy(&self) -> Option<&Path> {
+        self.local_copy.as_ref().map(|(shown, _)| shown.as_path())
+    }
+
+    /// Looks for a known repository whose remote is the URL being cloned.
+    fn find_local_copy(&mut self, cx: &mut Context<Self>) {
+        let url = self.url.read(cx).value().trim().to_owned();
+        let found = if url.is_empty() || self.known.is_empty() {
+            None
+        } else {
+            remote_key(&url, None).and_then(|wanted| {
+                self.known
+                    .iter()
+                    .find(|known| known.keys.contains(&wanted))
+                    .map(|known| (known.root.clone(), known.common.clone()))
+            })
+        };
+        if found != self.local_copy {
+            // A different repository: ask afresh rather than carry over an
+            // unticked box.
+            self.reuse_local = true;
+            self.local_copy = found;
+            cx.notify();
         }
     }
 
@@ -179,6 +241,7 @@ impl CloneDialog {
                 .update(cx, |name, cx| name.set_value(derived, window, cx));
         }
         self.check_later(window, cx);
+        self.find_local_copy(cx);
         cx.notify();
     }
 
@@ -391,6 +454,11 @@ impl CloneDialog {
             branch: self.chosen_branch(cx),
             single_branch: self.options.single_branch && self.branch_chosen(cx),
             start_from: self.start_from(cx),
+            reuse_from: self
+                .local_copy
+                .clone()
+                .filter(|_| self.reuse_local && !self.options.files_on_demand)
+                .map(|(_, reference)| reference),
             ..self.options.clone()
         };
         let from_bundle = options.start_from.is_some();
@@ -739,6 +807,30 @@ impl Render for CloneDialog {
                         "All history, with older versions of files downloaded when you open them.",
                         c.muted_foreground,
                     ))
+                    .when_some(
+                        self.local_copy.clone().filter(|_| !self.options.files_on_demand),
+                        |column, (local, _)| {
+                        let name = local.file_name().map_or_else(
+                            || local.display().to_string(),
+                            |name| name.to_string_lossy().into_owned(),
+                        );
+                        column.child(option_row(
+                            Checkbox::new("clone.reuse-local")
+                                .checked(self.reuse_local)
+                                .disabled(running)
+                                .aria_label("Copy from the clone on this Mac")
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.reuse_local = *checked;
+                                    cx.notify();
+                                })),
+                            "Copy from the clone on this Mac",
+                            format!(
+                                "Copies what it can from {name} ({}) instead of downloading it. The new clone doesn't depend on it afterwards.",
+                                super::only_here::home_relative(&local)
+                            ),
+                            c.muted_foreground,
+                        ))
+                    })
                     .child(option_row(
                         Checkbox::new("clone.submodules")
                             .checked(self.options.submodules)
@@ -986,6 +1078,102 @@ fn holds_repository(path: &Path) -> bool {
     path.is_file()
         || path.join(".git").exists()
         || (path.join("HEAD").is_file() && path.join("objects").is_dir())
+}
+
+/// A repository on this Mac that a clone could copy objects from.
+struct KnownRepository {
+    root: PathBuf,
+    /// Its Git folder, shared by its linked worktrees.
+    common: PathBuf,
+    /// [`remote_key`] of each of its remotes.
+    keys: Vec<String>,
+}
+
+/// Reads the remotes of each repository, leaving out ones Git can't
+/// borrow from: a shallow clone (Git skips it) and a partial clone (it
+/// lacks files its history names, which the server then wouldn't send).
+fn index_known(git: &Git, paths: Vec<PathBuf>) -> Vec<KnownRepository> {
+    let mut known = Vec::new();
+    for root in paths {
+        if known.iter().any(|k: &KnownRepository| k.root == root) || !root.is_dir() {
+            continue;
+        }
+        let Ok(output) = git.run_unchecked(
+            &git.command([
+                "config",
+                "--get-regexp",
+                r"^(remote\..*\.(url|promisor)|extensions\.partialclone)$",
+            ])
+            .cwd(&root),
+        ) else {
+            continue;
+        };
+        let text = output.stdout_lossy();
+        let mut keys = Vec::new();
+        let mut partial = false;
+        for line in text.lines() {
+            // A setting with no value is printed without one: true.
+            let (name, value) = line.split_once(' ').unwrap_or((line, "true"));
+            // Git prints these names in lower case.
+            let setting = name.rsplit('.').next().unwrap_or_default();
+            if name == "extensions.partialclone" || (setting == "promisor" && is_true(value)) {
+                partial = true;
+            } else if setting == "url"
+                && let Some(key) = remote_key(value, Some(&root))
+            {
+                keys.push(key);
+            }
+        }
+        if partial || keys.is_empty() {
+            continue;
+        }
+        let Ok(common) = git.run(
+            &git.command(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                .cwd(&root),
+        ) else {
+            continue;
+        };
+        let common = PathBuf::from(common.stdout_lossy().trim());
+        if common.join("shallow").exists() {
+            continue;
+        }
+        known.push(KnownRepository { root, common, keys });
+    }
+    known
+}
+
+/// Whether a Git setting's value means yes.
+fn is_true(value: &str) -> bool {
+    ["true", "yes", "on", "1"]
+        .iter()
+        .any(|word| value.trim().eq_ignore_ascii_case(word))
+}
+
+/// What a remote URL is compared by: a hosted repository's host and
+/// path, however it's spelled, or a repository on disk by its real path
+/// (`relative_to` resolves a remote's relative path).
+fn remote_key(url: &str, relative_to: Option<&Path>) -> Option<String> {
+    let url = url.trim();
+    if let Some(key) = crate::remote_browser::repository_key(url) {
+        return Some(key);
+    }
+    let path = url.strip_prefix("file://").unwrap_or(url);
+    if path.is_empty() || path.contains("::") {
+        return None;
+    }
+    let path = Path::new(path);
+    let path = match relative_to {
+        Some(base) if path.is_relative() => base.join(path),
+        _ => path.to_path_buf(),
+    };
+    let real = path.canonicalize().ok()?;
+    // `x` and `x/.git` are the same repository.
+    let real = if real.file_name().is_some_and(|name| name == ".git") {
+        real.parent().map(Path::to_path_buf).unwrap_or(real)
+    } else {
+        real
+    };
+    Some(format!("file:{}", real.display()))
 }
 
 /// A checkbox with a label and a quieter line explaining it.
