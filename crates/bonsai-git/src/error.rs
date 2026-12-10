@@ -27,7 +27,7 @@ pub enum Error {
     NotARepository(PathBuf),
     /// Git refuses to work in a repository another account owns.
     #[error(
-        "Git won't open {} because it belongs to another user account. If you know where it came from, such as a shared or external drive, you can trust it.",
+        "Git won't open {} because another user account owns it. Trust it only if you trust everyone who can change that folder: a repository can run commands on your Mac.",
         .0.display()
     )]
     DubiousOwnership(PathBuf),
