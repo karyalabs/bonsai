@@ -11,6 +11,7 @@ pub mod avatar;
 pub mod bisect_bar;
 pub mod blame_view;
 pub mod branch_pull;
+pub mod change_map;
 pub mod changes;
 pub mod ci_notify;
 pub mod commands;
