@@ -8,10 +8,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
-    CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient,
-    InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
-    LineComment, LineTarget, MergeMethod, MergeOptions, Method, Milestone, NewIssue,
+    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, ChangedFiles, Check,
+    CheckState, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange,
+    HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
+    Label, LineComment, LineTarget, MergeMethod, MergeOptions, Method, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject,
     Page, PendingApproval, Person, Provider, ProviderKind, PullCommit, PullRequest, Release,
     ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request,
@@ -1525,20 +1525,37 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
-    fn changed_files<'a>(
+    fn changed_file_list<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<ChangedFile>>> {
+    ) -> BoxFuture<'a, Result<ChangedFiles>> {
         Box::pin(async move {
-            let url = format!(
+            let mut url = Some(format!(
                 "{}/merge_requests/{number}/diffs?per_page=100",
                 self.project_url(full_name)
-            );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let diffs: Vec<MergeRequestDiff> = self.parse(&response.body)?;
-            Ok(diffs
+            ));
+            // 100 a page, every page up to the most that are read.
+            let mut diffs: Vec<MergeRequestDiff> = Vec::new();
+            while let Some(this) = url.take() {
+                let response = self.send(Request::get(this), Some(token)).await?;
+                let page: Vec<MergeRequestDiff> = self.parse(&response.body)?;
+                // Only on this account's API, so the token never goes to
+                // another host.
+                url = response
+                    .header("link")
+                    .and_then(next_link)
+                    .filter(|next| next.starts_with(&format!("{}/", self.api)))
+                    .filter(|_| !page.is_empty());
+                diffs.extend(page);
+                if diffs.len() >= crate::MOST_CHANGED_FILES {
+                    break;
+                }
+            }
+            let more = url.is_some() || diffs.len() > crate::MOST_CHANGED_FILES;
+            diffs.truncate(crate::MOST_CHANGED_FILES);
+            let files = diffs
                 .into_iter()
                 .map(|diff| {
                     let (additions, deletions) = crate::count_lines(&diff.diff);
@@ -1559,7 +1576,8 @@ impl<C: HttpClient> Provider for GitLab<C> {
                         patch: (!diff.diff.is_empty()).then_some(diff.diff),
                     }
                 })
-                .collect())
+                .collect();
+            Ok(ChangedFiles { files, more })
         })
     }
 

@@ -6,16 +6,16 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, AnnotationLevel, AssetUpload, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
-    CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange,
-    FileViews, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery,
-    ItemState, KeyUse, Label, LastReview, LineComment, LineTarget, MergeMethod, MergeOptions,
-    Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository, Notification, NotificationPoll,
-    NotificationSubject, Page, PendingApproval, Person, Provider, ProviderKind, PullCommit,
-    PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, ReleaseEdit, RemoteRepository,
-    RepositoryQuery, RepositoryScope, Request, Response, Result, ReviewState, Reviewer,
-    ReviewerStatus, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow, form_encode,
-    path_on_host, percent_encode,
+    Account, AnnotationLevel, AssetUpload, BoxFuture, Capabilities, ChangedFile, ChangedFiles,
+    Check, CheckState, CiAnnotation, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind,
+    FileBody, FileChange, FileViews, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit,
+    ItemKind, ItemQuery, ItemState, KeyUse, Label, LastReview, LineComment, LineTarget,
+    MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest, NewRelease, NewRepository,
+    Notification, NotificationPoll, NotificationSubject, Page, PendingApproval, Person, Provider,
+    ProviderKind, PullCommit, PullRequest, REACTIONS, Reaction, Release, ReleaseAsset, ReleaseEdit,
+    RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result, ReviewState,
+    Reviewer, ReviewerStatus, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow,
+    form_encode, path_on_host, percent_encode,
     token::{self, Expiry, TokenInfo, TokenKind},
     types::{image_bytes, image_request},
     url_on_host,
@@ -34,6 +34,8 @@ const MAX_ANNOTATED_JOBS: usize = 20;
 const STARRED_PAGES: u32 = 10;
 /// The most pages of one long list that are read, at 100 a page.
 const MAX_PAGES: usize = 10;
+/// How many of a pull request's changed files GitHub lists at most.
+const MOST_FILES: usize = 3000;
 /// Pages of 50 read of the whole inbox: the newest 200.
 const MAX_NOTIFICATION_PAGES: usize = 4;
 /// The scopes Bonsai asks for: private repositories and organization lists.
@@ -1732,29 +1734,35 @@ impl<C: HttpClient> Provider for GitHub<C> {
         })
     }
 
-    fn changed_files<'a>(
+    fn changed_file_list<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<ChangedFile>>> {
+    ) -> BoxFuture<'a, Result<ChangedFiles>> {
         Box::pin(async move {
-            let mut url = format!(
+            let mut url = Some(format!(
                 "{}/pulls/{number}/files?per_page=100",
                 self.repo_url(full_name)?
-            );
+            ));
             let mut files: Vec<PullFile> = Vec::new();
-            // GitHub lists at most 3,000 files, 100 a page.
-            for _ in 0..30 {
-                let response = self.send(Request::get(url), Some(token)).await?;
+            // GitHub lists at most 3,000 files, 100 a page, and doesn't
+            // say when a pull request changes more: one with as many as
+            // it lists is taken to.
+            for _ in 0..MOST_FILES / 100 {
+                let Some(this) = url.take() else { break };
+                let response = self.send(Request::get(this), Some(token)).await?;
                 let page: Vec<PullFile> = self.parse(&response.body)?;
                 files.extend(page);
-                match response.header("link").and_then(next_link) {
-                    Some(next) => url = next,
-                    None => break,
-                }
+                // Only on this account's API, so the token never goes to
+                // another host.
+                url = response
+                    .header("link")
+                    .and_then(next_link)
+                    .filter(|next| next.starts_with(&format!("{}/", self.api)));
             }
-            Ok(files
+            let more = url.is_some() || files.len() >= MOST_FILES;
+            let files = files
                 .into_iter()
                 .map(|file| ChangedFile {
                     change: match file.status.as_str() {
@@ -1769,7 +1777,8 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     deletions: file.deletions,
                     patch: file.patch,
                 })
-                .collect())
+                .collect();
+            Ok(ChangedFiles { files, more })
         })
     }
 

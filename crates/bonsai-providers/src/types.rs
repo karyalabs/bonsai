@@ -769,6 +769,20 @@ pub struct ChangedFile {
     pub patch: Option<String>,
 }
 
+/// The files a pull request changes, as far as they were read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangedFiles {
+    pub files: Vec<ChangedFile>,
+    /// Whether the pull request changes more files than these: the host
+    /// lists no more, or Bonsai read up to [`MOST_CHANGED_FILES`].
+    pub more: bool,
+}
+
+/// The most changed files read of a pull request on a host that lists
+/// them all: GitLab, Bitbucket, Gitea and Azure DevOps. GitHub lists at
+/// most 3,000, and all of those are read.
+pub const MOST_CHANGED_FILES: usize = 1000;
+
 /// The signed-in user's latest sent review of a pull request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LastReview {
@@ -832,18 +846,100 @@ pub fn draft_title(title: &str, draft: bool, prefix: &str) -> String {
     }
 }
 
-/// Counts a unified diff's added and removed lines.
+/// Counts the lines a unified diff adds and takes away: `(added, removed)`.
+///
+/// The diff may be a file's hunks alone, as GitLab sends them and as
+/// Gitea's are cut out, or whole files with their headers. A line is told
+/// by where it is, not by what it looks like: each hunk's `@@` line says
+/// how many lines follow it, so a line taken away that reads `-- note`
+/// (written `--- note`) or one added that reads `++i` (written `+++i`) is
+/// counted, and a file's `---` and `+++` header, which is outside every
+/// hunk, is not.
 #[must_use]
 pub fn count_lines(patch: &str) -> (u32, u32) {
+    /// Where a line is.
+    enum At {
+        /// Before the first hunk, or after one's last line: a file's
+        /// header, or the next hunk's.
+        Between,
+        /// In a hunk with this many lines of the old file and of the
+        /// new still to come.
+        Hunk(u32, u32),
+        /// In a hunk whose header doesn't say how long it is: every
+        /// line up to the next `@@` is taken as its own.
+        Unsized,
+    }
     let mut counts = (0, 0);
+    let mut at = At::Between;
+    let mut hunks = false;
     for line in patch.lines() {
-        if line.starts_with('+') && !line.starts_with("+++") {
-            counts.0 += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            counts.1 += 1;
+        if matches!(at, At::Between | At::Unsized) && line.starts_with("@@") {
+            hunks = true;
+            at = match hunk_lengths(line) {
+                Some((0, 0)) => At::Between,
+                Some((old, new)) => At::Hunk(old, new),
+                None => At::Unsized,
+            };
+            continue;
+        }
+        let (old, new) = match at {
+            At::Between => continue,
+            At::Hunk(old, new) => (old, new),
+            At::Unsized => (u32::MAX, u32::MAX),
+        };
+        let (old, new) = match line.as_bytes().first() {
+            Some(b'+') => {
+                counts.0 += 1;
+                (old, new.saturating_sub(1))
+            }
+            Some(b'-') => {
+                counts.1 += 1;
+                (old.saturating_sub(1), new)
+            }
+            // "\ No newline at end of file" is no line of either.
+            Some(b'\\') => (old, new),
+            // Context; an empty line is context that lost its space.
+            _ => (old.saturating_sub(1), new.saturating_sub(1)),
+        };
+        if matches!(at, At::Hunk(..)) {
+            at = if (old, new) == (0, 0) {
+                At::Between
+            } else {
+                At::Hunk(old, new)
+            };
         }
     }
-    counts
+    if hunks {
+        return counts;
+    }
+    // No hunk header at all: lines alone, with no header to mistake.
+    patch.lines().fold((0, 0), |(added, removed), line| {
+        match line.as_bytes().first() {
+            Some(b'+') => (added + 1, removed),
+            Some(b'-') => (added, removed + 1),
+            _ => (added, removed),
+        }
+    })
+}
+
+/// How many lines of the old file and of the new a hunk holds, from its
+/// header: `@@ -3,4 +3,5 @@`, where a length left out is 1. `None` for a
+/// header that doesn't say, such as a combined diff's `@@@`.
+fn hunk_lengths(header: &str) -> Option<(u32, u32)> {
+    let mut parts = header.strip_prefix("@@ ")?.split(' ');
+    let length = |part: &str, sign: char| -> Option<u32> {
+        let range = part.strip_prefix(sign)?;
+        match range.split_once(',') {
+            Some((start, length)) => {
+                start.parse::<u32>().ok()?;
+                length.parse().ok()
+            }
+            None => range.parse::<u32>().ok().map(|_| 1),
+        }
+    };
+    let old = length(parts.next()?, '-')?;
+    let new = length(parts.next()?, '+')?;
+    parts.next()?.starts_with("@@").then_some((old, new))
 }
 
 /// How far one CI check on a commit has got.
@@ -1796,14 +1892,30 @@ pub trait Provider: Send + Sync {
         resolved: bool,
     ) -> BoxFuture<'a, Result<()>>;
 
-    /// The files a pull request changes: the first 100, or on GitHub up
-    /// to the 3,000 it lists.
+    /// The files a pull request changes, every page of them up to
+    /// [`MOST_CHANGED_FILES`] (on GitHub the 3,000 it lists at most), and
+    /// whether there are more than those.
+    fn changed_file_list<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<ChangedFiles>>;
+
+    /// The files of [`Self::changed_file_list`] alone.
     fn changed_files<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<ChangedFile>>>;
+    ) -> BoxFuture<'a, Result<Vec<ChangedFile>>> {
+        Box::pin(async move {
+            Ok(self
+                .changed_file_list(token, full_name, number)
+                .await?
+                .files)
+        })
+    }
 
     /// Whether the host keeps which of a pull request's files the
     /// signed-in user has marked viewed: GitHub does. Elsewhere Bonsai

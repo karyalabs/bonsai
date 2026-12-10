@@ -512,19 +512,6 @@ fn tool(id: &'static str, icon: LucideIcon, tip: &'static str, theme: &UiTheme) 
         .child(lucide(icon).size(px(14.)).text_color(color))
 }
 
-/// "1,234" for 1234.
-fn thousands(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 impl Render for LogViewer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
@@ -559,7 +546,7 @@ impl Render for LogViewer {
                 format!(
                     "{} of {}{more}",
                     find.current.map_or(0, |at| at + 1),
-                    thousands(find.matches.len())
+                    crate::ui::grouped(find.matches.len())
                 )
             };
             let none = find.matches.is_empty();
@@ -642,9 +629,11 @@ impl Render for LogViewer {
                                 .text_color(c.destructive),
                         )
                         .child(match error_at {
-                            Some(at) => format!("Error {} of {}", at + 1, thousands(errors)),
+                            Some(at) => {
+                                format!("Error {} of {}", at + 1, crate::ui::grouped(errors))
+                            }
                             None if errors == 1 => "1 error".to_owned(),
-                            None => format!("{} errors", thousands(errors)),
+                            None => format!("{} errors", crate::ui::grouped(errors)),
                         }),
                 )
                 .child({
@@ -718,8 +707,8 @@ impl Render for LogViewer {
                 true,
                 format!(
                     "Showing the last {} of {} lines. Open in Browser for the rest.",
-                    thousands(self.log.len()),
-                    thousands(dropped + self.log.len())
+                    crate::ui::grouped(self.log.len()),
+                    crate::ui::grouped(dropped + self.log.len())
                 )
                 .into(),
             ));

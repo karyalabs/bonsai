@@ -119,6 +119,12 @@ impl Host {
         }
     }
 
+    /// Answers `key` with `body` from now on, ahead of every route there
+    /// is: one whose key the same URL also matches no longer answers it.
+    pub(super) fn set_first(&self, key: &'static str, body: String) {
+        self.routes.lock().unwrap().insert(0, (key, body));
+    }
+
     /// Answers each request that isn't a GET and whose path ends with
     /// `key` with `body` from now on.
     pub(super) fn answer_writes(&self, key: &'static str, body: String) {

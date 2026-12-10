@@ -6,10 +6,10 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
-    CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient,
-    InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
-    LineComment, LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest,
+    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, ChangedFiles, Check,
+    CheckState, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange,
+    HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
+    Label, LineComment, LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest,
     NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person,
     Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit,
     RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result, ReviewState,
@@ -1123,22 +1123,52 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
-    fn changed_files<'a>(
+    fn changed_file_list<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<ChangedFile>>> {
+    ) -> BoxFuture<'a, Result<ChangedFiles>> {
         Box::pin(async move {
-            let files: Vec<PullFile> = self
-                .get(
-                    token,
-                    format!(
-                        "{}/pulls/{number}/files?limit=100",
-                        self.repo_url(full_name)?
-                    ),
-                )
-                .await?;
+            let first = format!(
+                "{}/pulls/{number}/files?limit=100",
+                self.repo_url(full_name)?
+            );
+            // A page holds as many as the server allows, 50 unless it
+            // is set up otherwise, whatever is asked for: every page is
+            // read, up to the most files that are.
+            let mut files: Vec<PullFile> = Vec::new();
+            let mut url = Some(first.clone());
+            let mut page = 1;
+            while let Some(this) = url.take() {
+                let response = self.send(Request::get(this), Some(token)).await?;
+                // Gitea answers `null` for an empty list.
+                let listed = self
+                    .parse::<Option<Vec<PullFile>>>(&response.body)?
+                    .unwrap_or_default();
+                page += 1;
+                // The next page is the `Link` header's, on this
+                // account's API only, so the token never goes to another
+                // host; or the one after this when the server says only
+                // that there is one.
+                url = response
+                    .header("link")
+                    .and_then(next_link)
+                    .filter(|next| next.starts_with(&format!("{}/", self.api)))
+                    .or_else(|| {
+                        response
+                            .header("x-hasmore")
+                            .is_some_and(|more| more.eq_ignore_ascii_case("true"))
+                            .then(|| format!("{first}&page={page}"))
+                    })
+                    .filter(|_| !listed.is_empty());
+                files.extend(listed);
+                if files.len() >= crate::MOST_CHANGED_FILES {
+                    break;
+                }
+            }
+            let more = url.is_some() || files.len() > crate::MOST_CHANGED_FILES;
+            files.truncate(crate::MOST_CHANGED_FILES);
             // The files list has no hunks; the pull request's diff does.
             // A diff that wasn't answered (the network, a rate limit, a
             // sign-in refused, a gateway or a server that's down for now)
@@ -1165,7 +1195,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 Err(_) => String::new(),
             };
             let hunks = split_diff(&diff);
-            Ok(files
+            let files = files
                 .into_iter()
                 .map(|file| {
                     let patch = hunks
@@ -1191,7 +1221,8 @@ impl<C: HttpClient> Provider for Gitea<C> {
                         patch,
                     }
                 })
-                .collect())
+                .collect();
+            Ok(ChangedFiles { files, more })
         })
     }
 

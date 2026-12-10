@@ -10,13 +10,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Account, BITBUCKET_CUSTOM, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun,
-    Comment, Error, EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit,
-    ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod,
-    MergeOptions, NewIssue, NewPullRequest, NewRepository, Notification, NotificationPoll, Page,
-    Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery,
-    Request, Response, Result, ReviewState, Reviewer, ReviewerStatus, RunInputs, StateFilter,
-    TimelineEvent, Verdict, Workflow, form_encode,
+    Account, BITBUCKET_CUSTOM, BoxFuture, Capabilities, ChangedFile, ChangedFiles, Check,
+    CheckState, CiRun, Comment, Error, EventKind, FileChange, HttpClient, InvolvedPull,
+    Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment,
+    LineTarget, MergeMethod, MergeOptions, NewIssue, NewPullRequest, NewRepository, Notification,
+    NotificationPoll, Page, Person, Provider, ProviderKind, PullCommit, PullRequest,
+    RemoteRepository, RepositoryQuery, Request, Response, Result, ReviewState, Reviewer,
+    ReviewerStatus, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow, form_encode,
     oauth::Tokens,
     percent_encode,
     token::{Expiry, TokenInfo, TokenKind},
@@ -398,6 +398,38 @@ impl<C: HttpClient> Bitbucket<C> {
                 .filter(|next| is_api_url(next) && !read.contains(next));
         }
         Ok(comments)
+    }
+
+    /// A list from `url`, a page after another by each one's `next` (on
+    /// Bitbucket's API only, so the token never goes to another host)
+    /// until there are `most` of them, and whether the list goes on past
+    /// what was read. A page with nothing on it, or one whose `next` is
+    /// a page already read, is the last.
+    async fn every_page<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        url: String,
+        most: usize,
+    ) -> Result<(Vec<T>, bool)> {
+        let mut items = Vec::new();
+        let mut read = std::collections::HashSet::new();
+        let mut url = Some(url);
+        while let Some(this) = url.take() {
+            let response = self.send(Request::get(this.clone()), Some(token)).await?;
+            read.insert(this);
+            let page: Values<T> = parse(&response.body)?;
+            if page.values.is_empty() {
+                break;
+            }
+            items.extend(page.values);
+            url = page
+                .next
+                .filter(|next| is_api_url(next) && !read.contains(next));
+            if items.len() >= most {
+                break;
+            }
+        }
+        Ok((items, url.is_some()))
     }
 
     /// The members of the repository's workspace, from at most `pages`
@@ -1228,19 +1260,23 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         })
     }
 
-    fn changed_files<'a>(
+    fn changed_file_list<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<ChangedFile>>> {
+    ) -> BoxFuture<'a, Result<ChangedFiles>> {
         Box::pin(async move {
             let url = format!(
                 "{}/pullrequests/{number}/diffstat?pagelen=100",
                 repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let page: Values<DiffStat> = parse(&response.body)?;
+            // 100 a page, every page up to the most that are read.
+            let (mut stats, more) = self
+                .every_page::<DiffStat>(token, url, crate::MOST_CHANGED_FILES)
+                .await?;
+            let more = more || stats.len() > crate::MOST_CHANGED_FILES;
+            stats.truncate(crate::MOST_CHANGED_FILES);
             // The hunks come from the unified diff, which redirects to the
             // spec's diff. Without it the list still shows: Bitbucket
             // answers 555 for a diff too large to make. A host that
@@ -1253,8 +1289,7 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 Err(error) if error.is_no_answer() => return Err(error),
                 Err(_) => Vec::new(),
             };
-            Ok(page
-                .values
+            let files = stats
                 .into_iter()
                 .filter_map(|stat| {
                     let old = stat.old.map(|p| p.path);
@@ -1279,7 +1314,8 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                         patch: hunks,
                     })
                 })
-                .collect())
+                .collect();
+            Ok(ChangedFiles { files, more })
         })
     }
 
@@ -1556,11 +1592,12 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 "{}/pullrequests/{number}/commits?pagelen=100",
                 repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let page: Values<PullRequestCommit> = parse(&response.body)?;
-            // Bitbucket lists the newest first.
-            Ok(page
-                .values
+            // Bitbucket lists the newest first, so a pull request with
+            // more commits than are read keeps its latest.
+            let (commits, _) = self
+                .every_page::<PullRequestCommit>(token, url, MOST_COMMITS)
+                .await?;
+            Ok(commits
                 .into_iter()
                 .rev()
                 .map(|commit| PullCommit {
@@ -2289,6 +2326,9 @@ fn page_url(first: String, cursor: Option<&String>) -> Result<String> {
 
 /// How many pages of 100 comments are read for one pull request or issue.
 const COMMENT_PAGES: usize = 10;
+/// How many of a pull request's commits are read at most, 100 a page, as
+/// on the other hosts.
+const MOST_COMMITS: usize = 1000;
 
 /// How many pages of 50 of a pull request's activity are read.
 const ACTIVITY_PAGES: usize = 4;

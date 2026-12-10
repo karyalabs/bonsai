@@ -736,6 +736,9 @@ pub struct HostedView {
     /// line comment held back is written on that commit's lines, which may
     /// be older than the list's while newer files are still being read.
     files_head: std::collections::HashMap<u64, Option<String>>,
+    /// The pull requests that change more files than the ones shown: the
+    /// host lists no more, or Bonsai read as many as it reads.
+    files_more: std::collections::HashSet<u64>,
     /// Counts the changes made from here to a conversation or to line
     /// comments, so an answer asked for before one doesn't undo it.
     edits: u64,
@@ -1023,6 +1026,7 @@ impl HostedView {
             read_for: std::collections::HashMap::new(),
             listed_at: None,
             files_head: std::collections::HashMap::new(),
+            files_more: std::collections::HashSet::new(),
             edits: 0,
             kept_shown: None,
             editing: None,
@@ -1176,6 +1180,7 @@ impl HostedView {
             self.events.clear();
             self.files.clear();
             self.files_head.clear();
+            self.files_more.clear();
             self.line_comments.clear();
             self.file_facts.clear();
             // Another repository has its own, and another account may

@@ -23,6 +23,20 @@ pub fn plain_features() -> gpui_kit::FontFeatures {
     PLAIN.clone()
 }
 
+/// "1,234" for 1234.
+#[must_use]
+pub fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Styles a primary button that can't act yet, such as Commit with no
 /// summary: a faint primary fill with readable text, no hover change and the
 /// default cursor. gpuicn's disabled look halves the whole button's opacity,

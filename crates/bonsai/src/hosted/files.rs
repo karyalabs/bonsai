@@ -49,6 +49,16 @@ fn diff_line(id: SharedString) -> gpui_kit::Stateful<gpui_kit::Div> {
         .font_features(crate::ui::plain_features())
 }
 
+/// What says that a pull request changes more files than the `shown`
+/// ones that were read.
+fn more_files_note(shown: usize) -> String {
+    let files = if shown == 1 { "file" } else { "files" };
+    format!(
+        "Not all files shown. This pull request changes more than the first {} {files}, which are here. Open in Browser to see the rest.",
+        crate::ui::grouped(shown)
+    )
+}
+
 fn file_icon(change: FileChange) -> LucideIcon {
     match change {
         FileChange::Added => LucideIcon::FilePlus,
@@ -63,6 +73,13 @@ impl HostedView {
     #[must_use]
     pub fn files(&self, number: u64) -> Option<&Files> {
         self.files.get(&number)
+    }
+
+    /// Whether pull request `number` changes more files than the ones
+    /// read, which are all that show.
+    #[must_use]
+    pub fn has_more_files(&self, number: u64) -> bool {
+        self.files_more.contains(&number)
     }
 
     /// Reads the selected pull request's changed files when they show, or
@@ -144,10 +161,10 @@ impl HostedView {
             let (result, facts) = cx
                 .background_spawn(async move {
                     let result = provider
-                        .changed_files(&api, &target.full_name, number)
+                        .changed_file_list(&api, &target.full_name, number)
                         .await;
-                    let facts = result.as_ref().map_or_default(|files| {
-                        files.iter().map(FileFacts::new).collect::<Vec<_>>()
+                    let facts = result.as_ref().map_or_default(|listed| {
+                        listed.files.iter().map(FileFacts::new).collect::<Vec<_>>()
                     });
                     (result, facts)
                 })
@@ -164,7 +181,14 @@ impl HostedView {
                 }
                 this.file_facts.insert(number, facts);
                 let files = match result {
-                    Ok(files) => Files::Loaded(files),
+                    Ok(listed) => {
+                        if listed.more {
+                            this.files_more.insert(number);
+                        } else {
+                            this.files_more.remove(&number);
+                        }
+                        Files::Loaded(listed.files)
+                    }
                     Err(error) => Files::Failed(error.to_string().into()),
                 };
                 this.files.insert(number, files);
@@ -553,6 +577,27 @@ impl HostedView {
             files.len(),
             cx,
         ));
+        // The files below aren't all the pull request changes.
+        if this.has_more_files(number) {
+            list = list.child(
+                div()
+                    .id("hosted.files.more")
+                    .debug_selector(|| "hosted.files.more".into())
+                    .flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .text_xs()
+                    .text_color(c.muted_foreground)
+                    .child(
+                        div().pt(px(1.)).child(
+                            lucide(LucideIcon::TriangleExclamationPoint)
+                                .size(px(12.))
+                                .text_color(c.warning),
+                        ),
+                    )
+                    .child(div().min_w_0().child(more_files_note(files.len()))),
+            );
+        }
         list.into_any_element()
     }
 
