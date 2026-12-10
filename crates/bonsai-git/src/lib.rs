@@ -19,6 +19,7 @@ mod conflict;
 mod deleted;
 mod diagnose;
 mod diff;
+mod disk_usage;
 mod dropped;
 mod error;
 mod external_tool;
@@ -100,6 +101,7 @@ pub use diff::{
     DiffAlgorithm, DiffOptions, DiffOutput, DiffTarget, FileVersion, LineCount, LineCounts,
     REMERGE_DIFF_SINCE, Whitespace, parse_numstat,
 };
+pub use disk_usage::{BranchUsage, DiskUsage};
 pub use dropped::DroppedStash;
 pub use error::{Error, Result};
 pub use external_tool::{EXTERNAL_TOOLS, ExternalTool};

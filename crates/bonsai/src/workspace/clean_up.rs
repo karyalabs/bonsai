@@ -1,16 +1,17 @@
 //! Clean Up Branches: local branches that are merged, or whose upstream is
 //! gone, offered for deletion together.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
-use bonsai_git::{Head, StaleBranch, StaleReason};
+use bonsai_git::{CancelToken, Head, StaleBranch, StaleReason};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled, Window, div,
-    px,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{
+    files::byte_size,
     repository::RepositoryModel,
     ui::{
         button::{Button, ButtonVariant},
@@ -37,6 +38,17 @@ pub struct CleanUpDialog {
     base: String,
     status: Status,
     selected: BTreeSet<String>,
+    /// Room each branch alone holds, once measured.
+    sizes: HashMap<String, u64>,
+    sizes_cancel: Option<CancelToken>,
+}
+
+impl Drop for CleanUpDialog {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.sizes_cancel.take() {
+            cancel.cancel();
+        }
+    }
 }
 
 impl EventEmitter<CleanUpEvent> for CleanUpDialog {}
@@ -63,6 +75,8 @@ impl CleanUpDialog {
             base,
             status: Status::Loading,
             selected: BTreeSet::new(),
+            sizes: HashMap::new(),
+            sizes_cancel: None,
         };
         this.load(cx);
         this
@@ -87,6 +101,8 @@ impl CleanUpDialog {
                             })
                             .map(|b| b.name.clone())
                             .collect();
+                        let names = branches.iter().map(|b| b.name.clone()).collect();
+                        this.measure_sizes(names, cx);
                         Status::Ready(branches)
                     }
                     Err(error) => Status::Failed(error.to_string().into()),
@@ -95,6 +111,44 @@ impl CleanUpDialog {
             });
         })
         .detach();
+    }
+
+    /// Measures what each branch alone holds, after the list shows.
+    fn measure_sizes(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        if names.is_empty() {
+            return;
+        }
+        let cancel = CancelToken::new();
+        self.sizes_cancel = Some(cancel.clone());
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn({
+            let cancel = cancel.clone();
+            async move { repository.disk_usage(Some(&names), Some(&cancel)) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(usage) = result {
+                    this.sizes = usage
+                        .branches
+                        .into_iter()
+                        .map(|branch| (branch.name, branch.bytes))
+                        .collect();
+                }
+                this.sizes_cancel = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The room `name` alone holds, when measured and more than nothing.
+    #[must_use]
+    pub fn size(&self, name: &str) -> Option<u64> {
+        self.sizes.get(name).copied()
     }
 
     #[must_use]
@@ -188,6 +242,12 @@ impl Render for CleanUpDialog {
                             "Deleted on the remote; may have unmerged commits".to_owned()
                         }
                     };
+                    // A commit or two isn't worth a mention.
+                    let size = self
+                        .sizes
+                        .get(&branch.name)
+                        .filter(|&&bytes| bytes >= 16 * 1024)
+                        .map(|&bytes| format!("{} only on it", byte_size(bytes)));
                     let warn = matches!(
                         branch.reason,
                         StaleReason::UpstreamGone | StaleReason::PatchInBase
@@ -213,13 +273,26 @@ impl Render for CleanUpDialog {
                                 .child(div().text_sm().truncate().child(branch.name.clone()))
                                 .child(
                                     div()
+                                        .flex()
+                                        .gap(px(4.))
                                         .text_xs()
-                                        .text_color(if warn {
-                                            c.warning
-                                        } else {
-                                            c.muted_foreground
-                                        })
-                                        .child(detail),
+                                        .child(
+                                            div()
+                                                .text_color(if warn {
+                                                    c.warning
+                                                } else {
+                                                    c.muted_foreground
+                                                })
+                                                .child(detail),
+                                        )
+                                        .when_some(size, |this, size| {
+                                            this.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_color(c.muted_foreground)
+                                                    .child(format!("· {size}")),
+                                            )
+                                        }),
                                 ),
                         )
                 }))

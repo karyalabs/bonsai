@@ -1,7 +1,7 @@
 //! Optimize Repository: how much room the repository's objects take, and
 //! packing them tighter with `git gc`.
 
-use bonsai_git::{CancelToken, LfsPruneBlocker, LfsStorage, StorageStats};
+use bonsai_git::{CancelToken, DiskUsage, LfsPruneBlocker, LfsStorage, StorageStats};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
@@ -70,6 +70,9 @@ pub struct OptimizeDialog {
     /// the dialog closes.
     lfs_error: Option<SharedString>,
     lfs_cancel: Option<CancelToken>,
+    /// What each branch, stashes and undo alone hold.
+    usage: Option<DiskUsage>,
+    usage_cancel: Option<CancelToken>,
     /// While old LFS files are being deleted, and why it last failed.
     pruning: bool,
     prune_error: Option<SharedString>,
@@ -84,6 +87,9 @@ impl Drop for OptimizeDialog {
             cancel.cancel();
         }
         if let Some(cancel) = self.lfs_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(cancel) = self.usage_cancel.take() {
             cancel.cancel();
         }
     }
@@ -111,17 +117,18 @@ impl OptimizeDialog {
                     .clone()
                     .filter(|error| error.as_ref() != bonsai_git::Error::Cancelled.to_string());
                 this.measure_lfs(cx);
+                this.measure_usage(cx);
                 if matches!(this.status, OptimizeStatus::Ready(_)) {
                     this.measure(cx);
                 }
                 cx.notify();
             } else if name.as_ref() == OPTIMIZE {
-                match error {
-                    Some(error) => {
-                        this.status = OptimizeStatus::Failed(error.clone());
-                        cx.notify();
-                    }
-                    None => this.measure(cx),
+                if let Some(error) = error {
+                    this.status = OptimizeStatus::Failed(error.clone());
+                    cx.notify();
+                } else {
+                    this.measure(cx);
+                    this.measure_usage(cx);
                 }
             }
         });
@@ -137,6 +144,8 @@ impl OptimizeDialog {
             lfs: None,
             lfs_error: None,
             lfs_cancel: None,
+            usage: None,
+            usage_cancel: None,
             pruning: false,
             prune_error: None,
             _events: events,
@@ -144,6 +153,7 @@ impl OptimizeDialog {
         this.measure(cx);
         this.measure_left(cx);
         this.measure_lfs(cx);
+        this.measure_usage(cx);
         this
     }
 
@@ -245,6 +255,38 @@ impl OptimizeDialog {
             });
         })
         .detach();
+    }
+
+    /// Reads what each branch, stashes and undo alone hold. A failure
+    /// just leaves the breakdown out: it's a hint, not the point.
+    fn measure_usage(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.usage_cancel.take() {
+            cancel.cancel();
+        }
+        let cancel = CancelToken::new();
+        self.usage_cancel = Some(cancel.clone());
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn({
+            let cancel = cancel.clone();
+            async move { repository.disk_usage(None, Some(&cancel)) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.usage = result.ok();
+                this.usage_cancel = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[must_use]
+    pub fn usage(&self) -> Option<&DiskUsage> {
+        self.usage.as_ref()
     }
 
     #[must_use]
@@ -471,6 +513,83 @@ impl OptimizeDialog {
 }
 
 impl OptimizeDialog {
+    /// The branches, stashes and undo history that alone hold the most
+    /// room; nothing when none holds any.
+    fn usage_rows(usage: &DiskUsage, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
+        const SHOWN: usize = 3;
+        // Smaller than this is a commit or two: not worth a line.
+        const NOTABLE: u64 = 16 * 1024;
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let branches: Vec<_> = usage
+            .branches
+            .iter()
+            .filter(|branch| branch.bytes >= NOTABLE)
+            .collect();
+        let mut rows: Vec<(String, u64)> = branches
+            .iter()
+            .take(SHOWN)
+            .map(|branch| (branch.name.clone(), branch.bytes))
+            .collect();
+        let rest: u64 = branches.iter().skip(SHOWN).map(|b| b.bytes).sum();
+        let more = branches.len().saturating_sub(SHOWN);
+        if more > 0 {
+            rows.push((
+                match more {
+                    1 => "1 more branch".to_owned(),
+                    n => format!("{n} more branches"),
+                },
+                rest,
+            ));
+        }
+        if usage.stashes >= NOTABLE {
+            rows.push(("Stashes".to_owned(), usage.stashes));
+        }
+        if usage.reflog_only >= NOTABLE {
+            rows.push((
+                "Kept for Recover Lost Commits".to_owned(),
+                usage.reflog_only,
+            ));
+        }
+        if rows.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .pt(px(6.))
+                .child(div().text_sm().child("Where the room goes"))
+                .children(rows.into_iter().map(|(label, bytes)| {
+                    div()
+                        .flex()
+                        .justify_between()
+                        .gap(px(12.))
+                        .text_xs()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(c.muted_foreground)
+                                .child(label),
+                        )
+                        .child(byte_size(bytes))
+                }))
+                .child(div().text_xs().text_color(c.muted_foreground).child(
+                    "Deleting a branch or stash frees its room about a month later, once Git's recovery history lets go of it and you optimize.",
+                ))
+                .when(usage.unmeasured > 0, |this| {
+                    this.child(div().text_xs().text_color(c.muted_foreground).child(
+                        match usage.unmeasured {
+                            1 => "1 more branch wasn't measured.".to_owned(),
+                            n => format!("{n} more branches weren't measured."),
+                        },
+                    ))
+                }),
+        )
+    }
+
     /// Room Git LFS files take here, with a button to free what old,
     /// pushed commits use.
     fn lfs_row(&self, lfs: &LfsStorage, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -568,6 +687,24 @@ impl Render for OptimizeDialog {
                 .child(stat("Size", byte_size(stats.total_bytes())))
                 .child(stat("Objects", objects_line(stats)))
                 .child(stat("File history index", index_line(stats)))
+                .when_some(
+                    self.usage
+                        .clone()
+                        .and_then(|usage| Self::usage_rows(&usage, cx)),
+                    gpui_kit::ParentElement::child,
+                )
+                .when(
+                    self.usage.is_none() && self.usage_cancel.is_some(),
+                    |this| {
+                        this.child(
+                            div()
+                                .pt(px(6.))
+                                .text_xs()
+                                .text_color(c.muted_foreground)
+                                .child("Measuring where the room goes…"),
+                        )
+                    },
+                )
                 .when_some(self.left, |this, left| {
                     this.child(self.left_on_server_row(left, cx))
                 })
