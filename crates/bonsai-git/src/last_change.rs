@@ -4,7 +4,10 @@
 //! One `git log --name-only` walk, newest first, stopping once every file
 //! has been seen: a file's last change is the first commit that names it,
 //! and a folder's is the first that names anything in it. Merges list no
-//! files, so a change made on a merged branch counts, not the merge.
+//! only files that differ from every parent (`--cc`), so a change made on
+//! a merged branch counts, not the merge, while a file the merge itself
+//! added or resolved counts as the merge's. Like `git log` without a path,
+//! this goes by date, not by which side's change a merge kept.
 //! (`git last-modified` does this faster from 2.52, but it is marked
 //! experimental, and Bonsai supports Git from 2.31.)
 
@@ -37,6 +40,8 @@ impl Repository {
     /// a file by its path, a folder by its path and a `/`. Calls `found`
     /// with what's new every so often and at the end, until every path is
     /// found, history ends or `cancel` is cancelled.
+    /// With `since`, an earlier commit `rev` descends from, only commits
+    /// after it are walked: what they change, to lay over its results.
     ///
     /// # Errors
     /// When `git log` fails. An unborn branch finds nothing. Files that
@@ -44,6 +49,7 @@ impl Repository {
     pub fn last_changes(
         &self,
         rev: Option<&str>,
+        since: Option<&str>,
         cancel: &CancelToken,
         mut found: impl FnMut(Vec<(String, Arc<LastChange>)>),
     ) -> Result<()> {
@@ -61,19 +67,24 @@ impl Repository {
         }
         let mut folders: HashSet<String> = HashSet::new();
         let git = self.git();
-        let mut stream = git.stream(
-            &git.command([
-                "log",
-                "--no-show-signature",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                "--format=%x01%H%x1f%ct%x1f%aN%x1f%s",
-                rev,
-                "--",
-            ])
-            .cwd(self.root()),
-        )?;
+        let mut args = vec![
+            "log".to_owned(),
+            "--no-show-signature".to_owned(),
+            // The root commit's files too, whatever log.showRoot says.
+            "--root".to_owned(),
+            "--cc".to_owned(),
+            "--no-renames".to_owned(),
+            "--name-only".to_owned(),
+            "-z".to_owned(),
+            "--format=%x01%H%x1f%ct%x1f%aN%x1f%s".to_owned(),
+            "--end-of-options".to_owned(),
+            rev.to_owned(),
+        ];
+        if let Some(since) = since {
+            args.push(format!("^{since}"));
+        }
+        args.push("--".to_owned());
+        let mut stream = git.stream(&git.command(args).cwd(self.root()))?;
         let mut batch = Vec::new();
         let mut flushed = Instant::now();
         let mut current: Option<Arc<LastChange>> = None;
@@ -134,6 +145,17 @@ impl Repository {
         let oid = output.stdout_lossy().trim().to_owned();
         (output.status.success() && !oid.is_empty()).then_some(oid)
     }
+
+    /// Whether `ancestor` is `descendant` or one of its ancestors.
+    #[must_use]
+    pub fn descends_from(&self, descendant: &str, ancestor: &str) -> bool {
+        let git = self.git();
+        git.run_unchecked(
+            &git.command(["merge-base", "--is-ancestor", ancestor, descendant])
+                .cwd(self.root()),
+        )
+        .is_ok_and(|output| output.status.success())
+    }
 }
 
 fn parse_header(header: &str) -> Option<LastChange> {
@@ -159,7 +181,7 @@ pub fn all_last_changes(
     rev: Option<&str>,
 ) -> Result<HashMap<String, Arc<LastChange>>> {
     let mut all = HashMap::new();
-    repository.last_changes(rev, &CancelToken::new(), |batch| {
+    repository.last_changes(rev, None, &CancelToken::new(), |batch| {
         all.extend(batch);
     })?;
     Ok(all)

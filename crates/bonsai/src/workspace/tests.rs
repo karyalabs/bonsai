@@ -263,6 +263,23 @@ fn files_shows_the_last_change_of_each_file_and_folder(cx: &mut TestAppContext) 
             .clone()
     });
 
+    // A new commit: only it is walked, and the rest stay.
+    std::fs::write(path.join("src/main.rs"), "fn main() { go() }\n").unwrap();
+    git(&["commit", "-qam", "Go"]);
+    let model = workspace.read_with(cx, |w, _| w.active_model().unwrap().clone());
+    model.update(cx, crate::repository::RepositoryModel::refresh);
+    cx.run_until_parked();
+    files.read_with(cx, |files, _| {
+        let summary = |p: &str| {
+            files
+                .last_change(std::path::Path::new(p))
+                .map(|change| change.summary.clone())
+        };
+        assert_eq!(summary("src/main.rs").as_deref(), Some("Go"));
+        assert_eq!(summary("src/").as_deref(), Some("Go"));
+        assert_eq!(summary("README.md").as_deref(), Some("Say hello"));
+    });
+
     // Clicking it shows the commit in History.
     files.update(cx, |_, cx| cx.emit(FilesEvent::ShowCommit(commit)));
     cx.run_until_parked();

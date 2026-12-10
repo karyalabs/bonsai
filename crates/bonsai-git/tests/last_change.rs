@@ -89,10 +89,14 @@ fn finds_the_newest_change_of_each_file_and_folder() {
         "Say hello",
         1_700_300_000,
     );
-    git(
-        root,
-        &["merge", "-q", "--no-ff", "-m", "Merge side", "side"],
-    );
+    git(root, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    // A file the merge itself adds.
+    std::fs::write(root.join("merged.txt"), "merged\n").unwrap();
+    git(root, &["add", "merged.txt"]);
+    git(root, &["commit", "-qm", "Merge side"]);
+    // Must not hide the root commit's files.
+    git(root, &["config", "log.showRoot", "false"]);
+    let merge = git(root, &["rev-parse", "HEAD"]);
     // Only staged: no last change, and the walk still ends.
     std::fs::write(root.join("new.txt"), "new\n").unwrap();
     git(root, &["add", "new.txt"]);
@@ -110,6 +114,22 @@ fn finds_the_newest_change_of_each_file_and_folder() {
     assert_eq!(all.get("src/ui/view.rs").unwrap().author, "Ada");
     assert_eq!(all.get("src/ui/view.rs").unwrap().time, 1_700_100_000);
     assert!(!all.contains_key("new.txt"));
+    assert_eq!(id("merged.txt").as_deref(), Some(merge.as_str()));
+
+    // Only what came after an earlier commit.
+    let after = {
+        let mut after = std::collections::HashMap::new();
+        repo.last_changes(None, Some(&view), &CancelToken::new(), |batch| {
+            after.extend(batch);
+        })
+        .unwrap();
+        after
+    };
+    assert!(after.contains_key("README.md"));
+    assert!(after.contains_key("docs/guide.md"));
+    assert!(!after.contains_key("src/main.rs"));
+    assert!(repo.descends_from(&merge, &view));
+    assert!(!repo.descends_from(&view, &merge));
 
     // At an older commit.
     let then = all_last_changes(&repo, Some(&view)).unwrap();
@@ -122,7 +142,8 @@ fn finds_the_newest_change_of_each_file_and_folder() {
     let cancel = CancelToken::new();
     cancel.cancel();
     let mut any = false;
-    repo.last_changes(None, &cancel, |_| any = true).unwrap();
+    repo.last_changes(None, None, &cancel, |_| any = true)
+        .unwrap();
     assert!(!any);
 }
 

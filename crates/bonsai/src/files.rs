@@ -252,10 +252,12 @@ pub struct FilesView {
     pending_reveal: Option<PathBuf>,
     /// The commit that last changed each file and folder, keyed as the
     /// tree keys them, filled in as `git log` finds them.
-    last_changes: Arc<HashMap<String, Arc<LastChange>>>,
+    /// In chunks as found, so a batch never copies what came before; a
+    /// later chunk wins.
+    last_changes: Vec<Arc<LastChanges>>,
     /// The commit `last_changes` is for, and the walk filling them in.
     last_changes_at: Option<String>,
-    last_changes_cancel: Option<bonsai_git::CancelToken>,
+    last_changes_walk: Option<StopOnDrop>,
     _events: Subscription,
 }
 
@@ -516,9 +518,9 @@ impl FilesView {
             tree_task: None,
             tree_filter: None,
             pending_reveal: None,
-            last_changes: Arc::default(),
+            last_changes: Vec::new(),
             last_changes_at: None,
-            last_changes_cancel: None,
+            last_changes_walk: None,
             _events: events,
         }
     }
@@ -605,53 +607,90 @@ impl FilesView {
 
     /// Finds the commit that last changed each file and folder of
     /// `commit`, unless they are already for it, showing them as found.
+    /// After a commit that descends from the last one, such as a new
+    /// commit or a pull, only the new commits are walked; otherwise the
+    /// old ages stay until the new ones come.
     fn load_last_changes(&mut self, commit: Option<String>, cx: &mut Context<Self>) {
         if commit == self.last_changes_at {
             return;
         }
-        if let Some(cancel) = self.last_changes_cancel.take() {
-            cancel.cancel();
-        }
-        self.last_changes = Arc::default();
-        self.last_changes_at.clone_from(&commit);
+        // Stops the walk for the old commit.
+        self.last_changes_walk = None;
+        let previous = std::mem::replace(&mut self.last_changes_at, commit.clone());
         let Some(commit) = commit else {
+            self.last_changes.clear();
             return;
         };
         let cancel = bonsai_git::CancelToken::new();
-        self.last_changes_cancel = Some(cancel.clone());
+        self.last_changes_walk = Some(StopOnDrop(cancel.clone()));
         let repository = self.model.read(cx).repository().clone();
-        let (sender, mut batches) = futures::channel::mpsc::unbounded();
+        let (sender, mut walk) = futures::channel::mpsc::unbounded();
         cx.background_spawn({
             let cancel = cancel.clone();
             async move {
-                let _ = repository.last_changes(Some(&commit), &cancel, |batch| {
-                    let _ = sender.unbounded_send(batch);
-                });
+                let since = previous.filter(|previous| repository.descends_from(&commit, previous));
+                if since.is_none() {
+                    let _ = sender.unbounded_send(Walk::Anew);
+                }
+                let result =
+                    repository.last_changes(Some(&commit), since.as_deref(), &cancel, |batch| {
+                        let _ = sender.unbounded_send(Walk::Found(batch));
+                    });
+                let _ = sender.unbounded_send(Walk::Done(result.is_ok()));
             }
         })
         .detach();
         cx.spawn(async move |this, cx| {
-            while let Some(batch) = futures::StreamExt::next(&mut batches).await {
+            let mut anew = false;
+            while let Some(step) = futures::StreamExt::next(&mut walk).await {
                 if cancel.is_cancelled() {
                     return;
                 }
-                let updated = this.update(cx, |this, cx| {
-                    Arc::make_mut(&mut this.last_changes).extend(batch);
+                let _ = this.update(cx, |this, cx| {
+                    match step {
+                        Walk::Anew => anew = true,
+                        Walk::Found(batch) => {
+                            if std::mem::take(&mut anew) {
+                                this.last_changes.clear();
+                            }
+                            this.last_changes
+                                .push(Arc::new(batch.into_iter().collect()));
+                        }
+                        Walk::Done(ok) => {
+                            if anew {
+                                this.last_changes.clear();
+                            }
+                            // Tried again at the next load.
+                            if !ok {
+                                this.last_changes_at = None;
+                            }
+                            this.compact_last_changes();
+                            this.last_changes_walk = None;
+                        }
+                    }
                     cx.notify();
                 });
-                if updated.is_err() {
-                    cancel.cancel();
-                    return;
-                }
             }
         })
         .detach();
     }
 
+    /// Merges the chunks into one, once a walk is done.
+    fn compact_last_changes(&mut self) {
+        if self.last_changes.len() <= 1 {
+            return;
+        }
+        let mut all = LastChanges::new();
+        for chunk in self.last_changes.drain(..) {
+            all.extend(Arc::try_unwrap(chunk).unwrap_or_else(|shared| (*shared).clone()));
+        }
+        self.last_changes.push(Arc::new(all));
+    }
+
     /// The commit that last changed `path`, once found.
     #[must_use]
     pub fn last_change(&self, path: &Path) -> Option<&Arc<LastChange>> {
-        self.last_changes.get(path.to_string_lossy().as_ref())
+        last_change_in(&self.last_changes, path.to_string_lossy().as_ref())
     }
 
     /// Rebuilds the tree from the paths and the filter. With 100,000 paths
@@ -1594,8 +1633,7 @@ impl FilesView {
                 } else {
                     file_icon(Path::new(row.id.as_ref()))
                 };
-                let age = last_changes
-                    .get(row.id.as_ref())
+                let age = last_change_in(&last_changes, row.id.as_ref())
                     .map(|change| short_ago(&ago(epoch(change.time))));
                 div()
                     .flex()
@@ -1798,10 +1836,14 @@ impl FilesView {
                 )
                 .child(
                     div()
-                        .flex_none()
+                        .flex_shrink(1.)
+                        .min_w_0()
+                        .max_w(px(200.))
+                        .truncate()
                         .text_color(c.muted_foreground)
-                        .child(format!("{} · {when}", change.author)),
+                        .child(change.author.clone()),
                 )
+                .child(div().flex_none().text_color(c.muted_foreground).child(when))
                 .child(
                     div()
                         .flex_none()
@@ -2329,6 +2371,31 @@ impl FilesView {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+type LastChanges = HashMap<String, Arc<LastChange>>;
+
+/// The last change keyed `key` in `chunks`, the latest chunk winning.
+fn last_change_in<'a>(chunks: &'a [Arc<LastChanges>], key: &str) -> Option<&'a Arc<LastChange>> {
+    chunks.iter().rev().find_map(|chunk| chunk.get(key))
+}
+
+/// What the walk for last changes sends back.
+enum Walk {
+    /// Not a walk over the last results: they go once new ones come.
+    Anew,
+    Found(Vec<(String, Arc<LastChange>)>),
+    /// Whether it worked.
+    Done(bool),
+}
+
+/// Cancels the token when dropped, such as with the view.
+struct StopOnDrop(bonsai_git::CancelToken);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
