@@ -96,8 +96,10 @@ pub struct CloneDialog {
     branch: Entity<SelectState>,
     /// Repositories on this Mac Bonsai knows, to copy objects from.
     known: Vec<PathBuf>,
-    /// One of them that clones the URL, and whether to copy from it.
-    local_copy: Option<PathBuf>,
+    /// One of them that clones the URL, as shown and as Git is given it
+    /// (its Git folder: a linked worktree can't be a reference), and
+    /// whether to copy from it.
+    local_copy: Option<(PathBuf, PathBuf)>,
     reuse_local: bool,
     local_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -179,7 +181,7 @@ impl CloneDialog {
     /// The local repository objects will be copied from, if any.
     #[must_use]
     pub fn local_copy(&self) -> Option<&Path> {
-        self.local_copy.as_deref()
+        self.local_copy.as_ref().map(|(shown, _)| shown.as_path())
     }
 
     /// Looks for a known repository whose remote is the URL being cloned.
@@ -195,7 +197,7 @@ impl CloneDialog {
         // Reading paths touches the disk: off the main thread.
         let task = cx.background_spawn(async move {
             let wanted = remote_key(&url, None)?;
-            known.into_iter().find(|path| {
+            let found = known.into_iter().find(|path| {
                 let Ok(output) = git.run_unchecked(
                     &git.command(["config", "--get-regexp", r"^remote\..*\.url$"])
                         .cwd(path),
@@ -208,7 +210,15 @@ impl CloneDialog {
                             remote_key(remote, Some(path)).as_deref() == Some(wanted.as_str())
                         })
                     })
-            })
+            })?;
+            let common = git
+                .run(
+                    &git.command(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                        .cwd(&found),
+                )
+                .ok()?;
+            let common = PathBuf::from(common.stdout_lossy().trim());
+            Some((found, common))
         });
         self.local_task = Some(cx.spawn(async move |this, cx| {
             let found = task.await;
@@ -453,7 +463,11 @@ impl CloneDialog {
             branch: self.chosen_branch(cx),
             single_branch: self.options.single_branch && self.branch_chosen(cx),
             start_from: self.start_from(cx),
-            reuse_from: self.local_copy.clone().filter(|_| self.reuse_local),
+            reuse_from: self
+                .local_copy
+                .clone()
+                .filter(|_| self.reuse_local)
+                .map(|(_, reference)| reference),
             ..self.options.clone()
         };
         let from_bundle = options.start_from.is_some();
@@ -802,7 +816,7 @@ impl Render for CloneDialog {
                         "All history, with older versions of files downloaded when you open them.",
                         c.muted_foreground,
                     ))
-                    .when_some(self.local_copy.clone(), |column, local| {
+                    .when_some(self.local_copy.clone(), |column, (local, _)| {
                         let name = local.file_name().map_or_else(
                             || local.display().to_string(),
                             |name| name.to_string_lossy().into_owned(),
