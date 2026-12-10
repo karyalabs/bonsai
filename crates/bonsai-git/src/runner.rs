@@ -401,7 +401,11 @@ impl Git {
                     &stdout[..stdout.len().min(RECORDED_STDOUT_LIMIT)],
                 ))
             },
-            stderr: redact(&String::from_utf8_lossy(&stderr)),
+            stderr: if command.private {
+                crate::redact::redact_trace(&String::from_utf8_lossy(&stderr))
+            } else {
+                redact(&String::from_utf8_lossy(&stderr))
+            },
             cancelled,
         };
         if let Some(log) = &self.log {

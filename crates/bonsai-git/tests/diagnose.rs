@@ -35,18 +35,20 @@ fn reports_what_stands_in_the_way() {
 
     let git = Git::locate(None)
         .unwrap()
+        .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .with_env("GIT_CONFIG_NOSYSTEM", "1")
         .with_env("NO_PROXY", "127.0.0.1")
         .with_env("no_proxy", "127.0.0.1");
     let repository = Repository::open(&git, &work).unwrap();
 
-    let report = repository.check_connection("origin").unwrap();
+    let report = repository.check_connection("origin", None).unwrap();
     assert_eq!(report.transport, Transport::Local);
     assert_eq!(report.outcome, Ok(1));
 
-    let report = repository.check_connection("gone").unwrap();
+    let report = repository.check_connection("gone", None).unwrap();
     assert_eq!(report.outcome, Err(ConnectionProblem::NotFound));
 
-    let report = repository.check_connection("web").unwrap();
+    let report = repository.check_connection("web", None).unwrap();
     assert_eq!(report.transport, Transport::Http);
     assert_eq!(report.url, "http://127.0.0.1:9/team/app.git");
     assert_eq!(report.configured.as_deref(), Some("corp:team/app.git"));
@@ -62,5 +64,5 @@ fn reports_what_stands_in_the_way() {
         "{}",
         report.log
     );
-    assert!(report.log.contains("ls-remote"), "{}", report.log);
+    assert!(report.log.contains("== Info"), "{}", report.log);
 }

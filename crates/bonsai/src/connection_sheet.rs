@@ -40,6 +40,16 @@ pub struct ConnectionSheet {
     show_log: bool,
     /// Counts checks, so an older one landing late is dropped.
     generation: u64,
+    /// Stops the running check when another starts or the sheet closes.
+    cancel: Option<bonsai_git::CancelToken>,
+}
+
+impl Drop for ConnectionSheet {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+    }
 }
 
 impl EventEmitter<ConnectionEvent> for ConnectionSheet {}
@@ -50,11 +60,22 @@ impl ConnectionSheet {
         remote: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let remotes: Vec<String> = model
-            .read(cx)
-            .snapshot()
-            .map_or_default(|s| s.remotes.iter().map(|r| r.name.clone()).collect());
+        let snapshot = model.read(cx).snapshot();
+        let remotes: Vec<String> =
+            snapshot.map_or_default(|s| s.remotes.iter().map(|r| r.name.clone()).collect());
+        // The current branch's upstream remote, as Pull would use.
+        let upstream = snapshot
+            .and_then(|s| s.branches.iter().find(|b| b.is_head))
+            .and_then(|b| b.upstream.as_ref())
+            .and_then(|tracking| {
+                remotes
+                    .iter()
+                    .filter(|r| tracking.name.starts_with(&format!("{r}/")))
+                    .max_by_key(|r| r.len())
+                    .cloned()
+            });
         let remote = remote
+            .or(upstream)
             .or_else(|| remotes.iter().find(|r| *r == "origin").cloned())
             .or_else(|| remotes.first().cloned())
             .unwrap_or_default();
@@ -65,6 +86,7 @@ impl ConnectionSheet {
             state: State::Checking,
             show_log: false,
             generation: 0,
+            cancel: None,
         };
         sheet.check(cx);
         sheet
@@ -80,9 +102,15 @@ impl ConnectionSheet {
             return;
         }
         self.state = State::Checking;
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+        let cancel = bonsai_git::CancelToken::new();
+        self.cancel = Some(cancel.clone());
         let repository = self.model.read(cx).repository().clone();
         let remote = self.remote.clone();
-        let task = cx.background_spawn(async move { repository.check_connection(&remote) });
+        let task =
+            cx.background_spawn(async move { repository.check_connection(&remote, Some(cancel)) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -181,19 +209,15 @@ impl ConnectionSheet {
                         format!("Reached {place} in {:.1} s", report.elapsed.as_secs_f32()),
                         match branches {
                             0 => "It answered, and has no branches yet.".to_owned(),
-                            1 => {
-                                "It answered with 1 branch. Fetch and push should work.".to_owned()
-                            }
-                            n => format!(
-                                "It answered with {n} branches. Fetch and push should work."
-                            ),
+                            1 => "It answered with 1 branch, so fetching works.".to_owned(),
+                            n => format!("It answered with {n} branches, so fetching works."),
                         },
                     ),
                     Err(problem) => (
                         LucideIcon::CircleX,
                         c.destructive,
                         problem.title().to_owned(),
-                        problem.advice().to_owned(),
+                        problem.advice(report.transport).to_owned(),
                     ),
                 }
             }
@@ -282,7 +306,7 @@ impl ConnectionSheet {
         {
             rows.push(line(
                 "Proxy and certificates",
-                "Git's defaults: no proxy, the system's certificates".to_owned(),
+                "None. Git doesn't use the Mac's proxy settings.".to_owned(),
                 None,
             ));
         }

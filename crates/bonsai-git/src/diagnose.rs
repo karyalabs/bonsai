@@ -37,7 +37,22 @@ pub enum ConnectionProblem {
 }
 
 impl ConnectionProblem {
+    /// Classifies Git's own messages first: trace lines can hold an
+    /// earlier attempt's failure (IPv6 tried before IPv4) that isn't why
+    /// it gave up.
     fn classify(stderr: &str) -> Self {
+        let own: String = stderr
+            .lines()
+            .filter(|line| !is_trace_line(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        match Self::classify_text(&own) {
+            Self::Other => Self::classify_text(stderr),
+            problem => problem,
+        }
+    }
+
+    fn classify_text(stderr: &str) -> Self {
         let text = stderr.to_ascii_lowercase();
         let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
         if has(&[
@@ -54,6 +69,8 @@ impl ConnectionProblem {
             }
         } else if has(&[
             "received http code 407",
+            "connect tunnel failed",
+            "returned error: 407",
             "proxy connect aborted",
             "could not resolve proxy",
             "proxy authentication required",
@@ -72,7 +89,7 @@ impl ConnectionProblem {
             "schannel: next initializesecuritycontext failed",
         ]) {
             Self::Certificate
-        } else if has(&["timed out", "operation timed out"]) {
+        } else if has(&["timed out", "timeout was reached", "operation too slow"]) {
             Self::TimedOut
         } else {
             match RemoteFailure::classify(stderr) {
@@ -103,32 +120,58 @@ impl ConnectionProblem {
         }
     }
 
-    /// What usually causes it and what to try.
+    /// What usually causes it and what to try, for this way of connecting.
     #[must_use]
-    pub fn advice(self) -> &'static str {
+    pub fn advice(self, transport: Transport) -> &'static str {
+        let ssh = transport == Transport::Ssh;
+        let local = transport == Transport::Local;
         match self {
             Self::Name => {
                 "Check the address for typos. On a company network the server may only resolve on the VPN."
             }
+            Self::Unreachable if ssh => {
+                "A firewall or VPN may block SSH (port 22), or the server is down. Some hosts also take SSH on port 443, or over HTTPS."
+            }
             Self::Unreachable => {
-                "A firewall or VPN may block it, or the server is down. If you're behind a proxy, set http.proxy in Git Settings."
+                "A firewall or VPN may block it, or the server is down. Git doesn't use the Mac's proxy settings: if you need a proxy, set http.proxy in Git Settings."
+            }
+            Self::TimedOut if ssh => {
+                "The network is dropping SSH. Try another network or the VPN, or connect over HTTPS."
             }
             Self::TimedOut => {
-                "The network or a proxy is dropping the connection. Try another network, or set http.proxy in Git Settings if you need a proxy."
+                "The network or a proxy is dropping the connection. Try another network. Git doesn't use the Mac's proxy settings: if you need a proxy, set http.proxy in Git Settings."
             }
             Self::Certificate => {
                 "Usually a company proxy or server uses its own certificate authority. Ask for its certificate file and set http.sslCAInfo to it in Git Settings. Don't turn off http.sslVerify."
             }
             Self::Proxy => {
-                "Check http.proxy (or HTTPS_PROXY): its address, and a user name if the proxy needs one."
+                "Check the proxy's address (http.proxy, or HTTPS_PROXY), whether it's running, and a user name if it needs one."
             }
             Self::Authentication => RemoteFailure::Authentication.message(),
             Self::SshKey => RemoteFailure::SshKey.message(),
             Self::HostKey => RemoteFailure::HostKey.message(),
+            Self::NotFound if local => {
+                "There's no repository at that path. Check that the drive is connected and the folder still exists."
+            }
             Self::NotFound => RemoteFailure::NotFound.message(),
-            Self::Other => "The details below show what Git saw.",
+            Self::Other => "Git's output below shows what it saw.",
         }
     }
+}
+
+/// A line of tracing (curl's or SSH's) rather than Git's own message.
+fn is_trace_line(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("debug1:")
+        || line.starts_with("debug2:")
+        || line.starts_with("== Info")
+        || line.starts_with("=> ")
+        || line.starts_with("<= ")
+        || line.get(..9).is_some_and(|stamp| {
+            stamp.as_bytes()[2] == b':'
+                && stamp.as_bytes()[5] == b':'
+                && stamp.as_bytes()[8] == b'.'
+        })
 }
 
 /// A setting or environment variable that changes how Git connects.
@@ -158,14 +201,20 @@ pub struct ConnectionReport {
     pub log: String,
 }
 
+/// The host of an authority (`user@host:port`), IPv6 literals included.
+fn host_of(authority: &str) -> Option<String> {
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
 fn transport_of(url: &str) -> (Transport, Option<String>) {
     let lower = url.to_ascii_lowercase();
-    let host_after = |rest: &str| {
-        let authority = rest.split('/').next().unwrap_or(rest);
-        let host = authority.rsplit('@').next().unwrap_or(authority);
-        let host = host.split(':').next().unwrap_or(host);
-        (!host.is_empty()).then(|| host.to_owned())
-    };
+    let host_after = |rest: &str| host_of(rest.split('/').next().unwrap_or(rest));
     if let Some(rest) = lower.strip_prefix("https://") {
         (Transport::Https, host_after(rest))
     } else if let Some(rest) = lower.strip_prefix("http://") {
@@ -176,39 +225,45 @@ fn transport_of(url: &str) -> (Transport, Option<String>) {
         .or_else(|| lower.strip_prefix("ssh+git://"))
     {
         (Transport::Ssh, host_after(rest))
-    } else if lower.starts_with("file://") || lower.starts_with('/') || lower.starts_with('.') {
+    } else if let Some(rest) = lower.strip_prefix("git://") {
+        (Transport::Other, host_after(rest))
+    } else if lower.starts_with("file://") {
         (Transport::Local, None)
-    } else if let Some((before, _)) = lower.split_once(':')
-        && !before.contains('/')
-        && before.len() > 1
+    } else if lower.contains("://")
+        || lower.split_once("::").is_some_and(|(helper, _)| {
+            !helper.is_empty()
+                && helper
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '.'))
+        })
     {
-        // scp-like: [user@]host:path
-        (
-            Transport::Ssh,
-            Some(before.rsplit('@').next().unwrap_or(before).to_owned()),
-        )
-    } else {
         (Transport::Other, None)
+    } else if let Some(colon) = scp_colon(&lower) {
+        // scp-like: [user@]host:path
+        (Transport::Ssh, host_of(&lower[..colon]))
+    } else {
+        // Anything else Git reads as a path.
+        (Transport::Local, None)
     }
 }
 
-/// Hides credentials, and drops header lines that carry them.
-fn clean_log(text: &str) -> String {
-    text.lines()
-        .filter(|line| {
-            let lower = line.to_ascii_lowercase();
-            ![
-                "authorization:",
-                "cookie:",
-                "set-cookie:",
-                "proxy-authorization:",
-            ]
-            .iter()
-            .any(|header| lower.contains(header))
-        })
-        .map(crate::redact::redact)
-        .collect::<Vec<_>>()
-        .join("\n")
+/// Where an scp-like address (`[user@]host:path`) splits host from path:
+/// the first colon outside brackets, with no slash before it.
+fn scp_colon(url: &str) -> Option<usize> {
+    let mut in_brackets = false;
+    for (at, c) in url.char_indices() {
+        match c {
+            '[' => in_brackets = true,
+            ']' => in_brackets = false,
+            '/' if !in_brackets => return None,
+            ':' if !in_brackets => {
+                // `C:\…` is a Windows drive, not a host.
+                return (!(cfg!(windows) && at == 1)).then_some(at);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 const HTTP_SETTINGS: &[&str] = &[
@@ -225,12 +280,66 @@ const HTTP_SETTINGS: &[&str] = &[
     "lowspeedtime",
     "postbuffer",
     "followredirects",
+    "curloptresolve",
+    "proxysslcainfo",
+    "sslkey",
+    "emptyauth",
+    "extraheader",
+    "cookiefile",
 ];
+
+/// Settings whose values can hold secrets.
+const HIDDEN_SETTINGS: &[&str] = &["extraheader"];
+
+/// The proxy variables curl reads for `transport`, one per pair (the
+/// lowercase one wins), and `NO_PROXY` when a proxy applies.
+fn proxy_variables(git: &crate::Git, transport: Transport) -> Vec<(String, String)> {
+    let pairs: &[(&str, &str)] = match transport {
+        // curl ignores an uppercase HTTP_PROXY.
+        Transport::Http => &[("http_proxy", "http_proxy"), ("all_proxy", "ALL_PROXY")],
+        _ => &[("https_proxy", "HTTPS_PROXY"), ("all_proxy", "ALL_PROXY")],
+    };
+    let mut found = Vec::new();
+    for (lower, upper) in pairs {
+        if let Some(value) = git.env_var(lower) {
+            found.push(((*lower).to_owned(), value));
+        } else if lower != upper
+            && let Some(value) = git.env_var(upper)
+        {
+            found.push(((*upper).to_owned(), value));
+        }
+    }
+    if !found.is_empty() {
+        for name in ["no_proxy", "NO_PROXY"] {
+            if let Some(value) = git.env_var(name) {
+                found.push((name.to_owned(), value));
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// The host a proxy setting names.
+fn proxy_host(proxy: &str) -> Option<String> {
+    let rest = proxy.split_once("://").map_or(proxy, |(_, rest)| rest);
+    host_of(rest.split('/').next().unwrap_or(rest))
+}
+
+fn is_false(value: &str) -> bool {
+    ["false", "no", "off", "0"]
+        .iter()
+        .any(|word| value.trim().eq_ignore_ascii_case(word))
+}
 
 impl Repository {
     /// Reaches `remote` once (listing its branches) with tracing on, and
     /// reports what happened and the settings that apply.
-    pub fn check_connection(&self, remote: &str) -> Result<ConnectionReport> {
+    pub fn check_connection(
+        &self,
+        remote: &str,
+        cancel: Option<crate::CancelToken>,
+    ) -> Result<ConnectionReport> {
         let git = self.git();
         let url = git
             .run(
@@ -243,17 +352,22 @@ impl Repository {
         if url.is_empty() {
             return Err(Error::Refused(format!("{remote} has no address.")));
         }
+        // The first URL, as ls-remote uses.
         let configured = git
             .run_unchecked(
-                &git.command(["config", "--get", &format!("remote.{remote}.url")])
+                &git.command(["config", "--get-all", &format!("remote.{remote}.url")])
                     .cwd(self.root()),
             )?
             .stdout_lossy()
+            .lines()
+            .next()
+            .unwrap_or_default()
             .trim()
             .to_owned();
         let (transport, host) = transport_of(&url);
 
         let mut settings = Vec::new();
+        let mut proxy = None;
         let mut ssh_command = None;
         match transport {
             Transport::Https | Transport::Http => {
@@ -266,73 +380,87 @@ impl Repository {
                     let (key, value) = line.split_once(' ').unwrap_or((line, "true"));
                     let name = key.strip_prefix("http.").unwrap_or(key);
                     if HTTP_SETTINGS.contains(&name) {
+                        if name == "proxy" {
+                            proxy = Some(value.to_owned());
+                        }
                         settings.push(ConnectionSetting {
-                            risky: name == "sslverify"
-                                && matches!(value, "false" | "no" | "off" | "0"),
+                            risky: name == "sslverify" && is_false(value),
                             name: key.to_owned(),
-                            value: crate::redact::redact(value),
+                            value: if HIDDEN_SETTINGS.contains(&name) {
+                                "(hidden)".to_owned()
+                            } else {
+                                crate::redact::redact(value)
+                            },
                         });
                     }
                 }
-                for variable in [
-                    "HTTPS_PROXY",
-                    "https_proxy",
-                    "HTTP_PROXY",
-                    "http_proxy",
-                    "ALL_PROXY",
-                    "all_proxy",
-                    "NO_PROXY",
-                    "no_proxy",
-                    "GIT_SSL_NO_VERIFY",
-                    "GIT_SSL_CAINFO",
-                ] {
-                    if let Some(value) = git.env_var(variable) {
+                for (name, value) in proxy_variables(git, transport) {
+                    if proxy.is_none() && !name.eq_ignore_ascii_case("no_proxy") {
+                        proxy = Some(value.clone());
+                    }
+                    settings.push(ConnectionSetting {
+                        name,
+                        value: crate::redact::redact(&value),
+                        risky: false,
+                    });
+                }
+                for name in ["GIT_SSL_NO_VERIFY", "GIT_SSL_CAINFO"] {
+                    if let Some(value) = git.env_var(name) {
                         settings.push(ConnectionSetting {
-                            risky: variable == "GIT_SSL_NO_VERIFY",
-                            name: variable.to_owned(),
-                            value: crate::redact::redact(&value),
+                            risky: name == "GIT_SSL_NO_VERIFY",
+                            name: name.to_owned(),
+                            value,
                         });
                     }
                 }
             }
             Transport::Ssh => {
-                if let Some(value) = git.env_var("GIT_SSH_COMMAND") {
+                // Git's order: GIT_SSH_COMMAND, core.sshCommand, GIT_SSH.
+                let configured_command = git
+                    .run_unchecked(
+                        &git.command(["config", "--get", "core.sshCommand"])
+                            .cwd(self.root()),
+                    )?
+                    .stdout_lossy()
+                    .trim()
+                    .to_owned();
+                let (name, command) = if let Some(value) = git.env_var("GIT_SSH_COMMAND") {
+                    ("GIT_SSH_COMMAND", Some(value))
+                } else if !configured_command.is_empty() {
+                    ("core.sshcommand", Some(configured_command))
+                } else if let Some(program) = git.env_var("GIT_SSH") {
+                    // A program, not a command line: quote it for the shell.
+                    (
+                        "GIT_SSH",
+                        Some(format!("'{}'", program.replace('\'', "'\\''"))),
+                    )
+                } else {
+                    ("", None)
+                };
+                if let Some(command) = command {
                     settings.push(ConnectionSetting {
-                        name: "GIT_SSH_COMMAND".into(),
-                        value: value.clone(),
+                        name: name.to_owned(),
+                        value: command.clone(),
                         risky: false,
                     });
-                    ssh_command = Some(value);
-                } else {
-                    let value = git
-                        .run_unchecked(
-                            &git.command(["config", "--get", "core.sshCommand"])
-                                .cwd(self.root()),
-                        )?
-                        .stdout_lossy()
-                        .trim()
-                        .to_owned();
-                    if !value.is_empty() {
-                        settings.push(ConnectionSetting {
-                            name: "core.sshcommand".into(),
-                            value: value.clone(),
-                            risky: false,
-                        });
-                        ssh_command = Some(value);
-                    }
+                    ssh_command = Some(command);
                 }
             }
             Transport::Local | Transport::Other => {}
         }
 
+        // Only curl's and SSH's tracing: GIT_TRACE would also show the
+        // command lines of credential helpers, which can hold secrets.
         let mut command = git
             .command(["ls-remote", "--heads", "--", remote])
             .cwd(self.root())
             .env("LC_ALL", "C")
-            .env("GIT_TRACE", "1")
             .env("GIT_TRACE_REDACT", "1")
             .timeout(Duration::from_secs(30))
             .private();
+        if let Some(cancel) = cancel {
+            command = command.cancel(cancel);
+        }
         match transport {
             Transport::Https | Transport::Http => {
                 command = command
@@ -342,13 +470,26 @@ impl Repository {
             Transport::Ssh => {
                 // SSH says which keys it offered and why it gave up.
                 let ssh = ssh_command.unwrap_or_else(|| "ssh".to_owned());
-                command = command.env("GIT_SSH_COMMAND", format!("{ssh} -v"));
+                command = command.env("GIT_SSH_COMMAND", format!("{ssh} -v -o ConnectTimeout=20"));
             }
             Transport::Local | Transport::Other => {}
         }
+        // Kept as it arrives, so a timeout still shows how far it got.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = seen.clone();
+        command = command.on_stderr(move |line| {
+            if let Ok(mut seen) = sink.lock() {
+                seen.push_str(line);
+                seen.push('\n');
+            }
+        });
         let started = Instant::now();
         let output = git.run_unchecked(&command);
         let elapsed = started.elapsed();
+        let so_far = || {
+            seen.lock()
+                .map_or_else(|_| String::new(), |seen| seen.clone())
+        };
         let (outcome, log) = match output {
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -358,8 +499,37 @@ impl Repository {
                     (Err(ConnectionProblem::classify(&stderr)), stderr)
                 }
             }
-            Err(Error::TimedOut(_)) => (Err(ConnectionProblem::TimedOut), String::new()),
+            Err(Error::TimedOut(_)) => {
+                let log = so_far();
+                // Waiting on a sign-in, not on the server.
+                let problem = if log.contains(" 401") || log.contains("credential-") {
+                    ConnectionProblem::Authentication
+                } else {
+                    ConnectionProblem::TimedOut
+                };
+                (Err(problem), log)
+            }
             Err(error) => return Err(error),
+        };
+        // Couldn't reach the proxy itself.
+        let outcome = match (outcome, &proxy) {
+            (
+                Err(
+                    ConnectionProblem::Unreachable
+                    | ConnectionProblem::TimedOut
+                    | ConnectionProblem::Name,
+                ),
+                Some(proxy),
+            ) if proxy_host(proxy).is_some_and(|host| {
+                let log = log.to_ascii_lowercase();
+                log.contains(&format!("failed to connect to {host}"))
+                    || log.contains(&format!("could not resolve host: {host}"))
+                    || log.contains(&format!("could not resolve proxy: {host}"))
+            }) =>
+            {
+                Err(ConnectionProblem::Proxy)
+            }
+            (outcome, _) => outcome,
         };
         Ok(ConnectionReport {
             remote: remote.to_owned(),
@@ -371,7 +541,7 @@ impl Repository {
             settings,
             outcome,
             elapsed,
-            log: clean_log(&log),
+            log: crate::redact::redact_trace(&log),
         })
     }
 }
@@ -395,7 +565,20 @@ mod tests {
             (Transport::Ssh, Some("host".into()))
         );
         assert_eq!(transport_of("/srv/repos/x.git"), (Transport::Local, None));
-        assert_eq!(transport_of("C:/repos/x"), (Transport::Other, None));
+        assert_eq!(transport_of("~/repos/x"), (Transport::Local, None));
+        assert_eq!(
+            transport_of("git://host/x"),
+            (Transport::Other, Some("host".into()))
+        );
+        assert_eq!(transport_of("ext::ssh x"), (Transport::Other, None));
+        assert_eq!(
+            transport_of("https://[::1]:8080/x"),
+            (Transport::Https, Some("::1".into()))
+        );
+        assert_eq!(
+            transport_of("git@[2001:db8::1]:repo"),
+            (Transport::Ssh, Some("2001:db8::1".into()))
+        );
     }
 
     #[test]
@@ -441,9 +624,16 @@ mod tests {
     }
 
     #[test]
-    fn drops_credential_headers() {
-        let log =
-            "=> Send header: Authorization: Basic abc\n=> Send header: Host: x\nhttps://me:tok@x/y";
-        assert_eq!(clean_log(log), "=> Send header: Host: x\nhttps://***@x/y");
+    fn prefers_gits_own_message_to_earlier_attempts() {
+        let stderr = "debug1: connect to address ::1 port 22: Connection timed out\ngit@x: Permission denied (publickey).";
+        assert_eq!(
+            ConnectionProblem::classify(stderr),
+            ConnectionProblem::SshKey
+        );
+        let curl = "12:00:01.000000 http.c:700 == Info: connect to 10.0.0.1 port 443 failed: Connection timed out\nfatal: Authentication failed for 'https://x/'";
+        assert_eq!(
+            ConnectionProblem::classify(curl),
+            ConnectionProblem::Authentication
+        );
     }
 }

@@ -4898,6 +4898,9 @@ impl Workspace {
                 "SSL certificate problem",
                 "Could not resolve proxy",
                 "Received HTTP code 407",
+                "CONNECT tunnel failed",
+                "Proxy CONNECT aborted",
+                "returned error: 407",
                 "server certificate verification failed",
             ]
             .iter()
