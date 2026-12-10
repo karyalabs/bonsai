@@ -41,6 +41,13 @@ impl TagSignature {
     /// ssh-keygen's messages. `succeeded` is its exit status.
     #[must_use]
     pub fn classify(output: &str, succeeded: bool) -> Self {
+        Self::classify_for(output, succeeded, "tag")
+    }
+
+    /// Like [`Self::classify`], for `git verify-commit --raw` or
+    /// `verify-tag` output: `object` is `commit` or `tag`, for the words.
+    #[must_use]
+    pub fn classify_for(output: &str, succeeded: bool, object: &str) -> Self {
         let has = |needle: &str| output.contains(needle);
         let gpg_word = |status: &str| {
             output.lines().find_map(|line| {
@@ -54,15 +61,17 @@ impl TagSignature {
             (
                 SignatureStatus::Unsigned,
                 None,
-                "This tag isn't signed, so nothing says who made it beyond the name it records."
-                    .to_owned(),
+                format!(
+                    "This {object} isn't signed, so nothing says who made it beyond the name it records."
+                ),
             )
         } else if has("[GNUPG:] BADSIG") || has("incorrect signature") {
             (
                 SignatureStatus::Bad,
                 gpg_word("BADSIG"),
-                "The signature doesn't match the tag: the tag changed after it was signed, or the signature is forged. Don't trust it."
-                    .to_owned(),
+                format!(
+                    "The signature doesn't match the {object}: the {object} changed after it was signed, or the signature is forged. Don't trust it."
+                ),
             )
         } else if has("Unable to open allowed keys file") {
             (
@@ -75,8 +84,9 @@ impl TagSignature {
             (
                 SignatureStatus::GoodUntrusted,
                 ssh_signer(output),
-                "The signature is intact, but the allowed signers list says its key was no longer valid when the tag was made."
-                    .to_owned(),
+                format!(
+                    "The signature is intact, but the allowed signers list says its key was no longer valid when the {object} was made."
+                ),
             )
         } else if let Some(who) = ssh_signer(output).filter(|_| succeeded) {
             (
@@ -95,15 +105,17 @@ impl TagSignature {
             (
                 SignatureStatus::Unknown,
                 None,
-                "This tag has an SSH signature, but Git has no allowed signers list to check it against. Add a key in Settings, SSH Keys, or set gpg.ssh.allowedSignersFile."
-                    .to_owned(),
+                format!(
+                    "This {object} has an SSH signature, but Git has no allowed signers list to check it against. Add a key in Settings, SSH Keys, or set gpg.ssh.allowedSignersFile."
+                ),
             )
         } else if has("[GNUPG:] NO_PUBKEY") || gpg_error(output) == Some("9") {
             (
                 SignatureStatus::Unknown,
                 None,
-                "This tag has a GPG signature from a key that isn't in your keyring, so it can't be checked. Import the signer's public key, then check again."
-                    .to_owned(),
+                format!(
+                    "This {object} has a GPG signature from a key that isn't in your keyring, so it can't be checked. Import the signer's public key, then check again."
+                ),
             )
         } else if has("[GNUPG:] ERRSIG") {
             (
@@ -200,6 +212,17 @@ fn principal_fits(principals: &str, email: &str) -> bool {
         // A negated pattern only narrows a list; it never vouches.
         !p.starts_with('!') && fits(p.as_bytes(), email.as_bytes())
     })
+}
+
+/// What Check Signature shows about a commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitSignatureCheck {
+    pub signature: TagSignature,
+    /// The committer, `Name <email>`: who the signature should be from.
+    pub committer: String,
+    /// Things worth a second look, such as a key trusted for someone other
+    /// than the committer.
+    pub notes: Vec<String>,
 }
 
 /// The principal in ssh-keygen's `Good "git" signature for <who> with …`.
@@ -318,6 +341,64 @@ impl Repository {
             message,
             signature,
             commit,
+            notes,
+        })
+    }
+
+    /// Checks commit `oid`'s signature with `git verify-commit`, which runs
+    /// GPG or ssh-keygen: one commit at a time, on request.
+    ///
+    /// # Errors
+    /// When the commit can't be read.
+    pub fn check_commit_signature(&self, oid: &str) -> Result<CommitSignatureCheck> {
+        let committer = self.git().run(
+            &self
+                .git()
+                .command(["show", "-s", "--format=%cN%x00%cE", oid, "--"])
+                .cwd(self.root()),
+        )?;
+        let committer = committer.stdout_lossy();
+        let mut fields = committer.trim_end().splitn(2, '\0');
+        let name = fields.next().unwrap_or_default().to_owned();
+        let email = fields.next().unwrap_or_default().to_owned();
+        let committer = if email.is_empty() {
+            name
+        } else {
+            format!("{name} <{email}>")
+        };
+        // `verify-commit` says nothing at all about an unsigned commit, and
+        // `%G?` says N for an SSH signature it can't check: read the header.
+        let signed = self.has_signature_header(&crate::Oid::new(oid))?;
+        if !signed {
+            return Ok(CommitSignatureCheck {
+                signature: TagSignature::classify_for("no signature found", false, "commit"),
+                committer,
+                notes: Vec::new(),
+            });
+        }
+        let verify = self.git().run_unchecked(
+            &self
+                .git()
+                .command(["verify-commit", "--raw", oid])
+                .env("LC_ALL", "C")
+                .env("LANGUAGE", "C")
+                .cwd(self.root()),
+        )?;
+        let printed = format!("{}\n{}", verify.record.stderr, verify.record.stdout);
+        let signature = TagSignature::classify_for(&printed, verify.status.success(), "commit");
+        let mut notes = Vec::new();
+        if signature.status == SignatureStatus::Good
+            && ssh_signer(&printed).is_some()
+            && let Some(signer) = &signature.signer
+            && !principal_fits(signer, &email)
+        {
+            notes.push(format!(
+                "The key is trusted for {signer}, but the commit says it's from {email}."
+            ));
+        }
+        Ok(CommitSignatureCheck {
+            signature,
+            committer,
             notes,
         })
     }

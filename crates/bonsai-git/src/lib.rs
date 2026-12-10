@@ -185,7 +185,7 @@ pub use sync::{
     Progress, PullMode, PushRequest, RemoteTag, RewrittenBranch, SUBMODULE_PUSH_REFUSED,
     SyncFailure, TagSync,
 };
-pub use tag_check::{TagCheck, TagSignature};
+pub use tag_check::{CommitSignatureCheck, TagCheck, TagSignature};
 pub use undo::{FileBackup, HeadRef, RefState, Undo, UndoReset, UndoStep, plan_undo};
 pub use version::GitVersion;
 pub use word_diff::{WordFile, WordHunk, WordKind, WordLine, parse_word_diff};
