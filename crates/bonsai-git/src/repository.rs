@@ -23,9 +23,15 @@ impl Repository {
                 "--git-dir",
                 "--is-bare-repository",
             ])
-            .cwd(path),
+            .cwd(path)
+            .env("LC_ALL", "C"),
         )?;
         if !output.status.success() {
+            if let Some(folder) =
+                crate::recovery::dubious_ownership(&String::from_utf8_lossy(&output.stderr))
+            {
+                return Err(Error::DubiousOwnership(folder));
+            }
             return Err(Error::NotARepository(path.to_path_buf()));
         }
         let stdout = output.stdout_lossy();
@@ -96,6 +102,17 @@ impl Repository {
     #[must_use]
     pub fn git_dir(&self) -> &Path {
         &self.git_dir
+    }
+
+    /// The Git folder shared by all of this repository's worktrees: for a
+    /// linked worktree the one its `commondir` file names, as Git reads it.
+    #[must_use]
+    pub fn common_dir(&self) -> PathBuf {
+        std::fs::read_to_string(self.git_dir.join("commondir"))
+            .ok()
+            .map(|text| text.trim_end_matches(['\n', '\r']).to_owned())
+            .filter(|text| !text.is_empty())
+            .map_or_else(|| self.git_dir.clone(), |dir| self.git_dir.join(dir))
     }
 
     /// The work tree root; `None` for a bare repository.

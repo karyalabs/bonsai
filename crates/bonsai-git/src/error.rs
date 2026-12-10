@@ -25,6 +25,12 @@ pub enum Error {
     TimedOut(std::time::Duration),
     #[error("{} is not a Git repository.", .0.display())]
     NotARepository(PathBuf),
+    /// Git refuses to work in a repository another account owns.
+    #[error(
+        "This repository belongs to another user account\nGit won't open {} until you trust it. Trust it only if you trust everyone who can change that folder: a repository can run commands on your Mac.",
+        .0.display()
+    )]
+    DubiousOwnership(PathBuf),
     #[error("Bonsai could not update {}: {source}", .path.display())]
     Io {
         path: PathBuf,

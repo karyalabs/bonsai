@@ -299,6 +299,9 @@ pub struct Workspace {
     /// A message that came from a failed operation, whose command the
     /// activity log has; the banner offers Show Details while it shows.
     message_details: Option<SharedString>,
+    /// The message for the folder Git last refused to open because another
+    /// account owns it, that folder, and the path that was being opened.
+    untrusted: Option<(SharedString, PathBuf, PathBuf)>,
     /// The message last shown as a toast, so each one is shown once.
     toasted: Option<SharedString>,
     toasts: Entity<ToastState>,
@@ -427,6 +430,7 @@ impl Workspace {
             welcome: false,
             message: None,
             message_details: None,
+            untrusted: None,
             toasted: None,
             toasts: cx.new(|cx| {
                 let mut toasts = ToastState::new(cx);
@@ -497,8 +501,16 @@ impl Workspace {
         };
         this.connect_global_inbox(window, cx);
         for path in &session.tabs {
-            // A repository that moved or was deleted is dropped quietly.
-            let _ = this.open_path(path, false, cx);
+            // A repository that moved or was deleted is dropped quietly; one
+            // Git now refuses as another account's says so.
+            if let Err(error) = this.open_path(path, false, cx)
+                && this
+                    .untrusted
+                    .as_ref()
+                    .is_some_and(|(message, ..)| *message == error)
+            {
+                this.message = Some(error);
+            }
         }
         this.active = session.active_tab.min(this.tabs.len().saturating_sub(1));
         if watch {
@@ -556,8 +568,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<(), SharedString> {
         let git = self.git.clone()?;
-        let repository = Repository::discover(&git, path)
-            .map_err(|error| SharedString::from(error.to_string()))?;
+        let repository = Repository::discover(&git, path).map_err(|error| {
+            let message = SharedString::from(error.to_string());
+            if let bonsai_git::Error::DubiousOwnership(folder) = &error {
+                self.untrusted = Some((message.clone(), folder.clone(), path.to_path_buf()));
+            }
+            message
+        })?;
         let root = canonical(repository.root());
         if let Some(index) = self
             .tabs
@@ -4507,6 +4524,142 @@ impl Workspace {
         }
     }
 
+    /// Trusts a folder another account owns, then opens it.
+    fn trust_and_open(&mut self, folder: &Path, path: &Path, cx: &mut Context<Self>) {
+        // Trusting a folder lets its settings and hooks run commands, so this
+        // only ever follows the person's click.
+        self.untrusted = None;
+        let result = self
+            .git
+            .clone()
+            .and_then(|git| {
+                bonsai_git::trust_folder(&git, folder).map_err(|e| e.to_string().into())
+            })
+            .and_then(|()| self.open_path(path, true, cx));
+        self.message = result.err();
+        cx.notify();
+    }
+
+    /// The Git folders of the open repositories, where lock files may be
+    /// removed: each one's own, and for a linked worktree the shared one.
+    fn git_dirs(&self, cx: &gpui_kit::App) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        for tab in &self.tabs {
+            let repository = tab.model.read(cx).repository();
+            dirs.push(repository.git_dir().to_path_buf());
+            dirs.push(repository.common_dir());
+        }
+        dirs
+    }
+
+    /// The open repository a lock file belongs to.
+    fn lock_owner(&self, lock: &Path, cx: &gpui_kit::App) -> Option<Entity<RepositoryModel>> {
+        self.tabs.iter().map(|tab| tab.model.clone()).find(|model| {
+            let repository = model.read(cx).repository();
+            lock.starts_with(repository.git_dir()) || lock.starts_with(repository.common_dir())
+        })
+    }
+
+    /// Removes a lock file a stopped Git left (checking first that nothing
+    /// is using it), then reads that repository again. `anyway` goes ahead
+    /// although Bonsai couldn't rule out a Git working there.
+    fn remove_lock(&mut self, lock: PathBuf, anyway: bool, cx: &mut Context<Self>) {
+        let Some(owner) = self.lock_owner(&lock, cx) else {
+            self.message = Some("That repository isn't open any more.".into());
+            cx.notify();
+            return;
+        };
+        // Bonsai's own Git may hold it: let that finish first.
+        if let Some(running) = owner.read(cx).running() {
+            self.message = Some(
+                format!("Bonsai is still working in this repository ({running}). Try again when it's done.")
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let repository = owner.read(cx).repository();
+        let dirs = self.git_dirs(cx);
+        let mut folders = vec![repository.git_dir().to_path_buf(), repository.common_dir()];
+        folders.extend(repository.work_dir().map(Path::to_path_buf));
+        let removing = lock.clone();
+        let task = cx.background_spawn(async move {
+            let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+            let folders: Vec<&Path> = folders.iter().map(PathBuf::as_path).collect();
+            bonsai_git::remove_stale_lock(&removing, &dirs, &folders, anyway)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.lock_removed(lock, owner, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn lock_removed(
+        &mut self,
+        lock: PathBuf,
+        owner: Entity<RepositoryModel>,
+        result: bonsai_git::Result<bonsai_git::LockCheck>,
+        cx: &mut Context<Self>,
+    ) {
+        let name = lock
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        match result {
+            Ok(bonsai_git::LockCheck::Free) => {
+                let shown = lock.display().to_string();
+                if self.message.as_ref().is_some_and(|m| m.contains(&shown)) {
+                    self.message = None;
+                }
+                self.toasts.update(cx, |toasts, cx| {
+                    toasts.dismiss(&SharedString::from("workspace.lock"), cx);
+                    toasts.push(
+                        "workspace.done",
+                        Notice::new(format!("Removed {name}"))
+                            .description("Try again.")
+                            .timeout(std::time::Duration::from_secs(8)),
+                        cx,
+                    );
+                });
+                owner.update(cx, RepositoryModel::refresh);
+            }
+            Ok(check) => {
+                let description = if check == bonsai_git::LockCheck::GitRunning {
+                    format!(
+                        "Git is working in this repository, maybe a commit waiting for its editor. Remove {name} only if you know nothing there is busy."
+                    )
+                } else {
+                    format!(
+                        "Bonsai couldn't check whether anything is using {name}. Remove it only if no commit, editor or other Git app is busy in this repository."
+                    )
+                };
+                let this = cx.entity().downgrade();
+                self.toasts.update(cx, |toasts, cx| {
+                    toasts.push(
+                        "workspace.lock",
+                        Notice::new(if check == bonsai_git::LockCheck::GitRunning {
+                            "Git is running in this repository"
+                        } else {
+                            "Is anything using the lock file?"
+                        })
+                        .description(description)
+                        .persistent()
+                        .cancel("Keep It")
+                        .action("Remove Anyway", move |_, cx| {
+                            let lock = lock.clone();
+                            let _ = this.update(cx, |this, cx| this.remove_lock(lock, true, cx));
+                        }),
+                        cx,
+                    );
+                });
+            }
+            Err(error) => self.message = Some(error.to_string().into()),
+        }
+        cx.notify();
+    }
+
     /// Shows the current message, once, as a toast that stays until it is
     /// dismissed; dismissing it clears the message.
     fn show_message_toast(&mut self, cx: &mut Context<Self>) {
@@ -4626,6 +4779,37 @@ impl Workspace {
             let refs = refs.downgrade();
             notice = notice.action("Merge Anyway", move |_, cx| {
                 let _ = refs.update(cx, RefsPanel::merge_anyway);
+            });
+        } else if let Some((_, folder, path)) = self
+            .untrusted
+            .clone()
+            .filter(|(untrusted, ..)| *untrusted == message)
+        {
+            let this = this.clone();
+            notice = notice.action("Trust and Open", move |_, cx| {
+                let _ = this.update(cx, |this, cx| this.trust_and_open(&folder, &path, cx));
+            });
+        } else if let Some(lock) = {
+            let dirs = self.git_dirs(cx);
+            let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+            bonsai_git::lock_file_in(&message, &dirs)
+        } {
+            let age = bonsai_git::lock_age(&lock)
+                .and_then(|age| std::time::SystemTime::now().checked_sub(age))
+                .map_or_else(String::new, |at| {
+                    format!(" It was made {}.", crate::activity_panel::ago(at))
+                });
+            notice = Notice::new("A lock file is in the way")
+                .description(format!(
+                    "Git makes {} while it works. This one may be left over from a Git that crashed.{age} If no commit, editor or other Git app is busy in this repository, remove it and try again.",
+                    lock.display()
+                ))
+                .persistent()
+                .cancel("Dismiss");
+            let this = this.clone();
+            notice = notice.action("Remove Lock File", move |_, cx| {
+                let lock = lock.clone();
+                let _ = this.update(cx, |this, cx| this.remove_lock(lock, false, cx));
             });
         } else if self.message_details.as_ref() == Some(&message) {
             let this = this.clone();
