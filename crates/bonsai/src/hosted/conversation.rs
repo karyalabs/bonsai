@@ -123,7 +123,8 @@ impl HostedView {
         let stamp = self.stamp(item);
         // The wait after a read that failed ended while another item
         // showed: read now.
-        if self.conversation_retries.take_due(number) {
+        let now = cx.background_executor().now();
+        if self.conversation_retries.take_due(number, now) {
             self.invalidate(number, fresh::Part::Conversation);
         }
         if self.conversations.contains_key(&number)

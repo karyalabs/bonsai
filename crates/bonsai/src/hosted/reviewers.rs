@@ -126,7 +126,8 @@ impl HostedView {
         let number = item.number;
         // The wait after a read that failed ended while another pull
         // request showed: read now.
-        let due = self.reviewer_retries.take_due(number);
+        let now = cx.background_executor().now();
+        let due = self.reviewer_retries.take_due(number, now);
         if self.reviewer_states.contains_key(&number) && !due {
             return;
         }

@@ -184,3 +184,132 @@ fn reviews_that_failed_to_load_are_read_again(cx: &mut TestAppContext, kind: Pro
     assert_eq!(reads(cx, &fake, kind, path), 0);
 }
 on_each_host!(reviews_that_failed_to_load_are_read_again);
+
+/// A host that goes on refusing (500 every time) is asked again later
+/// and later, up to every five minutes; and no longer once the window
+/// has been behind others for half an hour, as the checks stop being
+/// read then. Before, it was asked every five minutes for as long as
+/// Bonsai was left open. The read is made as the window comes back.
+fn a_part_that_keeps_failing_isnt_read_once_long_behind(
+    cx: &mut TestAppContext,
+    kind: ProviderKind,
+) {
+    let path = conversation_path(kind);
+    let fake = Fake::new(kind);
+    fake.host.fail(path, 100_000, 500, &[]);
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    // In front: asked again after 40 s, 80 s, 160 s, then every five
+    // minutes, for as long as it fails.
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    fake.host.take();
+    let mut asked = Vec::new();
+    for _ in 0..12 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(100));
+        asked.push(reads(cx, &fake, kind, path));
+    }
+    // 20 minutes: at 40 s, 2 min, 4 min 40 s, 9 min 40 s, 14 min 40 s
+    // and 19 min 40 s.
+    assert_eq!(asked.iter().sum::<usize>(), 6, "{kind:?}: {asked:?}");
+    // Behind other windows: still asked for half an hour.
+    cx.deactivate_window();
+    settle(cx);
+    let mut behind = 0;
+    for _ in 0..6 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(290));
+        behind += reads(cx, &fake, kind, path);
+    }
+    assert!(behind >= 4, "{kind:?}: asked {behind} times while behind");
+    // Past half an hour behind, not at all.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(600));
+    reads(cx, &fake, kind, path);
+    let mut long_behind = 0;
+    for _ in 0..12 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(600));
+        long_behind += reads(cx, &fake, kind, path);
+    }
+    assert_eq!(long_behind, 0, "{kind:?}: asked while long behind");
+    // Back in front, with the host mended: read at once.
+    fake.host.recover();
+    fake.host.take();
+    cx.update(|window, _| window.activate_window());
+    assert_eq!(reads(cx, &fake, kind, path), 1, "{kind:?}: back in front");
+    assert_eq!(comments(&view, cx), Some(1), "{kind:?}");
+}
+on_each_host!(a_part_that_keeps_failing_isnt_read_once_long_behind);
+
+/// Reviews a sign-in is refused for aren't asked for again by
+/// themselves: asking again can't help until it is mended.
+fn reviews_refused_for_the_sign_in_are_not_read_again(cx: &mut TestAppContext, kind: ProviderKind) {
+    // Bitbucket's and Azure DevOps's reviews come with the pull request
+    // itself, which other parts ask for too.
+    if matches!(kind, ProviderKind::Bitbucket | ProviderKind::AzureDevOps) {
+        return;
+    }
+    let path = reviews_path(kind);
+    let fake = Fake::new(kind);
+    // The sign-in is refused for the reviews as the pull request opens.
+    fake.host.fail(path, 100_000, 401, &[]);
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    let first = reads(cx, &fake, kind, path);
+    assert!(first >= 1, "{kind:?}: the reviews are asked for");
+    assert_eq!(
+        view.read_with(cx, |view, _| view.reviewer_states(1).cloned()),
+        Some(ReviewerStates::Loaded(None)),
+        "{kind:?}"
+    );
+    // No timer waits to ask again, and nothing does.
+    assert_eq!(
+        view.read_with(cx, |view, _| view.part_retries_waiting()),
+        0,
+        "{kind:?}"
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3_600));
+    assert_eq!(reads(cx, &fake, kind, path), 0, "{kind:?}");
+}
+on_each_host!(reviews_refused_for_the_sign_in_are_not_read_again);
+
+/// Another repository or account ends the waits to read the old one's
+/// parts again.
+#[gpui_kit::test]
+fn another_account_cancels_the_reads_waiting_to_be_made_again(cx: &mut TestAppContext) {
+    use crate::accounts::{Accounts, accounts_path};
+
+    let kind = ProviderKind::GitHub;
+    let path = conversation_path(kind);
+    let fake = Fake::new(kind);
+    fake.host.fail(path, 100_000, 502, &[]);
+    let mut kept = None;
+    let (workspace, cx, dir) = super::open_requests::open_repository_as(
+        cx,
+        super::hosts::remote(kind),
+        |root, store| {
+            super::hosts::sign_in(kind, root, store);
+            kept = Some(store.clone());
+        },
+        &fake.host,
+    );
+    cx.dispatch_action(crate::commands::ShowPullRequests);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.hosted_view()).unwrap();
+    // The conversation failed, and waits to be read again.
+    assert!(view.read_with(cx, |view, _| view.part_retries_waiting()) >= 1);
+    // Signed out: the repository is no longer this account's to read.
+    let root = dir.path().canonicalize().unwrap();
+    let mut accounts = Accounts::load(accounts_path(&root), kept.unwrap());
+    let key = accounts.list()[0].key();
+    accounts.remove(&key).unwrap();
+    view.update(cx, HostedView::activate);
+    settle(cx);
+    assert_eq!(view.read_with(cx, |view, _| view.part_retries_waiting()), 0);
+    assert_eq!(stale(&view, cx), None);
+    fake.host.take();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3_600));
+    assert_eq!(reads(cx, &fake, kind, path), 0);
+}

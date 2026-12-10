@@ -342,6 +342,14 @@ impl HostedView {
         if self.list_watch.set_in_front(in_front) && self.shown && !self.loading {
             self.read_unread_list(cx);
         }
+        // And a conversation, or where the reviews stand, that couldn't
+        // be read: read as the item draws.
+        let now = cx.background_executor().now();
+        let conversation = self.conversation_retries.set_in_front(in_front, now);
+        let reviews = self.reviewer_retries.set_in_front(in_front, now);
+        if conversation || reviews {
+            cx.notify();
+        }
     }
 
     /// Whether the selected pull request's host can start failed checks
