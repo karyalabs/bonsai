@@ -1364,9 +1364,18 @@ impl AccountsSheet {
                 None => ("Not checked".to_owned(), c.muted_foreground),
                 Some(None) => ("Connecting…".to_owned(), c.muted_foreground),
                 Some(Some(Ok(greeting))) => (greeting.to_string(), c.success),
-                Some(Some(Err(error @ ssh_keys::ConnectionError::UnknownHost(_)))) => {
-                    (error.to_string(), c.warning)
-                }
+                Some(Some(Err(ssh_keys::ConnectionError::UnknownHost(keys)))) => (
+                    keys.first().map_or_else(
+                        || "SSH doesn't know this host yet.".to_owned(),
+                        |key| {
+                            format!(
+                                "New host. Compare its {} fingerprint with the one the host publishes before trusting it.",
+                                key.kind
+                            )
+                        },
+                    ),
+                    c.warning,
+                ),
                 Some(Some(Err(error))) => (error.to_string(), c.destructive),
             };
             let probe = host.clone();
@@ -1376,22 +1385,32 @@ impl AccountsSheet {
                 Some(Some(Err(ssh_keys::ConnectionError::UnknownHost(keys)))) if !keys.is_empty()
             );
             let published = ssh_keys::published_fingerprints(&host).filter(|_| new_host);
-            checks = checks.child(
+            let fingerprint = match self.connections.get(&host) {
+                Some(Some(Err(ssh_keys::ConnectionError::UnknownHost(keys)))) => {
+                    keys.first().map(|key| key.fingerprint.clone())
+                }
+                _ => None,
+            };
+            let test_button = Button::new(("accounts.key.test", h))
+                .variant(ButtonVariant::Outline)
+                .size(ButtonSize::Sm)
+                .label(if new_host { "Test Again" } else { "Test" })
+                .disabled(matches!(self.connections.get(&host), Some(None)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.test_connection(probe.clone(), cx);
+                }));
+            let trust_row = fingerprint.map(|fingerprint| {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .px(px(12.))
-                    .py(px(10.))
-                    .when(h > 0, |row| row.border_t_1().border_color(c.border))
+                    .gap(px(8.))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_sm().child(format!("git@{host}")))
-                            .child(div().text_xs().text_color(color).child(text)),
+                            .text_xs()
+                            .font_family(theme.fonts.mono.clone())
+                            .child(fingerprint),
                     )
                     .when_some(published, |row, page| {
                         row.child(
@@ -1402,29 +1421,41 @@ impl AccountsSheet {
                                 .on_click(move |_, _, cx| cx.open_url(page)),
                         )
                     })
-                    .when(new_host, |row| {
-                        row.child(
-                            Button::new(("accounts.key.trust", h))
-                                .variant(ButtonVariant::Outline)
-                                .size(ButtonSize::Sm)
-                                .label("Trust Host")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.trust_host(trust.clone(), cx);
-                                })),
-                        )
-                    })
-                    .when(!new_host, |row| {
-                        row.child(
-                            Button::new(("accounts.key.test", h))
-                                .variant(ButtonVariant::Outline)
-                                .size(ButtonSize::Sm)
-                                .label("Test")
-                                .disabled(matches!(self.connections.get(&host), Some(None)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.test_connection(probe.clone(), cx);
-                                })),
-                        )
-                    }),
+                    .child(
+                        Button::new(("accounts.key.trust", h))
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .label("Trust Host")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.trust_host(trust.clone(), cx);
+                            })),
+                    )
+            });
+            checks = checks.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .when(h > 0, |row| row.border_t_1().border_color(c.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().text_sm().child(format!("git@{host}")))
+                                    .child(div().text_xs().text_color(color).child(text)),
+                            )
+                            .child(test_button),
+                    )
+                    .children(trust_row),
             );
         }
         let section = |title: &'static str, icon: LucideIcon| {

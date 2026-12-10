@@ -185,23 +185,105 @@ pub fn scanned_keys(text: &str) -> Vec<HostKey> {
     keys
 }
 
-/// The first file SSH keeps trusted hosts in, from `ssh -G` output:
-/// `None` when it names none, `Err` when the path has `%` tokens SSH
-/// didn't expand.
+/// What `ssh -G` says about a host's keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostKeySettings {
+    /// The first file SSH keeps trusted hosts in: `None` when it names
+    /// none, `Err` when Bonsai can't tell where it is.
+    pub known_hosts: Option<Result<PathBuf, ()>>,
+    /// The name SSH looks the host up by: its `HostKeyAlias`, or the real
+    /// host name, with the port when it isn't 22.
+    pub lookup: Option<String>,
+}
+
+/// Reads `ssh -G` output. `home` is the home folder SSH expands `~` to.
+/// Paths come unquoted and space-separated, so a path with a space can
+/// only be read when it is the usual `~/.ssh/known_hosts`.
 #[must_use]
-pub fn known_hosts_setting(ssh_g: &str) -> Option<Result<PathBuf, ()>> {
-    let value = ssh_g
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("userknownhostsfile "))?;
-    let path = value
-        .split_whitespace()
-        .next()
-        .filter(|path| *path != "/dev/null" && *path != "none")?;
-    Some(if path.contains('%') {
-        Err(())
-    } else {
-        Ok(expand_home(path))
-    })
+pub fn host_key_settings(ssh_g: &str, home: Option<&Path>) -> HostKeySettings {
+    let field = |name: &str| {
+        ssh_g
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+            .map(str::trim)
+    };
+    let known_hosts = field("userknownhostsfile").and_then(|value| {
+        let usual = home.map(|home| home.join(".ssh/known_hosts"));
+        if let Some(usual) = usual.filter(|usual| {
+            let usual = usual.to_string_lossy();
+            value == usual || value.starts_with(&format!("{usual} "))
+        }) {
+            return Some(Ok(usual));
+        }
+        let first = value.split_whitespace().next()?;
+        if first == "/dev/null" || first == "none" {
+            return None;
+        }
+        let path = expand_home(first);
+        // More than one word may be a path cut at a space: only trust the
+        // first word when it names a file that's there.
+        let unsure = if value.contains(char::is_whitespace) {
+            !path.is_file()
+        } else {
+            !path.parent().is_some_and(Path::is_dir)
+        };
+        Some(if first.contains('%') || unsure {
+            Err(())
+        } else {
+            Ok(path)
+        })
+    });
+    let lookup = field("hostkeyalias")
+        .filter(|alias| *alias != "none")
+        .map(str::to_owned)
+        .or_else(|| {
+            let name = field("hostname")?;
+            Some(match field("port") {
+                Some(port) if port != "22" => format!("[{name}]:{port}"),
+                _ => name.to_owned(),
+            })
+        });
+    HostKeySettings {
+        known_hosts,
+        lookup,
+    }
+}
+
+fn ssh_settings(host: &str) -> HostKeySettings {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    Command::new("ssh")
+        .arg("-G")
+        .arg(format!("git@{host}"))
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map_or(
+            HostKeySettings {
+                known_hosts: None,
+                lookup: None,
+            },
+            |output| host_key_settings(&String::from_utf8_lossy(&output.stdout), home.as_deref()),
+        )
+}
+
+/// The key parts (type and blob) `file` already holds for `name`, read with
+/// `ssh-keygen -F`, which also finds hashed lines.
+fn known_keys(file: &Path, name: &str) -> Vec<String> {
+    Command::new("ssh-keygen")
+        .arg("-F")
+        .arg(name)
+        .arg("-f")
+        .arg(file)
+        .output()
+        .ok()
+        .map_or_default(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .filter_map(|line| line.split_once(char::is_whitespace))
+                .map(|(_, key)| key.trim().to_owned())
+                .collect()
+        })
 }
 
 /// The page where a well-known host lists its SSH keys' fingerprints.
@@ -220,6 +302,26 @@ pub fn published_fingerprints(host: &str) -> Option<&'static str> {
 /// whether the host accepted a key. A host SSH doesn't know yet is never
 /// trusted here: its keys come back for the person to check first.
 pub fn test_connection(host: &str) -> Result<String, ConnectionError> {
+    match probe(host) {
+        Err(ConnectionError::UnknownHost(_)) => {
+            let settings = ssh_settings(host);
+            // Known by another kind of key: not new, and not to be trusted
+            // again without a look.
+            if let (Some(Ok(file)), Some(name)) = (&settings.known_hosts, &settings.lookup)
+                && !known_keys(file, name).is_empty()
+            {
+                return Err(ConnectionError::Failed(
+                    "SSH knows this host by another kind of key, and now it offers a different one. Someone may be in the way: check with the host before trusting it.".to_owned(),
+                ));
+            }
+            Err(ConnectionError::UnknownHost(scan_host(host)?))
+        }
+        other => other,
+    }
+}
+
+/// One strict connection attempt.
+fn probe(host: &str) -> Result<String, ConnectionError> {
     let output = Command::new("ssh")
         .args([
             "-T",
@@ -238,10 +340,7 @@ pub fn test_connection(host: &str) -> Result<String, ConnectionError> {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    match connection_result(&text) {
-        Err(ConnectionError::UnknownHost(_)) => Err(ConnectionError::UnknownHost(scan_host(host)?)),
-        other => other,
-    }
+    connection_result(&text)
 }
 
 /// The key `host` offers, as SSH itself sees it: through the person's SSH
@@ -251,12 +350,31 @@ fn scan_host(host: &str) -> Result<Vec<HostKey>, ConnectionError> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let file = std::env::temp_dir().join(format!("bonsai-host-key-{}-{nanos}", std::process::id()));
+    // A private folder of its own, made fresh: nothing else can put a
+    // file or a link where ssh writes.
+    let dir = std::env::temp_dir().join(format!("bonsai-host-key-{}-{nanos}", std::process::id()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir)
+        .map_err(|e| ConnectionError::Failed(format!("Couldn't create {}: {e}", dir.display())))?;
+    let file = dir.join("known_hosts");
+    let quoted = file.to_string_lossy().replace('%', "%%");
+    if quoted.contains('"') || quoted.contains("${") {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(ConnectionError::Failed(
+            "The temporary folder's name has characters SSH can't take.".to_owned(),
+        ));
+    }
     let output = Command::new("ssh")
         .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
         .args(["-o", "StrictHostKeyChecking=accept-new"])
         .arg("-o")
-        .arg(format!("UserKnownHostsFile=\"{}\"", file.display()))
+        .arg(format!("UserKnownHostsFile=\"{quoted}\""))
         .args([
             "-o",
             "GlobalKnownHostsFile=/dev/null",
@@ -273,7 +391,7 @@ fn scan_host(host: &str) -> Result<Vec<HostKey>, ConnectionError> {
         .arg(format!("git@{host}"))
         .output();
     let text = std::fs::read_to_string(&file).unwrap_or_default();
-    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_dir_all(&dir);
     let output = output.map_err(|e| ConnectionError::Failed(format!("Couldn't run ssh: {e}")))?;
     let keys = scanned_keys(&text);
     if keys.is_empty() {
@@ -291,32 +409,37 @@ fn scan_host(host: &str) -> Result<Vec<HostKey>, ConnectionError> {
     Ok(keys)
 }
 
-/// The file SSH keeps trusted hosts in, from `ssh -G`.
-fn known_hosts_file(host: &str) -> Result<PathBuf, ConnectionError> {
-    let settings = Command::new("ssh")
-        .arg("-G")
-        .arg(format!("git@{host}"))
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| known_hosts_setting(&String::from_utf8_lossy(&output.stdout)));
-    match settings {
-        Some(Ok(file)) => Ok(file),
-        Some(Err(())) => Err(ConnectionError::Failed(
-            "Bonsai can't tell which known_hosts file your SSH settings use. Add the host with ssh in Terminal.".to_owned(),
-        )),
-        None => ssh_dir()
-            .map(|dir| dir.join("known_hosts"))
-            .ok_or_else(|| ConnectionError::Failed("Couldn't find the home folder.".to_owned())),
-    }
-}
-
 /// Adds `keys`, the ones the person was shown, to the file SSH keeps
 /// trusted hosts in, then connects again.
 pub fn trust_host(host: &str, keys: &[HostKey]) -> Result<String, ConnectionError> {
-    let file = known_hosts_file(host)?;
-    add_known_hosts(&file, keys).map_err(ConnectionError::Failed)?;
-    match test_connection(host) {
+    let settings = ssh_settings(host);
+    let file = match settings.known_hosts {
+        Some(Ok(file)) => file,
+        Some(Err(())) => {
+            return Err(ConnectionError::Failed(
+                "Bonsai can't tell which known_hosts file your SSH settings use. Connect once with ssh in Terminal instead.".to_owned(),
+            ));
+        }
+        None => ssh_dir()
+            .map(|dir| dir.join("known_hosts"))
+            .ok_or_else(|| ConnectionError::Failed("Couldn't find the home folder.".to_owned()))?,
+    };
+    let known = settings
+        .lookup
+        .map_or_default(|name| known_keys(&file, &name));
+    let fresh: Vec<HostKey> = keys
+        .iter()
+        .filter(|key| {
+            let blob = key
+                .line
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, k)| k.trim());
+            !known.iter().any(|k| k == blob)
+        })
+        .cloned()
+        .collect();
+    add_known_hosts(&file, &fresh).map_err(ConnectionError::Failed)?;
+    match probe(host) {
         Err(ConnectionError::UnknownHost(_)) => Err(ConnectionError::Failed(format!(
             "Added the key to {}, but SSH still doesn't trust this host. Check UserKnownHostsFile in your SSH settings.",
             file.display()
@@ -406,6 +529,14 @@ pub fn connection_result(text: &str) -> Result<String, ConnectionError> {
         .any(|line| line.contains("host key is known for") || line.contains("authenticity of host"))
     {
         return Err(ConnectionError::UnknownHost(Vec::new()));
+    }
+    if lines
+        .iter()
+        .any(|line| line.contains("Host key verification failed"))
+    {
+        return Err(ConnectionError::Failed(
+            "A host on the way, such as a jump host, isn't trusted yet. Connect once with ssh in Terminal to check it.".to_owned(),
+        ));
     }
     if lines.iter().any(|line| line.contains("Permission denied")) {
         return Err(ConnectionError::Failed(
@@ -686,21 +817,38 @@ mod tests {
     }
 
     #[test]
-    fn finds_where_ssh_keeps_trusted_hosts() {
-        let home = std::env::var("HOME").unwrap_or_default();
+    fn reads_where_ssh_keeps_trusted_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("Ada Lovelace");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let usual = home.join(".ssh/known_hosts");
+        let read = |text: String| host_key_settings(&text, Some(&home));
+        // A home folder with a space: the usual file is still found.
+        let settings = read(format!(
+            "user git\nhostname 127.0.0.1\nport 2222\nhostkeyalias none\nuserknownhostsfile {} {}2\n",
+            usual.display(),
+            usual.display()
+        ));
+        assert_eq!(settings.known_hosts, Some(Ok(usual.clone())));
+        assert_eq!(settings.lookup.as_deref(), Some("[127.0.0.1]:2222"));
+        let other = dir.path().join("kh");
+        let settings = read(format!(
+            "hostname github.com\nport 22\nhostkeyalias gh\nuserknownhostsfile {}\n",
+            other.display()
+        ));
+        assert_eq!(settings.known_hosts, Some(Ok(other)));
+        assert_eq!(settings.lookup.as_deref(), Some("gh"));
         assert_eq!(
-            known_hosts_setting(
-                "user git\nhashknownhosts yes\nuserknownhostsfile ~/.ssh/known_hosts ~/.ssh/known_hosts2\n"
-            ),
-            Some(Ok(PathBuf::from(home).join(".ssh/known_hosts")))
+            read("userknownhostsfile /dev/null\n".to_owned()).known_hosts,
+            None
+        );
+        // Cut short at a space, or with tokens left: not guessed at.
+        assert_eq!(
+            read("userknownhostsfile /Users/Ada Lovelace/kh\n".to_owned()).known_hosts,
+            Some(Err(()))
         );
         assert_eq!(
-            known_hosts_setting("userknownhostsfile /Users/ada/.ssh/known_hosts\n"),
-            Some(Ok(PathBuf::from("/Users/ada/.ssh/known_hosts")))
-        );
-        assert_eq!(known_hosts_setting("userknownhostsfile /dev/null\n"), None);
-        assert_eq!(
-            known_hosts_setting("userknownhostsfile ~/.ssh/known_hosts_%k\n"),
+            read(format!("userknownhostsfile {}/%k\n", home.display())).known_hosts,
             Some(Err(()))
         );
     }
