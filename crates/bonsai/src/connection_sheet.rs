@@ -206,7 +206,11 @@ impl ConnectionSheet {
                     Ok(branches) => (
                         LucideIcon::CircleCheck,
                         c.success,
-                        format!("Reached {place} in {:.1} s", report.elapsed.as_secs_f32()),
+                        if report.elapsed.as_millis() < 100 {
+                            format!("Reached {place} in under 0.1 s")
+                        } else {
+                            format!("Reached {place} in {:.1} s", report.elapsed.as_secs_f32())
+                        },
                         match branches {
                             0 => "It answered, and has no branches yet.".to_owned(),
                             1 => "It answered with 1 branch, so fetching works.".to_owned(),
