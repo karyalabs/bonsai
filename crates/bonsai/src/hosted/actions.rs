@@ -435,6 +435,9 @@ impl HostedView {
         let Some(source) = provider.pull_request_ref(number) else {
             return;
         };
+        if self.waits_for_fork(number, false, cx) {
+            return;
+        }
         // The fork's own branch when the host said where the fork is, so
         // the branch here follows it: a push from it goes to the pull
         // request, not to a new branch of this repository.
@@ -514,7 +517,7 @@ impl HostedView {
 
     /// Whether the selected pull request's branch is the one checked out
     /// here, so its suggested changes can be applied to the files.
-    pub(super) fn on_pull_branch(&self, cx: &App) -> bool {
+    pub(crate) fn on_pull_branch(&self, cx: &App) -> bool {
         let Some(item) = self.selected() else {
             return false;
         };
@@ -525,7 +528,7 @@ impl HostedView {
         let locals = if pull.head_fork.is_none() {
             vec![pull.head.clone()]
         } else {
-            self.fork_branch_names(item)
+            self.fork_branch_names(item, cx)
         };
         self.model.read(cx).snapshot().is_some_and(
             |s| matches!(&s.head, bonsai_git::Head::Branch { name, .. } if locals.contains(name)),
@@ -540,6 +543,12 @@ impl HostedView {
         let Some(item) = self.selected().cloned() else {
             return;
         };
+        if item.pull.as_ref().is_some_and(|p| p.head_fork.is_some())
+            && self.can_check_out(&item)
+            && self.waits_for_fork(item.number, true, cx)
+        {
+            return;
+        }
         let (Some(pull), Availability::Ready(target)) = (item.pull.clone(), &self.availability)
         else {
             return;
@@ -617,7 +626,11 @@ impl HostedView {
                             None => false,
                         };
                         match &head {
-                            Some(head) if followed => head.worktree(),
+                            Some(head) if followed => {
+                                return super::merge_blockers::add_fork_worktree(
+                                    repository, head, &folder,
+                                );
+                            }
                             _ => {
                                 repository.fetch_to_branch(
                                     &remote,

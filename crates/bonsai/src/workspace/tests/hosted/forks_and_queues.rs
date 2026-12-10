@@ -79,6 +79,12 @@ fn finish(cx: &mut VisualTestContext) {
     settle(cx);
 }
 
+/// Reads the repository again after Git was run behind its back.
+fn reread(cx: &mut VisualTestContext) {
+    cx.dispatch_action(commands::Refresh);
+    finish(cx);
+}
+
 #[gpui_kit::test]
 fn a_forks_pull_request_checks_out_on_a_branch_that_pushes_to_the_fork(cx: &mut TestAppContext) {
     let fake = Fake::new(KIND);
@@ -209,6 +215,119 @@ fn a_forks_pull_request_in_a_worktree_follows_the_fork_too(cx: &mut TestAppConte
     );
 }
 
+/// The worktrees of the repository in `dir` other than its own folder, as
+/// the branches they are on.
+fn linked_worktrees(dir: &tempfile::TempDir) -> Vec<String> {
+    let local = dir.path().canonicalize().unwrap().join("engine");
+    super::git(&local, &["worktree", "list", "--porcelain"])
+        .split("\n\n")
+        .skip(1)
+        .filter_map(|entry| {
+            entry
+                .lines()
+                .find_map(|line| line.strip_prefix("branch refs/heads/"))
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn a_forks_branch_behind_the_fork_catches_up_in_a_worktree(cx: &mut TestAppContext) {
+    let fake = Fake::new(KIND);
+    fake.change(|world| world.fork = Some(true));
+    let (_workspace, view, cx, dir) = open_pulls(cx, KIND, &fake.host);
+    let (fork, _upstream, _graces) = a_fork(&dir, "feature");
+    let local = dir.path().canonicalize().unwrap().join("engine");
+    // Checked out once, then left.
+    view.update(cx, HostedView::check_out);
+    finish(cx);
+    assert_eq!(branch(&dir), "grace-feature");
+    super::git(&local, &["switch", "-q", "main"]);
+    // She pushes more since.
+    super::git(&local, &["switch", "-q", "-c", "more", "grace-feature"]);
+    super::git(&local, &["commit", "-q", "--allow-empty", "-m", "More"]);
+    let more = super::git(&local, &["rev-parse", "HEAD"]);
+    super::git(
+        &local,
+        &["push", "-q", &fork.display().to_string(), "more:feature"],
+    );
+    super::git(&local, &["switch", "-q", "main"]);
+    super::git(&local, &["branch", "-q", "-D", "more"]);
+    reread(cx);
+    view.update(cx, HostedView::check_out_in_worktree);
+    finish(cx);
+    // The worktree has what she pushed, not the branch as it was.
+    assert_eq!(linked_worktrees(&dir), ["grace-feature"]);
+    assert_eq!(super::git(&local, &["rev-parse", "grace-feature"]), more);
+    assert_eq!(
+        super::git(
+            &local,
+            &["rev-parse", "--abbrev-ref", "grace-feature@{upstream}"]
+        ),
+        "grace/feature"
+    );
+}
+
+#[gpui_kit::test]
+fn checking_out_at_once_after_selecting_still_follows_the_fork(cx: &mut TestAppContext) {
+    let fake = Fake::new(KIND);
+    fake.change(|world| world.fork = Some(true));
+    let (_workspace, view, cx, dir) = open_pulls(cx, KIND, &fake.host);
+    let (_fork, _upstream, graces) = a_fork(&dir, "feature");
+    let local = dir.path().canonicalize().unwrap().join("engine");
+    // Pressed before the host has said where the fork is.
+    view.update(cx, |view, cx| {
+        view.select(1, cx);
+        assert_eq!(view.merge_readiness(1), None);
+        view.check_out(cx);
+    });
+    finish(cx);
+    assert_eq!(branch(&dir), "grace-feature");
+    assert_eq!(super::git(&local, &["rev-parse", "HEAD"]), graces);
+    assert_eq!(
+        super::git(&local, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        "grace/feature"
+    );
+    // And so in a worktree.
+    super::git(&local, &["switch", "-q", "main"]);
+    super::git(&local, &["branch", "-q", "-D", "grace-feature"]);
+    reread(cx);
+    view.update(cx, |view, cx| {
+        view.select(1, cx);
+        view.check_out_in_worktree(cx);
+    });
+    finish(cx);
+    assert_eq!(linked_worktrees(&dir), ["grace-feature"]);
+    assert_eq!(super::git(&local, &["branch", "--list", "pr-1"]), "");
+}
+
+#[gpui_kit::test]
+fn a_branch_here_that_follows_the_forks_is_the_pull_requests(cx: &mut TestAppContext) {
+    let fake = Fake::new(KIND);
+    fake.change(|world| world.fork = Some(true));
+    let (_workspace, view, cx, dir) = open_pulls(cx, KIND, &fake.host);
+    let (_fork, _upstream, graces) = a_fork(&dir, "feature");
+    let local = dir.path().canonicalize().unwrap().join("engine");
+    view.update(cx, HostedView::check_out);
+    finish(cx);
+    // Renamed here, it still follows her branch.
+    super::git(&local, &["branch", "-m", "grace-feature", "review"]);
+    reread(cx);
+    view.read_with(cx, |view, cx| assert!(view.on_pull_branch(cx)));
+    // Checked out again, it is the one used, and no other is made.
+    super::git(&local, &["switch", "-q", "main"]);
+    reread(cx);
+    view.read_with(cx, |view, cx| assert!(!view.on_pull_branch(cx)));
+    view.update(cx, HostedView::check_out);
+    finish(cx);
+    assert_eq!(branch(&dir), "review");
+    assert_eq!(super::git(&local, &["rev-parse", "HEAD"]), graces);
+    assert_eq!(
+        super::git(&local, &["branch", "--format=%(refname:short)"]),
+        "main\nreview"
+    );
+}
+
 #[gpui_kit::test]
 fn a_forks_pull_request_says_whether_maintainers_can_push_to_it(cx: &mut TestAppContext) {
     for (allows, says) in [
@@ -294,10 +413,40 @@ fn a_forks_branch_is_never_the_repositorys_of_that_name(
             assert_eq!(branch(&dir), "main");
         }
     }
+    // From the repository's own branch, so the worktree is a new one.
+    super::git(&local, &["switch", "-q", "main"]);
+    reread(cx);
     view.update(cx, HostedView::check_out_in_worktree);
     finish(cx);
     let worktrees = super::git(&local, &["worktree", "list", "--porcelain"]);
     assert!(!worktrees.contains("refs/heads/feature"), "{worktrees}");
+    match kind {
+        ProviderKind::GitHub | ProviderKind::Gitea | ProviderKind::GitLab => {
+            assert_eq!(linked_worktrees(&dir), ["pr-1"], "{worktrees}");
+        }
+        ProviderKind::Bitbucket | ProviderKind::AzureDevOps => {
+            assert_eq!(linked_worktrees(&dir), Vec::<String>::new());
+        }
+    }
+    // A merge's message doesn't name a fork the host doesn't.
+    if kind == ProviderKind::Gitea {
+        view.update_in(cx, HostedView::toggle_merge_message);
+        settle(cx);
+        let title = view.read_with(cx, |view, cx| {
+            view.merge_message()
+                .unwrap()
+                .title
+                .read(cx)
+                .value()
+                .to_string()
+        });
+        assert_eq!(
+            title,
+            "Merge pull request 'Pull 1' (#1) from feature into main"
+        );
+        view.update_in(cx, HostedView::toggle_merge_message);
+        settle(cx);
+    }
     // Merged, the repository's `feature` isn't a leftover of it.
     view.update(cx, HostedView::merge);
     finish(cx);

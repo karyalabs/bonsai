@@ -272,6 +272,13 @@ impl HostedView {
     /// issue under Open, has the list show every state to find it.
     pub fn select(&mut self, number: u64, cx: &mut Context<Self>) {
         self.selected = Some(number);
+        // A Check Out waiting on another pull request's fork is dropped.
+        if self
+            .check_out_waiting
+            .is_some_and(|(waiting, _)| waiting != number)
+        {
+            self.check_out_waiting = None;
+        }
         // Selected otherwise than by a held key: read as it shows.
         self.list_keys.settled();
         self.readiness.remove(&number);

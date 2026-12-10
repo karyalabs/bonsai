@@ -299,10 +299,19 @@ impl World {
             // Grace's fork, or nothing once the fork is gone.
             let gone = self.fork_gone;
             let (own, fork) = match self.kind {
-                ProviderKind::GitHub | ProviderKind::Gitea => (
+                ProviderKind::GitHub => (
                     r#""repo":{"full_name":"ada/engine"}"#,
                     if gone {
                         r#""repo":null,"label":"grace:feature""#
+                    } else {
+                        r#""repo":{"full_name":"grace/engine"}"#
+                    },
+                ),
+                // Gitea's label is the branch alone.
+                ProviderKind::Gitea => (
+                    r#""repo":{"full_name":"ada/engine"}"#,
+                    if gone {
+                        r#""repo":null,"label":"feature""#
                     } else {
                         r#""repo":{"full_name":"grace/engine"}"#
                     },

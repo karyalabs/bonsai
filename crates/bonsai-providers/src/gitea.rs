@@ -3008,7 +3008,8 @@ struct PullRef {
     name: String,
     sha: Option<String>,
     repo: Option<FullName>,
-    /// The head as `owner:branch`.
+    /// The branch's name again: unlike GitHub's, Gitea's label has no
+    /// `owner:` in front, so it doesn't say whose fork a gone one was.
     label: Option<String>,
 }
 

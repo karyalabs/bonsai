@@ -1223,10 +1223,7 @@ impl HostedView {
             .children(editor)
             .child(div().text_xs().text_color(c.muted_foreground).child(meta))
             .when_some(item.pull.clone(), |this, pull| {
-                let head = match &pull.head_fork {
-                    Some(fork) => format!("{fork}:{}", pull.head),
-                    None => pull.head.clone(),
-                };
+                let head = pull.head_label();
                 let style = theme.clone();
                 // Another base for an open pull request, from the remote's
                 // branches.

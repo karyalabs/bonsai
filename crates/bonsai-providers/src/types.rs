@@ -2844,7 +2844,7 @@ pub trait Provider: Send + Sync {
 /// request is still from a fork, and its branch is no branch of the
 /// repository it merges into, whatever that repository's branches are
 /// called.
-pub(crate) const UNKNOWN_FORK: &str = "unknown repository";
+pub const UNKNOWN_FORK: &str = "unknown repository";
 
 /// The fork a pull request's head is in when the host gives its head as
 /// `owner:branch` and no repository: the owner, when there is one.
