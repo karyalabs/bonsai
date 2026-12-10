@@ -92,7 +92,7 @@ pub use blame::{
     parse_porcelain,
 };
 pub use branch::{CheckoutBlocker, StaleBranch, StaleReason, is_valid_ref_name};
-pub use clone::{CloneOptions, CloneProgress, RemoteRefs, clone_name};
+pub use clone::{CLONE_BUNDLE_URI_SINCE, CloneOptions, CloneProgress, RemoteRefs, clone_name};
 pub use codeowners::{CODEOWNERS_PATHS, CodeOwners};
 pub use commit::{CommitOptions, Signing};
 pub use compare::Comparison;

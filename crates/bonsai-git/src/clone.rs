@@ -108,7 +108,16 @@ pub struct CloneOptions {
     /// Only the checked-out branch's history and remote branch
     /// (`--single-branch`).
     pub single_branch: bool,
+    /// A `.bundle` file (or its URL) to read history from first
+    /// (`--bundle-uri`, Git 2.38 and later): only what's newer comes from
+    /// the server. Git can't then make a shallow clone. If Git can't read
+    /// it, the clone downloads everything: see
+    /// [`Repository::forget_clone_bundle`].
+    pub start_from: Option<String>,
 }
+
+/// The first Git with `clone --bundle-uri`.
+pub const CLONE_BUNDLE_URI_SINCE: crate::GitVersion = crate::GitVersion::new(2, 38, 0);
 
 impl CloneOptions {
     fn args(&self) -> Vec<String> {
@@ -119,7 +128,11 @@ impl CloneOptions {
         if self.single_branch {
             args.push("--single-branch".to_owned());
         }
-        if self.shallow {
+        if let Some(bundle) = &self.start_from {
+            args.push(format!("--bundle-uri={bundle}"));
+        }
+        // Git refuses a shallow clone from a bundle.
+        if self.shallow && self.start_from.is_none() {
             args.push("--depth=1".to_owned());
             if !self.single_branch {
                 // Shallow clones fetch one branch unless told otherwise, and
@@ -132,7 +145,7 @@ impl CloneOptions {
         }
         if self.submodules {
             args.push("--recurse-submodules".to_owned());
-            if self.shallow {
+            if self.shallow && self.start_from.is_none() {
                 args.push("--shallow-submodules".to_owned());
             }
         }
@@ -292,6 +305,7 @@ impl Repository {
             CloneOptions {
                 shallow: false,
                 files_on_demand: false,
+                start_from: None,
                 ..options
             }
         } else {
@@ -344,6 +358,37 @@ impl Repository {
                 Err(error)
             }
         }
+    }
+
+    /// After a clone that started from a bundle: deletes the refs Git
+    /// keeps for it (`refs/bundles/*`, the same commits as the remote's
+    /// branches by then), and says whether there were any, that is,
+    /// whether Git could use the bundle.
+    #[must_use]
+    pub fn forget_clone_bundle(&self) -> bool {
+        let git = self.git();
+        let Ok(output) = git.run(
+            &git.command(["for-each-ref", "--format=%(refname)", "refs/bundles/"])
+                .cwd(self.root()),
+        ) else {
+            return false;
+        };
+        let refs = output.stdout_lossy();
+        let mut input = String::new();
+        for name in refs.lines().filter(|line| !line.is_empty()) {
+            input.push_str("delete ");
+            input.push_str(name);
+            input.push('\n');
+        }
+        if input.is_empty() {
+            return false;
+        }
+        let _ = git.run(
+            &git.command(["update-ref", "--stdin"])
+                .cwd(self.root())
+                .stdin(input.into_bytes()),
+        );
+        true
     }
 
     /// Whether this is a partial clone that downloads file contents as

@@ -387,3 +387,68 @@ fn an_ext_url_never_runs_its_command() {
     assert!(Repository::clone_from(&git, &url, &dir.path().join("clone"), |_| {}, None).is_err());
     assert!(!marker.exists());
 }
+
+#[test]
+fn starts_from_a_bundle_and_fetches_only_whats_newer() {
+    if git().version() < bonsai_git::CLONE_BUNDLE_URI_SINCE {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = source(dir.path());
+    let bundle = dir.path().join("old.bundle");
+    // A bundle needs a ref: history up to five commits ago.
+    run(&source, &["branch", "old", "main~5"]);
+    run(
+        &source,
+        &["bundle", "create", bundle.to_str().unwrap(), "old"],
+    );
+    run(&source, &["branch", "-D", "old"]);
+    let url = format!("file://{}", source.display());
+    let repository = Repository::clone_with(
+        &git(),
+        &url,
+        &dir.path().join("clone"),
+        CloneOptions {
+            start_from: Some(bundle.to_string_lossy().into_owned()),
+            // Git can't make a shallow clone from a bundle: left out.
+            shallow: true,
+            ..CloneOptions::default()
+        },
+        |_| {},
+        None,
+    )
+    .unwrap();
+    assert!(!repository.is_shallow().unwrap());
+    assert!(repository.root().join("file19.txt").exists());
+    // Git used the bundle; its refs go.
+    assert!(repository.forget_clone_bundle());
+    let refs = git()
+        .run(
+            &git()
+                .command(["for-each-ref", "refs/bundles/"])
+                .cwd(repository.root()),
+        )
+        .unwrap();
+    assert_eq!(refs.stdout_lossy(), "");
+
+    // A bundle Git can't read: the clone still works, from the server.
+    let repository = Repository::clone_with(
+        &git(),
+        &url,
+        &dir.path().join("without"),
+        CloneOptions {
+            start_from: Some(
+                dir.path()
+                    .join("missing.bundle")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..CloneOptions::default()
+        },
+        |_| {},
+        None,
+    )
+    .unwrap();
+    assert!(repository.root().join("file19.txt").exists());
+    assert!(!repository.forget_clone_bundle());
+}

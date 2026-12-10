@@ -676,6 +676,21 @@ fn clones_from_a_url_and_opens_the_result(cx: &mut TestAppContext) {
         .read_with(cx, super::clone::CloneDialog::destination)
         .unwrap();
     assert_eq!(destination, parent.join("source"));
+    // Told to start from a bundle Git can't read: it downloads everything,
+    // and says so.
+    let bundle_uri = Git::locate(None).unwrap().version() >= bonsai_git::CLONE_BUNDLE_URI_SINCE;
+    if bundle_uri {
+        let missing = dir.path().join("missing.bundle");
+        dialog.update(cx, |dialog, cx| {
+            dialog.set_options(
+                bonsai_git::CloneOptions {
+                    start_from: Some(missing.to_string_lossy().into_owned()),
+                    ..bonsai_git::CloneOptions::default()
+                },
+                cx,
+            );
+        });
+    }
 
     dialog.update(cx, super::clone::CloneDialog::start);
     for _ in 0..200 {
@@ -690,6 +705,12 @@ fn clones_from_a_url_and_opens_the_result(cx: &mut TestAppContext) {
         assert!(workspace.clone_dialog().is_none());
     });
     assert!(parent.join("source/README.md").exists());
+    workspace.read_with(cx, |w, cx| {
+        assert_eq!(
+            w.toasts.read(cx).contains("workspace.clone-bundle-unused"),
+            bundle_uri
+        );
+    });
 }
 
 #[gpui_kit::test]
