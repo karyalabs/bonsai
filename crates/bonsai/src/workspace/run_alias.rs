@@ -71,7 +71,6 @@ impl RunAliasDialog {
         let arguments = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Arguments, as you'd type them after it")
         });
-        arguments.update(cx, |input, cx| input.focus(window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&arguments, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
@@ -88,6 +87,12 @@ impl RunAliasDialog {
             run: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Puts the cursor in the arguments.
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.arguments
+            .update(cx, |input, cx| input.focus(window, cx));
     }
 
     /// The alias's name, such as `lg`.

@@ -2929,8 +2929,14 @@ impl Workspace {
                 }
             },
         );
-        self.run_alias = Some((dialog, events));
         self.run_alias_handle.open(window, cx);
+        // The dialog takes focus as it first draws; the arguments get it
+        // after that.
+        let target = dialog.downgrade();
+        window.on_next_frame(move |window, cx| {
+            let _ = target.update(cx, |dialog, cx| dialog.focus(window, cx));
+        });
+        self.run_alias = Some((dialog, events));
         cx.notify();
     }
 
@@ -7449,8 +7455,15 @@ impl Workspace {
                                 if let Some(name) = id.strip_prefix(palette::ALIAS) {
                                     let name = name.to_owned();
                                     if let Some(workspace) = workspace.upgrade() {
-                                        workspace.update(cx, |workspace, cx| {
-                                            workspace.show_run_alias(&name, window, cx);
+                                        // As for commands: the palette's
+                                        // focus goes back to the workspace
+                                        // first, then the dialog takes it.
+                                        let focus = workspace.read(cx).focus.clone();
+                                        window.focus(&focus, cx);
+                                        window.on_next_frame(move |window, cx| {
+                                            workspace.update(cx, |workspace, cx| {
+                                                workspace.show_run_alias(&name, window, cx);
+                                            });
                                         });
                                     }
                                 } else if let Some(index) = id
