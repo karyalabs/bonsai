@@ -19,6 +19,7 @@ pub mod compare_view;
 pub mod composer;
 pub mod confirm;
 pub mod conflict_view;
+pub mod connection_sheet;
 pub mod create_pull_sheet;
 pub mod custom_commands;
 pub mod diff_pane;

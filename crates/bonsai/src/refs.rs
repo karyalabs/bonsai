@@ -292,6 +292,8 @@ pub enum RefsEvent {
     /// Push this new branch and open New Pull Request for it, titled
     /// `title`.
     CreatePullRequest { branch: String, title: String },
+    /// Find out why this remote can't be reached.
+    CheckConnection(String),
 }
 
 /// Something to switch to.
@@ -3951,6 +3953,18 @@ impl RefsPanel {
                         });
                     }
                 })),
+            MenuItem::new("refs.remote.check-connection", "Check Connection…")
+                .icon(LucideIcon::Globe)
+                .description("Why fetch or push can't reach it")
+                .on_click({
+                    let this = this.clone();
+                    let name = name.clone();
+                    move |_, _, cx| {
+                        let _ = this.update(cx, |_, cx| {
+                            cx.emit(RefsEvent::CheckConnection(name.clone()));
+                        });
+                    }
+                }),
             MenuItem::new("refs.remote.fetch-branches", "Choose Branches to Fetch…")
                 .icon(LucideIcon::ListFilter)
                 .description("Fetch only some branches, or all again")
