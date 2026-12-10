@@ -4876,7 +4876,7 @@ impl Workspace {
             .map(|tab| tab.model.read(cx).repository().root().to_path_buf())
             .collect();
         for path in &self.session.recents {
-            if !known.contains(path) && path.is_dir() {
+            if !known.contains(path) {
                 known.push(path.clone());
             }
         }

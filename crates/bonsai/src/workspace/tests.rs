@@ -8577,6 +8577,20 @@ fn clones_by_copying_from_a_clone_already_here(cx: &mut TestAppContext) {
     assert!(clone.join("README.md").exists());
     // It doesn't depend on the other clone.
     assert!(!clone.join(".git/objects/info/alternates").exists());
+
+    // A partial clone lacks files its history names, so it isn't offered.
+    for copy in [&first, &clone] {
+        run(copy, &["config", "extensions.partialClone", "origin"]);
+    }
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_clone(None, window, cx);
+    });
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.clone_dialog().cloned().unwrap()
+    });
+    cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.set_url(&url, window, cx)));
+    cx.run_until_parked();
+    assert!(dialog.read_with(cx, |dialog, _| dialog.local_copy().is_none()));
 }
 
 #[gpui_kit::test]

@@ -92,3 +92,54 @@ fn a_shared_clone_stops_borrowing() {
     assert_eq!(run(&shared, &["rev-list", "--count", "HEAD"]), "3");
     run(&shared, &["fsck", "--no-dangling", "--no-progress"]);
 }
+
+#[test]
+fn an_alternates_file_left_aside_is_put_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    server(dir);
+    run(dir, &["clone", "-q", "--shared", "server.git", "shared"]);
+    let shared = dir.join("shared");
+    let info = shared.join(".git/objects/info");
+    // As if Bonsai quit while Git was checking nothing is missing.
+    std::fs::rename(info.join("alternates"), info.join("alternates.bonsai-old")).unwrap();
+    let git = Git::locate(None).unwrap();
+    let repository = Repository::open(&git, &shared).unwrap();
+    assert_eq!(repository.borrowed_objects().unwrap().len(), 1);
+    assert!(info.join("alternates").exists());
+    assert!(!info.join("alternates.bonsai-old").exists());
+    run(&shared, &["fsck", "--no-dangling", "--no-progress"]);
+}
+
+#[test]
+fn a_clone_with_files_on_demand_downloads_rather_than_borrows() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let url = server(dir);
+    run(
+        dir,
+        &[
+            "config",
+            "-f",
+            "server.git/config",
+            "uploadpack.allowFilter",
+            "true",
+        ],
+    );
+    let git = Git::locate(None).unwrap();
+    let first = dir.join("first");
+    Repository::clone_with(&git, &url, &first, CloneOptions::default(), |_| {}, None).unwrap();
+    let second = dir.join("second");
+    let options = CloneOptions {
+        files_on_demand: true,
+        reuse_from: Some(first.clone()),
+        ..CloneOptions::default()
+    };
+    let repository = Repository::clone_with(&git, &url, &second, options, |_| {}, None).unwrap();
+    assert_eq!(
+        repository.borrowed_objects().unwrap(),
+        Vec::<std::path::PathBuf>::new()
+    );
+    std::fs::remove_dir_all(&first).unwrap();
+    assert_eq!(run(&second, &["rev-list", "--count", "HEAD"]), "3");
+}

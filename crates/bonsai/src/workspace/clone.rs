@@ -95,13 +95,13 @@ pub struct CloneDialog {
     /// The branch or tag to check out, offered once the URL is checked.
     branch: Entity<SelectState>,
     /// Repositories on this Mac Bonsai knows, to copy objects from.
-    known: Vec<PathBuf>,
+    known: Vec<KnownRepository>,
     /// One of them that clones the URL, as shown and as Git is given it
     /// (its Git folder: a linked worktree can't be a reference), and
     /// whether to copy from it.
     local_copy: Option<(PathBuf, PathBuf)>,
     reuse_local: bool,
-    local_task: Option<Task<()>>,
+    known_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -166,16 +166,30 @@ impl CloneDialog {
             known: Vec::new(),
             local_copy: None,
             reuse_local: true,
-            local_task: None,
+            known_task: None,
             _subscriptions: subscriptions,
         }
     }
 
     /// The repositories on this Mac to look in for a copy of the one
-    /// being cloned.
+    /// being cloned. Their remotes are read once, off the main thread, so
+    /// typing a URL only looks them up.
     pub fn set_known_repositories(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.known = paths;
+        self.known = Vec::new();
         self.find_local_copy(cx);
+        if paths.is_empty() {
+            self.known_task = None;
+            return;
+        }
+        let git = self.git.clone();
+        let task = cx.background_spawn(async move { index_known(&git, paths) });
+        self.known_task = Some(cx.spawn(async move |this, cx| {
+            let known = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.known = known;
+                this.find_local_copy(cx);
+            });
+        }));
     }
 
     /// The local repository objects will be copied from, if any.
@@ -187,46 +201,23 @@ impl CloneDialog {
     /// Looks for a known repository whose remote is the URL being cloned.
     fn find_local_copy(&mut self, cx: &mut Context<Self>) {
         let url = self.url.read(cx).value().trim().to_owned();
-        if url.is_empty() || self.known.is_empty() {
-            self.local_copy = None;
-            self.local_task = None;
-            return;
+        let found = if url.is_empty() || self.known.is_empty() {
+            None
+        } else {
+            remote_key(&url, None).and_then(|wanted| {
+                self.known
+                    .iter()
+                    .find(|known| known.keys.contains(&wanted))
+                    .map(|known| (known.root.clone(), known.common.clone()))
+            })
+        };
+        if found != self.local_copy {
+            // A different repository: ask afresh rather than carry over an
+            // unticked box.
+            self.reuse_local = true;
+            self.local_copy = found;
+            cx.notify();
         }
-        let known = self.known.clone();
-        let git = self.git.clone();
-        // Reading paths touches the disk: off the main thread.
-        let task = cx.background_spawn(async move {
-            let wanted = remote_key(&url, None)?;
-            let found = known.into_iter().find(|path| {
-                let Ok(output) = git.run_unchecked(
-                    &git.command(["config", "--get-regexp", r"^remote\..*\.url$"])
-                        .cwd(path),
-                ) else {
-                    return false;
-                };
-                output.status.success()
-                    && output.stdout_lossy().lines().any(|line| {
-                        line.split_once(' ').is_some_and(|(_, remote)| {
-                            remote_key(remote, Some(path)).as_deref() == Some(wanted.as_str())
-                        })
-                    })
-            })?;
-            let common = git
-                .run(
-                    &git.command(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-                        .cwd(&found),
-                )
-                .ok()?;
-            let common = PathBuf::from(common.stdout_lossy().trim());
-            Some((found, common))
-        });
-        self.local_task = Some(cx.spawn(async move |this, cx| {
-            let found = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.local_copy = found;
-                cx.notify();
-            });
-        }));
     }
 
     /// Puts the cursor in the URL field, or the name when a URL is set.
@@ -466,7 +457,7 @@ impl CloneDialog {
             reuse_from: self
                 .local_copy
                 .clone()
-                .filter(|_| self.reuse_local)
+                .filter(|_| self.reuse_local && !self.options.files_on_demand)
                 .map(|(_, reference)| reference),
             ..self.options.clone()
         };
@@ -816,7 +807,9 @@ impl Render for CloneDialog {
                         "All history, with older versions of files downloaded when you open them.",
                         c.muted_foreground,
                     ))
-                    .when_some(self.local_copy.clone(), |column, (local, _)| {
+                    .when_some(
+                        self.local_copy.clone().filter(|_| !self.options.files_on_demand),
+                        |column, (local, _)| {
                         let name = local.file_name().map_or_else(
                             || local.display().to_string(),
                             |name| name.to_string_lossy().into_owned(),
@@ -1091,6 +1084,71 @@ fn holds_repository(path: &Path) -> bool {
 /// What a remote URL is compared by: a hosted repository's host and
 /// path, however it's spelled, or a repository on disk by its real path
 /// (`relative_to` resolves a remote's relative path).
+/// A repository on this Mac that a clone could copy objects from.
+struct KnownRepository {
+    root: PathBuf,
+    /// Its Git folder, shared by its linked worktrees.
+    common: PathBuf,
+    /// [`remote_key`] of each of its remotes.
+    keys: Vec<String>,
+}
+
+/// Reads the remotes of each repository, leaving out ones Git can't
+/// borrow from: a shallow clone (Git skips it) and a partial clone (it
+/// lacks files its history names, which the server then wouldn't send).
+fn index_known(git: &Git, paths: Vec<PathBuf>) -> Vec<KnownRepository> {
+    let mut known = Vec::new();
+    for root in paths {
+        if known.iter().any(|k: &KnownRepository| k.root == root) || !root.is_dir() {
+            continue;
+        }
+        let Ok(output) = git.run_unchecked(
+            &git.command([
+                "config",
+                "--get-regexp",
+                r"^(remote\..*\.(url|promisor)|extensions\.partialclone)$",
+            ])
+            .cwd(&root),
+        ) else {
+            continue;
+        };
+        let text = output.stdout_lossy();
+        let mut keys = Vec::new();
+        let mut partial = false;
+        for line in text.lines() {
+            let Some((name, value)) = line.split_once(' ') else {
+                continue;
+            };
+            // Git prints these names in lower case.
+            let setting = name.rsplit('.').next().unwrap_or_default();
+            if name == "extensions.partialclone"
+                || (setting == "promisor" && value.trim() == "true")
+            {
+                partial = true;
+            } else if setting == "url"
+                && let Some(key) = remote_key(value, Some(&root))
+            {
+                keys.push(key);
+            }
+        }
+        if partial || keys.is_empty() {
+            continue;
+        }
+        let Ok(common) = git.run(
+            &git.command(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                .cwd(&root),
+        ) else {
+            continue;
+        };
+        let common = PathBuf::from(common.stdout_lossy().trim());
+        if common.join("shallow").exists() {
+            continue;
+        }
+        known.push(KnownRepository { root, common, keys });
+    }
+    known
+}
+
 fn remote_key(url: &str, relative_to: Option<&Path>) -> Option<String> {
     let url = url.trim();
     if let Some(key) = crate::remote_browser::repository_key(url) {

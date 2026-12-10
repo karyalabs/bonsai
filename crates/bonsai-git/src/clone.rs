@@ -215,7 +215,9 @@ impl CloneOptions {
         if self.files_on_demand {
             args.push("--filter=blob:none".to_owned());
         }
-        if let Some(other) = &self.reuse_from {
+        // A partial clone's repack leaves out what a promisor remote could
+        // send again, so borrowed objects would be downloaded anyway.
+        if let Some(other) = self.reuse_from.as_ref().filter(|_| !self.files_on_demand) {
             args.push(format!("--reference-if-able={}", other.display()));
             args.push("--dissociate".to_owned());
         }
