@@ -184,6 +184,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::UserPen,
             ),
             tool(
+                "repository.move-into-lfs",
+                "Move Files into Git LFS",
+                "Store big files already in history, such as *.psd, with Git LFS so clones get smaller.",
+                LucideIcon::HardDriveUpload,
+            ),
+            tool(
                 "repository.sync-tags",
                 "Sync Tags",
                 "Push the tags only you have and fetch the ones only the remote has, leaving clashing ones alone.",

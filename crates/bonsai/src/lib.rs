@@ -37,6 +37,7 @@ pub mod inbox_reads;
 pub mod inbox_view;
 pub mod insights_view;
 pub mod job_log;
+pub mod lfs_sheet;
 mod list_keys;
 pub mod log_viewer;
 pub mod markdown_images;

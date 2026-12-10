@@ -8,6 +8,7 @@
 //! files stay on disk; they become untracked.
 
 mod authors;
+mod lfs_history;
 mod pattern;
 mod scan;
 mod split;
@@ -22,6 +23,10 @@ use std::{
 };
 
 pub use authors::{AuthorReport, AuthorScan, AuthorStep, HistoryIdentity, Identity};
+pub use lfs_history::{
+    LFS_DETACHED, LfsCandidate, LfsHistoryScan, LfsMigrateReport, LfsMigrateStep,
+    is_extension_pattern,
+};
 pub use pattern::PurgeTarget;
 use pattern::bytes_to_os;
 pub use scan::{
@@ -104,6 +109,23 @@ impl PurgeBlocker {
                 "This repository has {count} other worktree{}. Remove them before fixing authors.",
                 if *count == 1 { "" } else { "s" }
             ),
+            other => other.message(),
+        }
+    }
+
+    /// A sentence for the Move Files into Git LFS sheet.
+    #[must_use]
+    pub fn lfs_message(&self) -> String {
+        match self {
+            Self::UncommittedChanges => {
+                "Commit or stash your changes first. Moving files into Git LFS rewrites branches, so the work tree must be clean."
+                    .to_owned()
+            }
+            Self::OtherWorktrees(count) => format!(
+                "This repository has {count} other worktree{}. Remove them before moving files into Git LFS.",
+                if *count == 1 { "" } else { "s" }
+            ),
+            Self::NoCommits => "There's no history to move files in yet.".to_owned(),
             other => other.message(),
         }
     }

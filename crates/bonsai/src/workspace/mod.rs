@@ -70,6 +70,7 @@ use crate::{
     hosted::{HostedEnv, HostedEvent, HostedKind, HostedView},
     inbox_view::{InboxEvent, InboxScope, InboxView},
     insights_view::{InsightsEvent, InsightsView},
+    lfs_sheet::{LfsEvent, LfsSheet},
     new_issue_sheet::{NewIssueEvent, NewIssueSheet},
     publish_sheet::{PublishEvent, PublishSheet},
     purge_sheet::{PurgeEvent, PurgeSheet, backup_dir},
@@ -235,6 +236,8 @@ pub struct Workspace {
     purge_events: Option<Subscription>,
     authors_handle: DialogHandle,
     authors: Option<(Entity<AuthorsSheet>, Subscription)>,
+    lfs_handle: DialogHandle,
+    lfs: Option<(Entity<LfsSheet>, Subscription)>,
     rebase_handle: DialogHandle,
     rebase: Option<Entity<RebaseSheet>>,
     rebase_events: Option<Subscription>,
@@ -404,6 +407,8 @@ impl Workspace {
             purge_events: None,
             authors_handle: DialogHandle::new(false),
             authors: None,
+            lfs_handle: DialogHandle::new(false),
+            lfs: None,
             rebase_handle: DialogHandle::new(false),
             rebase: None,
             rebase_events: None,
@@ -1588,6 +1593,44 @@ impl Workspace {
         self.authors = Some((sheet, events));
         self.authors_handle.open(window, cx);
         cx.notify();
+    }
+
+    /// Opens Move Files into Git LFS for the active repository.
+    pub fn show_move_into_lfs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().cloned().filter(|_| !self.welcome) else {
+            return;
+        };
+        let backups = backup_dir(self.session_path.as_deref());
+        let sheet = cx.new(|cx| LfsSheet::new(model, backups, window, cx));
+        let events =
+            cx.subscribe_in(
+                &sheet,
+                window,
+                |this, _, event: &LfsEvent, window, cx| match event {
+                    LfsEvent::Dismissed => {
+                        this.lfs_handle.close(window, cx);
+                        this.lfs = None;
+                        cx.notify();
+                    }
+                },
+            );
+        self.lfs = Some((sheet, events));
+        self.lfs_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn lfs_sheet(&self) -> Option<&Entity<LfsSheet>> {
+        self.lfs.as_ref().map(|(sheet, _)| sheet)
+    }
+
+    fn on_move_into_lfs(
+        &mut self,
+        _: &commands::MoveIntoLfs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_move_into_lfs(window, cx);
     }
 
     #[must_use]
@@ -4200,6 +4243,19 @@ impl Workspace {
                     .is_some_and(|sheet| sheet.read(cx).is_running())
             },
         )
+    }
+
+    fn render_lfs(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let content = self.lfs.as_ref().map(|(sheet, _)| sheet.clone());
+        let popup = dialog_popup("workspace.lfs.popup", "Move Files into Git LFS", cx)
+            .max_w(px(620.))
+            .when_some(content.clone(), gpui_kit::ParentElement::child);
+        dialog("workspace.lfs", &self.lfs_handle, popup, window, cx).on_cancel(move |_, _, cx| {
+            // A running rewrite can't be interrupted safely.
+            !content
+                .as_ref()
+                .is_some_and(|sheet| sheet.read(cx).is_running())
+        })
     }
 
     fn render_authors(
@@ -7173,6 +7229,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_push))
             .on_action(cx.listener(Self::on_purge))
             .on_action(cx.listener(Self::on_fix_authors))
+            .on_action(cx.listener(Self::on_move_into_lfs))
             .on_action(cx.listener(Self::on_scan_history))
             .on_action(cx.listener(Self::on_start_bisect))
             .on_action(cx.listener(Self::on_add_submodule))
@@ -7222,6 +7279,7 @@ impl Render for Workspace {
             .child(self.render_new_repo(window, cx))
             .child(self.render_purge(window, cx))
             .child(self.render_authors(window, cx))
+            .child(self.render_lfs(window, cx))
             .child(self.render_rebase(window, cx))
             .child(self.render_accounts(window, cx))
             .child(self.render_settings(window, cx))
