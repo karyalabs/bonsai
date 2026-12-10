@@ -364,24 +364,37 @@ impl Repository {
     /// [`Self::rebase`], keeping merge commits (`--rebase-merges`) or
     /// flattening them, whatever `rebase.rebaseMerges` says.
     pub fn rebase_keeping_merges(&self, onto: &str, keep_merges: bool) -> Result<Integration> {
+        self.rebase_with(onto, keep_merges, false)
+    }
+
+    /// [`Self::rebase_keeping_merges`], replaying even the commits `onto`
+    /// already has a copy of when `reapply_copies` is set
+    /// (`--reapply-cherry-picks`), instead of leaving them out unseen.
+    /// Git still drops each one whose changes are all on `onto`, so only
+    /// copies `onto` changed or undid since are kept.
+    pub fn rebase_with(
+        &self,
+        onto: &str,
+        keep_merges: bool,
+        reapply_copies: bool,
+    ) -> Result<Integration> {
         if onto.starts_with('-') {
             return Err(Error::Refused(format!("{onto} isn't a branch or commit.")));
         }
-        let args: Vec<OsString> = if keep_merges {
-            vec![
-                "rebase".into(),
-                "--rebase-merges=no-rebase-cousins".into(),
-                onto.into(),
-            ]
+        let mut args: Vec<OsString> = if keep_merges {
+            vec!["rebase".into(), "--rebase-merges=no-rebase-cousins".into()]
         } else {
             // Older Git has no --no-rebase-merges, and ignores the setting.
             vec![
                 "-c".into(),
                 "rebase.rebaseMerges=false".into(),
                 "rebase".into(),
-                onto.into(),
             ]
         };
+        if reapply_copies {
+            args.push("--reapply-cherry-picks".into());
+        }
+        args.push(onto.into());
         self.integrate(args)
     }
 

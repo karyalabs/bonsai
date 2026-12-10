@@ -536,6 +536,10 @@ struct MergePreviewState {
     /// Whether Rebase from the menu keeps the branch's merges, which the
     /// commit-by-commit check can't replay.
     keeps_merges: bool,
+    /// Whether the Integrate dialog's rebase replays commits the revision
+    /// has copies of, once someone chose; unchosen, it does when the
+    /// revision changed or undid one of them since.
+    reapply_copies: Option<bool>,
 }
 
 impl Drop for MergePreviewState {
@@ -698,8 +702,14 @@ enum RebaseOutlook<'a> {
     Ready(&'a bonsai_git::RebasePreview),
 }
 
-/// The Integrate dialog's line for a rebase, and whether it warns.
-fn rebase_note(preview: &bonsai_git::RebasePreview) -> Option<(String, bool)> {
+/// The Integrate dialog's line for a rebase onto `target`, and whether
+/// it warns. `reapply` when the rebase replays the copies `target` changed
+/// or undid since.
+fn rebase_note(
+    preview: &bonsai_git::RebasePreview,
+    target: &str,
+    reapply: bool,
+) -> Option<(String, bool)> {
     let commits = |n: usize| {
         if n == 1 {
             "1 commit".to_owned()
@@ -707,6 +717,12 @@ fn rebase_note(preview: &bonsai_git::RebasePreview) -> Option<(String, bool)> {
             format!("{n} commits")
         }
     };
+    let left_out = preview
+        .left_out
+        .iter()
+        .filter(|c| !(reapply && c.still_changes))
+        .count()
+        + preview.emptied.len();
     Some(match &preview.stop {
         Some(stop) => (
             format!(
@@ -725,6 +741,13 @@ fn rebase_note(preview: &bonsai_git::RebasePreview) -> Option<(String, bool)> {
         ),
         None if preview.commits == 0 => (
             "Nothing to replay: the target already has the branch's changes".to_owned(),
+            false,
+        ),
+        None if preview.complete && left_out > 0 => (
+            format!(
+                "Replays {} without conflicts and leaves out {left_out} that {target} already has",
+                commits(preview.commits - preview.emptied.len())
+            ),
             false,
         ),
         None if preview.complete => (
@@ -1493,7 +1516,7 @@ impl RefsPanel {
                     this.show(RefDialog::Integrate { revision }, cx);
                     this.set_integrate_mode(IntegrateMode::Rebase, cx);
                 } else {
-                    this.rebase(revision, None, cx);
+                    this.rebase(revision, None, false, cx);
                 }
             });
         })
@@ -2318,19 +2341,102 @@ impl RefsPanel {
 
     /// Rebases onto `onto`, keeping merges as `keep_merges` says, or as
     /// suits the branch when it's `None`.
-    pub fn rebase(&mut self, onto: String, keep_merges: Option<bool>, cx: &mut Context<Self>) {
+    /// With `reapply_copies`, it also replays the commits `onto` has copies
+    /// of, so those `onto` changed or undid since are kept.
+    pub fn rebase(
+        &mut self,
+        onto: String,
+        keep_merges: Option<bool>,
+        reapply_copies: bool,
+        cx: &mut Context<Self>,
+    ) {
         let name = format!("Rebase onto {onto}");
         self.run(
             name,
             move |repository| {
-                match keep_merges {
-                    Some(keep) => repository.rebase_keeping_merges(&onto, keep),
-                    None => repository.rebase(&onto),
-                }
-                .map(|_| ())
+                let keep = match keep_merges {
+                    Some(keep) => keep,
+                    None => repository.branch_merges(&onto)?.keep_by_default(),
+                };
+                repository
+                    .rebase_with(&onto, keep, reapply_copies)
+                    .map(|_| ())
             },
             cx,
         );
+    }
+
+    /// Whether the Integrate dialog's rebase onto `revision` replays the
+    /// commits it has copies of: as chosen, or when it changed or undid
+    /// one of them since.
+    fn reapply_copies_for(&self, revision: &str) -> bool {
+        let Some(RebaseOutlook::Ready(preview)) = self.rebase_outlook(revision) else {
+            return false;
+        };
+        let undone = preview.left_out.iter().any(|c| c.still_changes);
+        undone
+            && self
+                .merge_preview
+                .as_ref()
+                .and_then(|p| p.reapply_copies)
+                .unwrap_or(true)
+    }
+
+    /// For a rebase in the Integrate dialog onto a revision that has copies
+    /// of some of the branch's commits but changed or undid them since:
+    /// the label and hint of the choice to replay them, and whether it's
+    /// checked.
+    fn copies_choice(&self, open: &RefDialog) -> Option<(String, String, bool)> {
+        let RefDialog::Integrate { revision } = open else {
+            return None;
+        };
+        if self.integrate_mode != IntegrateMode::Rebase
+            || (self.leave_out_rewritten && self.rewrite_for(revision).is_some())
+        {
+            return None;
+        }
+        let Some(RebaseOutlook::Ready(preview)) = self.rebase_outlook(revision) else {
+            return None;
+        };
+        let undone: Vec<&bonsai_git::LeftOut> = preview
+            .left_out
+            .iter()
+            .filter(|c| c.still_changes)
+            .collect();
+        if undone.is_empty() {
+            return None;
+        }
+        let count = undone.len();
+        let shown: Vec<String> = undone
+            .iter()
+            .take(3)
+            .map(|c| format!("\u{201c}{}\u{201d}", c.summary))
+            .collect();
+        let more = count.saturating_sub(shown.len());
+        let names = if more > 0 {
+            format!("{} and {more} more", shown.join(", "))
+        } else {
+            shown.join(", ")
+        };
+        let label = if count == 1 {
+            format!("Keep 1 commit {revision} undid or changed")
+        } else {
+            format!("Keep {count} commits {revision} undid or changed")
+        };
+        let (verb, object) = if count == 1 {
+            ("is", "it")
+        } else {
+            ("are", "them")
+        };
+        let hint = format!(
+            "{names} {verb} on {revision} too, but {revision} undid or changed {object} since. Checked, {object} {verb_replayed} on top, as merging would keep {object}; unchecked, the rebase leaves {object} out and this branch loses those changes.",
+            verb_replayed = if count == 1 {
+                "is replayed"
+            } else {
+                "are replayed"
+            },
+        );
+        Some((label, hint, self.reapply_copies_for(revision)))
     }
 
     pub fn reset(&mut self, target: String, mode: ResetMode, cx: &mut Context<Self>) {
@@ -3127,14 +3233,14 @@ impl RefsPanel {
                 }
                 IntegrateMode::Rebase => {
                     let keep = self.keep_merges_for(&revision);
-                    match self
+                    if let Some(rewrite) = self
                         .rewrite_for(&revision)
                         .filter(|_| self.leave_out_rewritten)
                     {
-                        Some(rewrite) => {
-                            self.rebase_from_fork_point(revision, rewrite.fork_point, keep, cx);
-                        }
-                        None => self.rebase(revision, keep, cx),
+                        self.rebase_from_fork_point(revision, rewrite.fork_point, keep, cx);
+                    } else {
+                        let reapply = self.reapply_copies_for(&revision);
+                        self.rebase(revision, keep, reapply, cx);
                     }
                 }
             },
@@ -4302,6 +4408,7 @@ impl RefsPanel {
             rebase: None,
             cancel,
             keeps_merges: false,
+            reapply_copies: None,
         });
         let repository = self.model.read(cx).repository().clone();
         let rebase_repository = repository.clone();
@@ -4383,7 +4490,9 @@ impl RefsPanel {
                 RebaseOutlook::Checking => {
                     Some(("Checking each commit for conflicts…".to_owned(), false))
                 }
-                RebaseOutlook::Ready(preview) => rebase_note(preview),
+                RebaseOutlook::Ready(preview) => {
+                    rebase_note(preview, revision, self.reapply_copies_for(revision))
+                }
             };
             if note.is_some() {
                 return note;
@@ -6027,6 +6136,34 @@ impl RefsPanel {
                     )
                 },
             )
+            .when_some(self.copies_choice(&open), |this, (label, hint, checked)| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .text_sm()
+                                .child(
+                                    Checkbox::new("refs.dialog.reapply-copies")
+                                        .checked(checked)
+                                        .aria_label(label.clone())
+                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                            if let Some(preview) = this.merge_preview.as_mut() {
+                                                preview.reapply_copies = Some(*checked);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(label),
+                        )
+                        .child(div().text_xs().text_color(c.muted_foreground).child(hint)),
+                )
+            })
             .when_some(
                 self.keep_merges_choice(&open, &current),
                 |this, (hint, kept)| {
@@ -8763,5 +8900,60 @@ mod tests {
         panel.update_in(cx, RefsPanel::confirm);
         cx.run_until_parked();
         assert!(!app.join("vendor/lib").exists());
+    }
+}
+
+#[cfg(test)]
+mod rebase_note_tests {
+    use bonsai_git::{LeftOut, Oid, RebasePreview};
+
+    use super::rebase_note;
+
+    fn left_out(summary: &str, still_changes: bool) -> LeftOut {
+        LeftOut {
+            oid: Oid::new("0".repeat(40)),
+            summary: summary.to_owned(),
+            still_changes,
+        }
+    }
+
+    #[test]
+    fn counts_what_a_rebase_leaves_out() {
+        let preview = RebasePreview {
+            commits: 3,
+            behind: 2,
+            ahead: 5,
+            complete: true,
+            left_out: vec![left_out("x", false), left_out("y", true)],
+            emptied: vec![left_out("z", false)],
+            ..RebasePreview::default()
+        };
+        assert_eq!(
+            rebase_note(&preview, "main", false),
+            Some((
+                "Replays 2 commits without conflicts and leaves out 3 that main already has"
+                    .to_owned(),
+                false
+            ))
+        );
+        // Replaying the copy main undid leaves out one fewer.
+        assert_eq!(
+            rebase_note(&preview, "main", true).map(|(note, _)| note),
+            Some(
+                "Replays 2 commits without conflicts and leaves out 2 that main already has"
+                    .to_owned()
+            )
+        );
+        let plain = RebasePreview {
+            commits: 1,
+            behind: 1,
+            ahead: 1,
+            complete: true,
+            ..RebasePreview::default()
+        };
+        assert_eq!(
+            rebase_note(&plain, "main", false).map(|(note, _)| note),
+            Some("Replays 1 commit without conflicts".to_owned())
+        );
     }
 }

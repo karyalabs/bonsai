@@ -42,6 +42,13 @@ pub struct RebasePreview {
     /// Whether every commit was tried: long branches are tried up to a
     /// limit.
     pub complete: bool,
+    /// Commits the target already has a copy of, found by their changes
+    /// (`--cherry-mark`), which a rebase leaves out, oldest first.
+    pub left_out: Vec<LeftOut>,
+    /// Commits replayed without conflicts whose changes the target already
+    /// has by then, which a rebase drops for leaving nothing to commit,
+    /// oldest first. Commits that were empty to begin with are kept.
+    pub emptied: Vec<LeftOut>,
 }
 
 impl RebasePreview {
@@ -59,6 +66,24 @@ impl RebasePreview {
         self.ahead == 0 && self.behind > 0
     }
 }
+
+/// A commit a rebase would leave out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftOut {
+    pub oid: crate::Oid,
+    pub summary: String,
+    /// Whether replaying it onto the target would still change something,
+    /// or meet conflicts: the target has a copy, but changed or undid it
+    /// since, so leaving it out loses some of it here. Always `false` for
+    /// [`RebasePreview::emptied`], and for commits past
+    /// [`LEFT_OUT_CHECKED`].
+    pub still_changes: bool,
+}
+
+/// How many of the commits the target already has
+/// [`Repository::rebase_preview`] replays onto it, to see whether the
+/// target still has all of each.
+pub const LEFT_OUT_CHECKED: usize = 20;
 
 /// What replaying one commit onto another would leave.
 pub(crate) enum Replayed {
@@ -117,6 +142,8 @@ impl Repository {
                 .map_err(|_| Error::Refused(format!("Git counted {text:?} commits.")))
         };
         let onto = format!("{onto}^{{commit}}");
+        // `=` marks a commit the target has a copy of, which a rebase
+        // leaves out unless told to reapply it; `>` one it replays.
         let listed = git.run(
             &command(&[
                 "rev-list",
@@ -124,18 +151,25 @@ impl Repository {
                 "--topo-order",
                 "--no-merges",
                 "--right-only",
-                "--cherry-pick",
-                "--format=%H%x00%s",
+                "--cherry-mark",
+                "--format=%m%H%x00%s",
                 "--no-commit-header",
                 &format!("{onto}...HEAD"),
             ])
             .env("GIT_NO_LAZY_FETCH", "1"),
         )?;
         let listed = listed.stdout_lossy();
-        let commits: Vec<(&str, &str)> = listed
-            .lines()
-            .filter_map(|line| line.split_once('\0'))
-            .collect();
+        let mut commits: Vec<(&str, &str)> = Vec::new();
+        let mut copies: Vec<(&str, &str)> = Vec::new();
+        for line in listed.lines() {
+            let Some((oid, summary)) = line.split_once('\0') else {
+                continue;
+            };
+            match oid.strip_prefix('=') {
+                Some(oid) => copies.push((oid, summary)),
+                None => commits.push((oid.trim_start_matches(['>', '+']), summary)),
+            }
+        }
         let mut preview = RebasePreview {
             commits: commits.len(),
             behind: count(format!("HEAD..{onto}"), false)?,
@@ -143,8 +177,17 @@ impl Repository {
             merges: count(format!("{onto}..HEAD"), true)?,
             stop: None,
             complete: commits.len() <= REBASE_PREVIEW_LIMIT,
+            left_out: copies
+                .iter()
+                .map(|(oid, summary)| LeftOut {
+                    oid: crate::Oid::new(*oid),
+                    summary: (*summary).to_owned(),
+                    still_changes: false,
+                })
+                .collect(),
+            emptied: Vec::new(),
         };
-        if commits.is_empty() || preview.up_to_date() {
+        if (commits.is_empty() && copies.is_empty()) || preview.up_to_date() {
             return Ok(preview);
         }
         let scratch = ScratchObjects::new(self, git)?;
@@ -153,11 +196,52 @@ impl Repository {
             .stdout_lossy()
             .trim()
             .to_owned();
+        let tree_of = |commit: &str| -> Result<String> {
+            Ok(git
+                .run(&command(&[
+                    "rev-parse",
+                    "--verify",
+                    &format!("{commit}^{{tree}}"),
+                ]))?
+                .stdout_lossy()
+                .trim()
+                .to_owned())
+        };
+        let onto_tree = tree_of(&base)?;
+        // A copy the target changed or undid since still changes something
+        // replayed onto it, so leaving it out would lose that here.
+        for left_out in preview.left_out.iter_mut().take(LEFT_OUT_CHECKED) {
+            if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+                return Err(Error::Cancelled);
+            }
+            left_out.still_changes = match self.replay_commit(
+                git,
+                &base,
+                left_out.oid.as_str(),
+                Some(&scratch),
+                cancel,
+            )? {
+                Replayed::Tree(tree) => tree != onto_tree,
+                Replayed::Conflicts(_) => true,
+            };
+        }
+        let mut base_tree = onto_tree;
         for (index, (oid, summary)) in commits.iter().take(REBASE_PREVIEW_LIMIT).enumerate() {
             if cancel.is_some_and(crate::CancelToken::is_cancelled) {
                 return Err(Error::Cancelled);
             }
             match self.replay_commit(git, &base, oid, Some(&scratch), cancel)? {
+                // Nothing left to change: a rebase drops it, unless it was
+                // empty to begin with, which it keeps.
+                Replayed::Tree(tree)
+                    if tree == base_tree && tree_of(oid)? != tree_of(&format!("{oid}^"))? =>
+                {
+                    preview.emptied.push(LeftOut {
+                        oid: crate::Oid::new(*oid),
+                        summary: (*summary).to_owned(),
+                        still_changes: false,
+                    });
+                }
                 Replayed::Tree(tree) => {
                     let made = git.run(
                         &scratch
@@ -178,6 +262,7 @@ impl Repository {
                             .env("GIT_COMMITTER_DATE", "@0 +0000"),
                     )?;
                     made.stdout_lossy().trim().clone_into(&mut base);
+                    base_tree = tree;
                 }
                 Replayed::Conflicts(files) => {
                     preview.stop = Some(RebaseStop {

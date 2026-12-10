@@ -126,3 +126,66 @@ fn replays_a_branch_commit_by_commit_to_find_where_a_rebase_stops() {
     // Nothing moved.
     assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "main\n");
 }
+
+#[test]
+fn finds_the_commits_a_rebase_leaves_out_and_keeps_the_ones_the_target_undid() {
+    use bonsai_git::REBASE_PREVIEW_SINCE;
+    if git().version() < REBASE_PREVIEW_SINCE {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    commit(root, "a", "one\n");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "x", "x\n");
+    commit(root, "y", "y\n");
+    commit(root, "z", "z\n");
+    commit(root, "w", "w\n");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "m", "m\n");
+    // main takes copies of x and y, then undoes y; it also adds z along
+    // with something else, so that commit isn't a copy, but leaves
+    // nothing to change.
+    run(root, &["cherry-pick", "feature~3"]);
+    run(root, &["cherry-pick", "feature~2"]);
+    run(root, &["revert", "--no-edit", "HEAD"]);
+    std::fs::write(root.join("z"), "z\n").unwrap();
+    commit(root, "q", "q\n");
+    run(root, &["switch", "-q", "feature"]);
+
+    let preview = repository.rebase_preview("main", None).unwrap();
+    let left_out: Vec<(&str, bool)> = preview
+        .left_out
+        .iter()
+        .map(|c| (c.summary.as_str(), c.still_changes))
+        .collect();
+    assert_eq!(left_out, [("x", false), ("y", true)]);
+    let emptied: Vec<&str> = preview.emptied.iter().map(|c| c.summary.as_str()).collect();
+    assert_eq!(emptied, ["z"]);
+    assert_eq!(preview.commits, 2);
+    assert_eq!(preview.stop, None);
+
+    // A plain rebase loses y, which main undid; replaying copies keeps it,
+    // and still leaves out x, whose changes main has.
+    run(root, &["config", "user.name", "Test"]);
+    run(root, &["config", "user.email", "test@example.com"]);
+    run(root, &["config", "commit.gpgsign", "false"]);
+    run(root, &["branch", "plain"]);
+    repository.rebase_with("main", false, true).unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("y")).unwrap(), "y\n");
+    let log = |range: &str| {
+        let out = git()
+            .run(&git().command(["log", "--format=%s", range]).cwd(root))
+            .unwrap();
+        out.stdout_lossy()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(log("main..HEAD"), ["w", "y"]);
+    run(root, &["switch", "-q", "plain"]);
+    repository.rebase_with("main", false, false).unwrap();
+    assert_eq!(log("main..HEAD"), ["w"]);
+    assert!(!root.join("y").exists());
+}
