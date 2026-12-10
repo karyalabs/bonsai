@@ -63,6 +63,15 @@ fn packs_loose_objects() {
     // then has nothing left to do.
     assert_eq!(after.path_index, PathIndex::Built);
     assert!(!after.worth_optimizing());
+    // And a reachability bitmap, for exact, quick sizes.
+    let bitmaps = || {
+        std::fs::read_dir(root.join(".git/objects/pack"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|e| e == "bitmap"))
+            .count()
+    };
+    assert_eq!(bitmaps(), 1);
 
     // A split commit-graph chain counts once every layer has them.
     let git = |args: &[&str]| {
@@ -109,6 +118,12 @@ fn packs_loose_objects() {
     let stats = repository.storage_stats().unwrap();
     assert_eq!(stats.path_index, PathIndex::Unavailable);
     assert!(!stats.worth_optimizing());
+
+    // A choice in the config stands.
+    git(&["config", "repack.writeBitmaps", "false"]);
+    repository.optimize(false).unwrap();
+    assert_eq!(bitmaps(), 0);
+    git(&["config", "--unset", "repack.writeBitmaps"]);
 
     // A locked graph doesn't undo the packing.
     git(&["config", "--unset", "core.commitGraph"]);

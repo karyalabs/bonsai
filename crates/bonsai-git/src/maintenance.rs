@@ -305,7 +305,14 @@ impl Repository {
         let git = self.git();
         let prune = prune_before.map(|seconds| format!("--prune=@{seconds}"));
         // The graph is written below, with the filters, so not twice.
-        let mut args = vec!["-c", "gc.writeCommitGraph=false", "gc", "--quiet"];
+        let mut args = vec!["-c", "gc.writeCommitGraph=false"];
+        // A reachability bitmap makes Where the Room Goes exact and quick,
+        // and pushes count faster. Git writes one only for bare
+        // repositories unless told; a choice in the config stands.
+        if self.wants_bitmap() {
+            args.extend(["-c", "repack.writeBitmaps=true"]);
+        }
+        args.extend(["gc", "--quiet"]);
         if let Some(prune) = &prune {
             args.push(prune);
         }
@@ -321,6 +328,29 @@ impl Repository {
                 .cwd(self.root()),
         );
         Ok(())
+    }
+
+    /// Whether Optimize should write a reachability bitmap: nobody chose
+    /// either way, and every object is in this repository (no alternates,
+    /// not a partial clone), as a bitmap must cover.
+    fn wants_bitmap(&self) -> bool {
+        let git = self.git();
+        let chosen = git
+            .run_unchecked(
+                &git.command(["config", "--get", "repack.writeBitmaps"])
+                    .cwd(self.root()),
+            )
+            .is_ok_and(|output| !output.stdout_lossy().trim().is_empty());
+        let alternates = git
+            .run(
+                &git.command(["rev-parse", "--git-path", "objects/info/alternates"])
+                    .cwd(self.root()),
+            )
+            .is_ok_and(|output| self.root().join(output.stdout_lossy().trim()).exists());
+        !chosen
+            && !alternates
+            && !self.is_partial().unwrap_or(true)
+            && !self.is_shallow().unwrap_or(true)
     }
 
     /// Whether Git keeps no commit-graph here and writes none when asked,
