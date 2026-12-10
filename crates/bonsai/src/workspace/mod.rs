@@ -2811,6 +2811,16 @@ impl Workspace {
         let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
             return;
         };
+        // A run in progress stays: show it again rather than start over.
+        if self
+            .test_commits
+            .as_ref()
+            .is_some_and(|(dialog, _)| dialog.read(cx).model() == &model)
+        {
+            self.test_commits_handle.open(window, cx);
+            cx.notify();
+            return;
+        }
         let dialog = cx.new(|cx| TestCommitsDialog::new(model, window, cx));
         let events = cx.subscribe_in(
             &dialog,

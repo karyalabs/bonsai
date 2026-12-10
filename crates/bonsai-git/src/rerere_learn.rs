@@ -110,7 +110,7 @@ const MARKER: &str = "bonsai-rerere-learn";
 
 /// Whether the process with ID `pid` may still be running: only a clear
 /// "no such process" says it isn't.
-pub(crate) fn alive(pid: u32) -> bool {
+fn alive(pid: u32) -> bool {
     if pid == std::process::id() {
         return true;
     }

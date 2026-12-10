@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use sha1::Digest as _;
 
-use crate::rerere_learn::{alive, with_config};
+use crate::rerere_learn::with_config;
 use crate::{CancelToken, Error, Git, Oid, Repository, Result};
 
 /// A commit to test.
@@ -109,6 +109,10 @@ pub const MOST_COMMITS: usize = 500;
 /// it alone and Bonsai's worktree list knows it.
 pub const TEST_WORKTREE_REASON: &str = "Bonsai tests commits here";
 
+/// How the test worktree's folder name starts, so its record under
+/// `worktrees/` is easy to tell apart.
+pub const TEST_WORKTREE_PREFIX: &str = "bonsai-test-";
+
 /// Exit codes that say the command couldn't run at all (not found, not
 /// executable): not worth remembering against the files.
 const COULD_NOT_RUN: [i32; 2] = [126, 127];
@@ -137,6 +141,9 @@ impl Repository {
                 .cwd(self.root()),
             )?;
             if !found.status.success() {
+                if revision == head && head == "HEAD" {
+                    return Err(Error::Refused("This branch has no commits yet.".to_owned()));
+                }
                 return Err(Error::Refused(format!("“{revision}” isn't a commit here.")));
             }
         }
@@ -267,7 +274,7 @@ impl Repository {
             .map_or_else(|| "repository".into(), |name| name.to_string_lossy());
         cache
             .join(short_hash(common.as_os_str().as_encoded_bytes()))
-            .join(name.as_ref())
+            .join(format!("{TEST_WORKTREE_PREFIX}{name}"))
     }
 
     /// Earlier results of `command` for `commits`, by index.
@@ -361,6 +368,7 @@ impl Repository {
     /// When a run is testing commits, or Git can't remove it.
     pub fn remove_test_worktree(&self, path: &Path) -> Result<()> {
         let _claim = RunLock::claim(&self.bonsai_dir().join("test.lock"))?;
+        let path = &real_path(path);
         if let Some(admin) = self.test_worktree_admin(path) {
             let git = self.git();
             let removed = git.run_unchecked(
@@ -388,13 +396,16 @@ impl Repository {
     }
 
     /// Git's record of the test worktree at `path` (its folder under
-    /// `worktrees/`), when Git has one: found by where its `gitdir` points.
+    /// `worktrees/`), when Git has one: found by where its `gitdir` points,
+    /// symbolic links and relative paths resolved.
     fn test_worktree_admin(&self, path: &Path) -> Option<PathBuf> {
-        let wanted = path.join(".git");
+        let wanted = real_path(&path.join(".git"));
         let entries = std::fs::read_dir(self.common_dir().join("worktrees")).ok()?;
         entries.flatten().map(|entry| entry.path()).find(|admin| {
-            std::fs::read_to_string(admin.join("gitdir"))
-                .is_ok_and(|gitdir| Path::new(gitdir.trim()) == wanted)
+            std::fs::read_to_string(admin.join("gitdir")).is_ok_and(|gitdir| {
+                let gitdir = Path::new(gitdir.trim());
+                real_path(&admin.join(gitdir)) == wanted
+            })
         })
     }
 
@@ -414,6 +425,15 @@ impl Repository {
                 ("advice.detachedHead", "false".into()),
             ],
         );
+        // Git records the real path; a symbolic link in the cache path
+        // (/var on macOS) would otherwise hide the record next time.
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let path = &real_path(path);
         let admin = self.test_worktree_admin(path);
         if admin.is_none() || !path.join(".git").is_file() {
             if let Some(admin) = admin {
@@ -421,12 +441,6 @@ impl Repository {
                 let _ = std::fs::remove_dir_all(admin);
             }
             let _ = std::fs::remove_dir_all(path);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|source| Error::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                })?;
-            }
             git.run(
                 &git.command([
                     OsString::from("worktree"),
@@ -457,11 +471,16 @@ impl Repository {
         // A cancelled checkout leaves Git's lock behind.
         let _ = std::fs::remove_file(Path::new(&admin).join("index.lock"));
         // A new worktree takes on a sparse checkout's patterns: test every
-        // file the commit has.
+        // file the commit has. Its own config only: the repository's
+        // already has worktree config on, or it wouldn't be sparse here.
         if Path::new(&admin).join("info/sparse-checkout").exists() {
-            let _ = git.run_unchecked(&git.command(["sparse-checkout", "disable"]).cwd(path));
+            let _ = git.run_unchecked(
+                &git.command(["config", "--worktree", "core.sparseCheckout", "false"])
+                    .cwd(path),
+            );
+            let _ = std::fs::remove_file(Path::new(&admin).join("info/sparse-checkout"));
         }
-        Ok((path.to_path_buf(), git))
+        Ok((path.clone(), git))
     }
 
     fn results_dir(&self) -> PathBuf {
@@ -572,7 +591,8 @@ fn check_out(
     // stays unless asked.
     run(&["clean", if clean_build { "-ffdqx" } else { "-ffdq" }])?;
     if path.join(".gitmodules").exists() {
-        // Only the submodules the repository itself set up: no clones.
+        // The submodules the repository set up (not every one listed),
+        // cloned into the test copy the first time.
         run(&["submodule", "update", "--recursive", "--force", "--quiet"])?;
         run(&[
             "submodule",
@@ -616,7 +636,7 @@ fn run_test(
         path: log.0.clone(),
         source,
     };
-    let file = std::fs::File::create(&log.0).map_err(io)?;
+    let file = std::fs::File::create_new(&log.0).map_err(io)?;
     let file_err = file.try_clone().map_err(io)?;
     let mut process = std::process::Command::new(program);
     process
@@ -673,6 +693,9 @@ fn run_test(
         }
     };
     let duration = started.elapsed();
+    // Servers or watchers it left running would stay in the worktree
+    // through the next checkout.
+    crate::runner::kill_group(child.id());
     let text = read_tail(&log.0);
     let outcome = match status.code() {
         Some(0) => TestOutcome::Passed,
@@ -768,10 +791,10 @@ pub fn plain_text(text: &str) -> String {
     out
 }
 
-/// One run at a time per repository, across windows and processes: a file
-/// holding the running process's ID, taken over only when that process is
-/// gone.
-struct RunLock(PathBuf);
+/// One run at a time per repository, across windows and processes: an
+/// exclusive lock on a file, which the system lets go of when the process
+/// ends however it ends. The file itself stays.
+struct RunLock(#[allow(dead_code)] std::fs::File);
 
 impl RunLock {
     fn claim(path: &Path) -> Result<Self> {
@@ -781,43 +804,36 @@ impl RunLock {
                 source,
             })?;
         }
-        let busy =
-            || Error::Refused("Bonsai is already testing commits in this repository.".to_owned());
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(mut file) => {
-                    use std::io::Write as _;
-                    let _ = write!(file, "{}", std::process::id());
-                    return Ok(Self(path.to_path_buf()));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let holder = std::fs::read_to_string(path)
-                        .ok()
-                        .and_then(|text| text.trim().parse::<u32>().ok());
-                    if holder.is_some_and(alive) {
-                        return Err(busy());
-                    }
-                    let _ = std::fs::remove_file(path);
-                }
-                Err(source) => {
-                    return Err(Error::Io {
-                        path: path.to_path_buf(),
-                        source,
-                    });
-                }
-            }
+        let io = |source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .map_err(io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Err(Error::Refused(
+                "Bonsai is already testing commits in this repository.".to_owned(),
+            )),
+            Err(std::fs::TryLockError::Error(source)) => Err(io(source)),
         }
-        Err(busy())
     }
 }
 
-impl Drop for RunLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// `path` with symbolic links resolved, as far as it exists.
+fn real_path(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            real_path(parent).join(name)
+        }
+        _ => path.to_path_buf(),
     }
 }
 

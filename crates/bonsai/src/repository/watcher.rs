@@ -100,9 +100,23 @@ fn is_relevant(path: &Path, git_dir: &Path) -> bool {
         return !matches!(first, "objects" | "logs" | "lfs")
             && !first.starts_with("bonsai-function-context.")
             && !first.starts_with(bonsai_git::SCRATCH_PREFIX)
-            && !inside.starts_with(bonsai_git::HISTORY_REFS);
+            && !inside.starts_with(bonsai_git::HISTORY_REFS)
+            && !is_test_run(inside);
     }
     true
+}
+
+/// What testing commits writes: its results, its saved command and the
+/// test worktree's record, which a checkout per commit keeps changing.
+fn is_test_run(inside: &Path) -> bool {
+    let mut parts = inside
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy());
+    match (parts.next().as_deref(), parts.next().as_deref()) {
+        (Some("bonsai"), Some(name)) => name.starts_with("test"),
+        (Some("worktrees"), Some(name)) => name.starts_with(bonsai_git::TEST_WORKTREE_PREFIX),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -125,6 +139,22 @@ mod tests {
         ));
         assert!(!is_relevant(
             Path::new("/r/.git/refs/bonsai/history/main/000000001000"),
+            git_dir
+        ));
+        assert!(!is_relevant(
+            Path::new("/r/.git/bonsai/test-results/ab12/cd34"),
+            git_dir
+        ));
+        assert!(!is_relevant(
+            Path::new("/r/.git/worktrees/bonsai-test-r/HEAD"),
+            git_dir
+        ));
+        assert!(is_relevant(
+            Path::new("/r/.git/worktrees/feature/HEAD"),
+            git_dir
+        ));
+        assert!(is_relevant(
+            Path::new("/r/.git/bonsai/got-stashes"),
             git_dir
         ));
         assert!(!is_relevant(

@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    repository::RepositoryModel,
+    repository::{RepositoryEvent, RepositoryModel},
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
         checkbox::Checkbox,
@@ -43,6 +43,7 @@ pub enum RowState {
     Done(TestResult),
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct TestCommitsDialog {
     model: Entity<RepositoryModel>,
     base: Entity<InputState>,
@@ -54,6 +55,15 @@ pub struct TestCommitsDialog {
     merged_in: bool,
     clean_build: bool,
     running: Option<CancelToken>,
+    /// The command the current run tests with, as it was when it started.
+    run_command: Option<String>,
+    /// Whether the commits are being listed, so Run waits for the list.
+    loading: bool,
+    /// Whether the person picked the commit shown, so the run stops
+    /// moving the selection along.
+    pinned: bool,
+    /// Whether a test copy exists to remove.
+    has_worktree: bool,
     /// Where test worktrees go: Bonsai's cache, unless a test says.
     worktree_root: PathBuf,
     error: Option<SharedString>,
@@ -86,6 +96,21 @@ fn command_file(repository: &Repository) -> PathBuf {
     repository.common_dir().join("bonsai").join("test-command")
 }
 
+/// How much output the pane shows: the end, where failures are.
+const OUTPUT_LINES: usize = 60;
+
+fn last_lines(text: &str) -> String {
+    let text = text.trim_end();
+    match text
+        .char_indices()
+        .filter(|(_, ch)| *ch == '\n')
+        .nth_back(OUTPUT_LINES - 1)
+    {
+        Some((at, _)) => format!("…\n{}", &text[at + 1..]),
+        None => text.to_owned(),
+    }
+}
+
 fn duration(duration: Duration) -> String {
     let seconds = duration.as_secs();
     if seconds < 60 {
@@ -102,14 +127,10 @@ impl TestCommitsDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let repository = model.read(cx).repository().clone();
-        let base_text = repository.default_test_base().unwrap_or_default();
         let command_text = std::fs::read_to_string(command_file(&repository))
             .map_or_default(|text| text.trim().to_owned());
         let base = cx.new(|cx| {
-            let mut input =
-                InputState::new(window, cx).placeholder("A branch or commit, such as origin/main");
-            input.set_value(base_text, window, cx);
-            input
+            InputState::new(window, cx).placeholder("A branch or commit, such as origin/main")
         });
         let command = cx.new(|cx| {
             let mut input = InputState::new(window, cx)
@@ -120,16 +141,22 @@ impl TestCommitsDialog {
         let subscriptions = vec![
             cx.subscribe_in(&base, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.load(cx);
+                    this.load_soon(cx);
                 }
             }),
             cx.subscribe_in(&command, window, |this, _, event, _, cx| match event {
-                InputEvent::Change => this.load(cx),
+                InputEvent::Change => this.load_soon(cx),
                 InputEvent::PressEnter { .. } => this.run(false, cx),
                 _ => {}
             }),
+            // A commit, checkout or fetch changes what there is to test.
+            cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
+                if matches!(event, RepositoryEvent::SnapshotChanged) {
+                    this.load_soon(cx);
+                }
+            }),
         ];
-        let mut this = Self {
+        let this = Self {
             model,
             base,
             command,
@@ -140,12 +167,29 @@ impl TestCommitsDialog {
             merged_in: false,
             clean_build: false,
             running: None,
+            run_command: None,
+            loading: true,
+            pinned: false,
+            has_worktree: false,
             worktree_root: crate::session::cache_dir().join("test-worktrees"),
             error: None,
             generation: 0,
             _subscriptions: subscriptions,
         };
-        this.load(cx);
+        // Finding the branch to test against reads remotes: off the
+        // main thread, then listed once it's in the box.
+        let task = cx.background_spawn(async move { repository.default_test_base() });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = task.await.unwrap_or_default();
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.base.read(cx).value().is_empty() && !found.is_empty() {
+                    this.base
+                        .update(cx, |input, cx| input.set_value(found, window, cx));
+                }
+                this.load(cx);
+            });
+        })
+        .detach();
         this
     }
 
@@ -155,6 +199,11 @@ impl TestCommitsDialog {
             Some(Ok(range)) => &range.commits,
             _ => &[],
         }
+    }
+
+    #[must_use]
+    pub fn model(&self) -> &Entity<RepositoryModel> {
+        &self.model
     }
 
     #[must_use]
@@ -188,6 +237,28 @@ impl TestCommitsDialog {
         cx.notify();
     }
 
+    /// Lists the commits again after a pause, so typing doesn't start a
+    /// listing per key.
+    fn load_soon(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        self.loading = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation == generation {
+                    this.load(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn command_text(&self, cx: &Context<Self>) -> String {
         self.command.read(cx).value().trim().to_owned()
     }
@@ -199,30 +270,38 @@ impl TestCommitsDialog {
         }
         self.generation += 1;
         let generation = self.generation;
+        self.loading = true;
         let repository = self.model.read(cx).repository().clone();
         let base = self.base.read(cx).value().trim().to_owned();
         let command = self.command_text(cx);
         let first_parent = !self.merged_in;
+        let worktree = repository.test_worktree_in(&self.worktree_root);
         let task = cx.background_spawn(async move {
-            if base.is_empty() {
-                return Err("Choose what to test against, such as origin/main.".to_owned());
-            }
-            let range = repository
-                .commits_to_test(&base, "HEAD", first_parent)
-                .map_err(|error| error.to_string())?;
-            let cached = if command.is_empty() {
-                vec![None; range.commits.len()]
-            } else {
-                repository.cached_test_results(&command, &shell(), &range.commits)
-            };
-            Ok((range, cached))
+            let has_worktree = worktree.join(".git").exists();
+            let listed = (|| {
+                if base.is_empty() {
+                    return Err("Choose what to test against, such as origin/main.".to_owned());
+                }
+                let range = repository
+                    .commits_to_test(&base, "HEAD", first_parent)
+                    .map_err(|error| error.to_string())?;
+                let cached = if command.is_empty() {
+                    vec![None; range.commits.len()]
+                } else {
+                    repository.cached_test_results(&command, &shell(), &range.commits)
+                };
+                Ok((range, cached))
+            })();
+            (listed, has_worktree)
         });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (result, has_worktree) = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation || this.running.is_some() {
                     return;
                 }
+                this.loading = false;
+                this.has_worktree = has_worktree;
                 match result {
                     Ok((range, cached)) => {
                         this.rows = cached.into_iter().map(RowState::Idle).collect();
@@ -245,7 +324,7 @@ impl TestCommitsDialog {
     pub fn run(&mut self, again: bool, cx: &mut Context<Self>) {
         let command = self.command_text(cx);
         let commits = self.commits().to_vec();
-        if self.running.is_some() || command.is_empty() || commits.is_empty() {
+        if self.running.is_some() || self.loading || command.is_empty() || commits.is_empty() {
             return;
         }
         let repository = self.model.read(cx).repository().clone();
@@ -263,9 +342,12 @@ impl TestCommitsDialog {
         };
         let cancel = CancelToken::new();
         self.running = Some(cancel.clone());
+        self.run_command = Some(command.clone());
+        self.has_worktree = true;
         self.error = None;
         self.rows = vec![RowState::Waiting; commits.len()];
         self.selected = None;
+        self.pinned = false;
         let (sender, mut receiver) = mpsc::unbounded();
         cx.background_spawn(async move {
             let events = sender.clone();
@@ -331,11 +413,8 @@ impl TestCommitsDialog {
                     .map(|error| error.to_string().into());
                 // Commits the run didn't reach keep earlier results.
                 let repository = self.model.read(cx).repository().clone();
-                let cached = repository.cached_test_results(
-                    &self.command_text(cx),
-                    &shell(),
-                    self.commits(),
-                );
+                let command = self.run_command.take().unwrap_or_default();
+                let cached = repository.cached_test_results(&command, &shell(), self.commits());
                 for (row, cached) in self.rows.iter_mut().zip(cached) {
                     if matches!(row, RowState::Waiting | RowState::Running(_)) {
                         *row = RowState::Idle(cached);
@@ -349,15 +428,16 @@ impl TestCommitsDialog {
     /// Whether the output shown follows the run, rather than a commit the
     /// person picked that already failed.
     fn following(&self) -> bool {
-        self.selected.is_none_or(|selected| {
-            !matches!(
-                self.rows.get(selected),
-                Some(RowState::Done(TestResult {
-                    outcome: TestOutcome::Failed(_) | TestOutcome::NotCheckedOut,
-                    ..
-                }))
-            )
-        })
+        !self.pinned
+            && self.selected.is_none_or(|selected| {
+                !matches!(
+                    self.rows.get(selected),
+                    Some(RowState::Done(TestResult {
+                        outcome: TestOutcome::Failed(_) | TestOutcome::NotCheckedOut,
+                        ..
+                    }))
+                )
+            })
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
@@ -398,13 +478,14 @@ impl Render for TestCommitsDialog {
         let summary = match &self.range {
             None => "Listing commits…".to_owned(),
             Some(Err(error)) => error.to_string(),
+            Some(_) if self.loading && self.rows.is_empty() => "Listing commits…".to_owned(),
             Some(Ok(range)) if range.commits.is_empty() => {
                 "No commits to test: the branch has nothing that isn't in the base.".to_owned()
             }
             Some(Ok(range)) => {
                 let mut text = if range.total > range.commits.len() {
                     format!(
-                        "Testing the newest {} of {} commits, oldest first.",
+                        "Tests the newest {} of {} commits, oldest first.",
                         MOST_COMMITS, range.total
                     )
                 } else if range.total == 1 {
@@ -412,23 +493,22 @@ impl Render for TestCommitsDialog {
                 } else {
                     format!("{} commits, oldest first.", range.total)
                 };
-                let counts = self
-                    .rows
-                    .iter()
-                    .fold((0, 0), |(passed, failed), row| match row {
-                        RowState::Done(result) | RowState::Idle(Some(result)) => {
-                            match result.outcome {
-                                TestOutcome::Passed => (passed + 1, failed),
-                                TestOutcome::Failed(_) | TestOutcome::NotCheckedOut => {
-                                    (passed, failed + 1)
-                                }
-                                TestOutcome::Skipped => (passed, failed),
-                            }
+                let (mut passed, mut failed, mut skipped) = (0, 0, 0);
+                for row in &self.rows {
+                    if let RowState::Done(result) | RowState::Idle(Some(result)) = row {
+                        match result.outcome {
+                            TestOutcome::Passed => passed += 1,
+                            TestOutcome::Failed(_) | TestOutcome::NotCheckedOut => failed += 1,
+                            TestOutcome::Skipped => skipped += 1,
                         }
-                        _ => (passed, failed),
-                    });
-                if counts != (0, 0) {
-                    let _ = write!(text, " {} passed, {} failed.", counts.0, counts.1);
+                    }
+                }
+                if passed + failed + skipped > 0 {
+                    let _ = write!(text, " {passed} passed, {failed} failed");
+                    if skipped > 0 {
+                        let _ = write!(text, ", {skipped} skipped");
+                    }
+                    text.push('.');
                 }
                 text
             }
@@ -477,13 +557,14 @@ impl Render for TestCommitsDialog {
                 .when(selected, |row| row.bg(c.accent))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected = Some(index);
+                    this.pinned = true;
                     cx.notify();
                 }))
                 .child(div().w(px(14.)).text_color(mark_color).child(mark))
                 .child(
                     div()
                         .text_xs()
-                        .font_family("monospace")
+                        .font_family(theme.fonts.mono.clone())
                         .text_color(muted)
                         .child(commit.oid.as_str()[..7].to_owned()),
                 )
@@ -498,8 +579,10 @@ impl Render for TestCommitsDialog {
                 .child(div().text_xs().text_color(muted).child(status))
         });
         let output = self.selected.and_then(|index| match self.rows.get(index)? {
-            RowState::Running(text) => Some(text.clone()),
-            RowState::Done(result) | RowState::Idle(Some(result)) => Some(result.output.clone()),
+            RowState::Running(text) => Some(last_lines(text)),
+            RowState::Done(result) | RowState::Idle(Some(result)) => {
+                Some(last_lines(&result.output))
+            }
             _ => None,
         });
         let has_results = self
@@ -549,7 +632,7 @@ impl Render for TestCommitsDialog {
             .gap(px(12.))
             .child(dialog_title("test-commits.title", cx).child("Test Every Commit"))
             .child(dialog_description("test-commits.description", cx).child(
-                "Runs a command on each commit of this branch, in a separate copy of the repository, so you know every commit builds before you push. Exit 0 passes, 125 skips.",
+                "Runs a command on each commit of this branch, in a separate copy of the repository, so you know every commit builds before you push. A command that exits 0 passes, 125 skips the commit, and anything else fails.",
             ))
             .child(
                 div()
@@ -558,7 +641,7 @@ impl Render for TestCommitsDialog {
                     .gap(px(8.))
                     .text_sm()
                     .child(div().w(px(72.)).child("Since"))
-                    .child(div().flex_1().child(Input::new(&self.base).aria_label("Test commits since"))),
+                    .child(div().flex_1().child(Input::new(&self.base).disabled(running).aria_label("Test commits since"))),
             )
             .child(
                 div()
@@ -567,7 +650,7 @@ impl Render for TestCommitsDialog {
                     .gap(px(8.))
                     .text_sm()
                     .child(div().w(px(72.)).child("Command"))
-                    .child(div().flex_1().child(Input::new(&self.command).aria_label("Command to run"))),
+                    .child(div().flex_1().child(Input::new(&self.command).disabled(running).aria_label("Command to run"))),
             )
             .child(
                 div()
@@ -597,7 +680,7 @@ impl Render for TestCommitsDialog {
                         .rounded(px(6.))
                         .bg(c.muted)
                         .text_xs()
-                        .font_family("monospace")
+                        .font_family(theme.fonts.mono.clone())
                         .child(if text.trim().is_empty() {
                             "No output.".to_owned()
                         } else {
@@ -614,8 +697,8 @@ impl Render for TestCommitsDialog {
                         Button::new("test-commits.remove")
                             .variant(ButtonVariant::Ghost)
                             .size(ButtonSize::Sm)
-                            .label("Remove Test Copy")
-                            .disabled(running)
+                            .label("Remove Test Copy and Results")
+                            .disabled(running || !(self.has_worktree || has_results))
                             .on_click(cx.listener(|this, _, _, cx| this.remove_worktree(cx))),
                     )
                     .child(div().flex_1())
@@ -645,7 +728,7 @@ impl Render for TestCommitsDialog {
                             } else {
                                 format!("Test {} Commits", commits.len())
                             })
-                            .disabled(!command_typed || commits.is_empty())
+                            .disabled(!command_typed || commits.is_empty() || self.loading)
                             .on_click(cx.listener(|this, _, _, cx| this.run(false, cx)))
                     }),
             )
