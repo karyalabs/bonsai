@@ -826,3 +826,44 @@ fn force_push_without_a_tracking_branch_asks_the_push_url() {
         "rewritten"
     );
 }
+
+#[test]
+fn fetching_every_remote_keeps_what_an_earlier_bundle_brought() {
+    let setup = setup();
+    let a = setup.a.root().to_path_buf();
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("work.bundle");
+    // A bundle with a branch, fetched once.
+    run(&a, &["branch", "old"]);
+    run(
+        &a,
+        &["bundle", "create", "-q", bundle.to_str().unwrap(), "old"],
+    );
+    let b = setup.b.root().to_path_buf();
+    run(&b, &["remote", "add", "bun", bundle.to_str().unwrap()]);
+    run(&b, &["config", "remote.bun.bonsaiBundle", "true"]);
+    setup.b.fetch(Some("bun"), true, None, None).unwrap();
+    // Fails when it's gone.
+    run(&b, &["rev-parse", "--verify", "refs/remotes/bun/old"]);
+    // The next bundle holds only new work; origin moves on too.
+    run(&a, &["branch", "new"]);
+    run(
+        &a,
+        &["bundle", "create", "-q", bundle.to_str().unwrap(), "new"],
+    );
+    commit(&a, "more.txt", "more\n");
+    run(&a, &["push", "-q", "origin", "HEAD"]);
+
+    setup.b.fetch(None, true, None, None).unwrap();
+    // Fails when it's gone.
+    run(&b, &["rev-parse", "--verify", "refs/remotes/bun/old"]);
+    // Fails when it's gone.
+    run(&b, &["rev-parse", "--verify", "refs/remotes/bun/new"]);
+    assert_eq!(run(&b, &["rev-parse", "origin/HEAD"]).trim().len(), 40);
+    let head = run(&a, &["rev-parse", "HEAD"]);
+    let branch = run(&a, &["symbolic-ref", "--short", "HEAD"]);
+    assert_eq!(
+        run(&b, &["rev-parse", &format!("origin/{}", branch.trim())]),
+        head
+    );
+}

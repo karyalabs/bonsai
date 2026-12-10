@@ -11,6 +11,7 @@ mod branch_versions;
 mod check;
 mod clean_up;
 mod clone;
+mod fetch_all;
 mod file_picker;
 mod git_flow;
 mod new_repo;
@@ -279,6 +280,8 @@ pub struct Workspace {
     recent_summaries: HashMap<PathBuf, Summary>,
     recent_summaries_task: Option<Task<()>>,
     recent_summaries_at: Option<Instant>,
+    /// Stops Fetch All Repositories, while it runs.
+    fetch_all: Option<bonsai_git::CancelToken>,
     /// A path to open Purge from History for on the next render.
     purge_requested: Option<PathBuf>,
     /// Repositories to open once the named operation in the given tab's
@@ -435,6 +438,7 @@ impl Workspace {
             recent_summaries: HashMap::new(),
             recent_summaries_task: None,
             recent_summaries_at: None,
+            fetch_all: None,
             purge_requested: None,
             open_after: Vec::new(),
             note_after: Vec::new(),
@@ -4807,6 +4811,122 @@ impl Workspace {
             .map(|tab| tab.sync.clone())
     }
 
+    /// Fetches every open tab through its own queue, and every pinned and
+    /// recent repository that isn't open in the background, then says
+    /// how it went.
+    fn on_fetch_all(&mut self, _: &commands::FetchAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.fetch_all(cx);
+    }
+
+    pub fn fetch_all(&mut self, cx: &mut Context<Self>) {
+        // A second press stops it.
+        if let Some(cancel) = self.fetch_all.take() {
+            cancel.cancel();
+            self.toasts.update(cx, |toasts, cx| {
+                toasts.dismiss(&SharedString::from("workspace.fetch-all"), cx);
+                toasts.push(
+                    "workspace.fetch-all",
+                    Notice::new("Stopped fetching")
+                        .description("Open tabs finish what they started.")
+                        .timeout(Duration::from_secs(5)),
+                    cx,
+                );
+            });
+            cx.notify();
+            return;
+        }
+        let Ok(git) = self.git.clone() else {
+            self.message = Some("Bonsai can't find Git, so it can't fetch.".into());
+            cx.notify();
+            return;
+        };
+        let mut open = std::collections::HashSet::new();
+        let mut open_count = 0;
+        for tab in &self.tabs {
+            let model = tab.model.clone();
+            let common = model.read(cx).repository().common_dir();
+            open.insert(canonical(&common));
+            let no_remotes = model
+                .read(cx)
+                .snapshot()
+                .is_some_and(|snapshot| snapshot.remotes.is_empty());
+            if no_remotes {
+                continue;
+            }
+            open_count += 1;
+            if model.read(cx).is_pending(FETCH_ALL_REMOTES) {
+                continue;
+            }
+            model.update(cx, |model, cx| {
+                model.run_network(
+                    FETCH_ALL_REMOTES,
+                    |repository, progress, cancel| {
+                        repository.fetch(None, true, Some(progress), Some(cancel))
+                    },
+                    cx,
+                );
+            });
+        }
+        let paths: Vec<PathBuf> = self
+            .session
+            .pinned
+            .iter()
+            .chain(self.session.unpinned_recents())
+            .cloned()
+            .collect();
+        let cancel = bonsai_git::CancelToken::new();
+        self.fetch_all = Some(cancel.clone());
+        cx.notify();
+        let git = fetch_all::unattended(&git);
+        let task = cx.background_spawn({
+            let cancel = cancel.clone();
+            async move {
+                fetch_all::fetch_repositories(&git, &paths, open, fetch_all::STALL_LIMIT, &cancel)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            let _ = this.update(cx, |this, cx| {
+                // Stopped: say nothing more.
+                let stopped = cancel.is_cancelled();
+                if this
+                    .fetch_all
+                    .as_ref()
+                    .is_some_and(|current| current.same(&cancel))
+                {
+                    this.fetch_all = None;
+                }
+                // What's ahead and behind changed.
+                this.recent_summaries_task = None;
+                this.recent_summaries_at = None;
+                this.load_recent_summaries(cx);
+                if !stopped {
+                    let (title, description, failed) = fetch_all::summary(&results, open_count);
+                    let mut notice = Notice::new(title);
+                    notice = if failed {
+                        notice.persistent()
+                    } else {
+                        notice.timeout(Duration::from_secs(8))
+                    };
+                    if let Some(description) = description {
+                        notice = notice.description(description);
+                    }
+                    this.toasts.update(cx, |toasts, cx| {
+                        toasts.dismiss(&SharedString::from("workspace.fetch-all"), cx);
+                        toasts.push("workspace.fetch-all", notice, cx);
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[must_use]
+    pub fn fetching_all(&self) -> bool {
+        self.fetch_all.is_some()
+    }
+
     fn on_fetch(&mut self, _: &commands::Fetch, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(sync) = self.active_sync() {
             sync.update(cx, SyncBar::fetch);
@@ -6088,14 +6208,31 @@ impl Workspace {
                                                 .child("Recent"),
                                         )
                                         .child(
-                                            Button::new("welcome.recent.clear")
-                                                .variant(ButtonVariant::Ghost)
-                                                .label("Clear")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.session.recents.clear();
-                                                    this.save_session();
-                                                    cx.notify();
-                                                })),
+                                            div()
+                                                .flex()
+                                                .gap(px(4.))
+                                                .child(
+                                                    Button::new("welcome.recent.fetch-all")
+                                                        .variant(ButtonVariant::Ghost)
+                                                        .label(if self.fetch_all.is_some() {
+                                                            "Stop Fetching"
+                                                        } else {
+                                                            "Fetch All"
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.fetch_all(cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("welcome.recent.clear")
+                                                        .variant(ButtonVariant::Ghost)
+                                                        .label("Clear")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.session.recents.clear();
+                                                            this.save_session();
+                                                            cx.notify();
+                                                        })),
+                                                ),
                                         ),
                                 )
                                 .child(
@@ -6720,6 +6857,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_save_bundle_since))
             .on_action(cx.listener(Self::on_anonymized_copy))
             .on_action(cx.listener(Self::on_request_pull))
+            .on_action(cx.listener(Self::on_fetch_all))
             .on_action(cx.listener(Self::on_fetch_bundle))
             .on_action(cx.listener(Self::on_split_folder))
             .on_action(cx.listener(Self::on_show_last_pull))
@@ -7015,4 +7153,17 @@ fn bundle_stamp() -> String {
 }
 
 /// A line an operation leaves for its done notice.
+/// The operation that fetches every remote of a tab's repository, as
+/// the sync bar names it.
+const FETCH_ALL_REMOTES: &str = "Fetch all remotes";
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        // Fetches nobody will hear the end of.
+        if let Some(cancel) = self.fetch_all.take() {
+            cancel.cancel();
+        }
+    }
+}
+
 type NoteSlot = std::sync::Arc<std::sync::Mutex<Option<String>>>;
