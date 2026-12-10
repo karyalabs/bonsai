@@ -82,7 +82,7 @@ impl Repository {
                 "Notes in {notes} can't be shared; only notes under refs/notes/ can."
             )));
         };
-        let fetched = self.network(
+        let fetched = self.network_in_c(
             vec![
                 "fetch".into(),
                 "--progress".into(),
@@ -129,7 +129,7 @@ impl Repository {
         // Someone may send notes between getting and pushing: get again.
         for _ in 0..3 {
             let got = self.get_notes(remote, progress.clone(), cancel.clone())?;
-            let pushed = self.network(
+            let pushed = self.network_in_c(
                 vec![
                     "push".into(),
                     "--progress".into(),
@@ -177,14 +177,25 @@ impl Repository {
         if contained.status.success() {
             return Ok(NotesGot::UpToDate);
         }
-        // Bonsai never leaves a notes merge half done, so this one is
-        // someone's own: leave it to them.
-        if self.git_path("NOTES_MERGE_REF")?.exists() {
+        // A notes merge Bonsai started and didn't finish (it was stopped)
+        // is cleared; anyone else's is left to them.
+        let marker = self.git_path("bonsai-notes-merge")?;
+        let in_progress = self.pseudo_ref_exists("NOTES_MERGE_REF", true)?;
+        if in_progress && marker.exists() {
+            let _ = git.run_unchecked(
+                &git.command(["notes", "--ref", notes, "merge", "--abort"])
+                    .cwd(self.root()),
+            );
+        } else if in_progress {
             return Err(Error::Refused(
                 "A notes merge started with git notes merge is still in progress here. Finish it with git notes merge --commit, or stop it with --abort, then try again."
                     .to_owned(),
             ));
         }
+        std::fs::write(&marker, b"").map_err(|source| Error::Io {
+            path: marker.clone(),
+            source,
+        })?;
         let merged = git.run_unchecked(
             &git.command([
                 "notes",
@@ -198,17 +209,21 @@ impl Repository {
             .cwd(self.root()),
         )?;
         if merged.status.success() {
+            let _ = std::fs::remove_file(&marker);
             return Ok(NotesGot::Merged { combined: 0 });
         }
         let worktree = self.git_path("NOTES_MERGE_WORKTREE")?;
         // Exit 1 with a partial merge commit means conflicts; anything else
         // (no identity, a merge in another worktree) is a real failure,
         // even though Git may have written conflict files already.
-        if merged.status.code() != Some(1) || !self.git_path("NOTES_MERGE_PARTIAL")?.exists() {
+        if merged.status.code() != Some(1)
+            || !self.pseudo_ref_exists("NOTES_MERGE_PARTIAL", false)?
+        {
             let _ = git.run_unchecked(
                 &git.command(["notes", "--ref", notes, "merge", "--abort"])
                     .cwd(self.root()),
             );
+            let _ = std::fs::remove_file(&marker);
             return Err(Error::Failed {
                 record: Box::new(merged.record),
             });
@@ -223,6 +238,7 @@ impl Repository {
                 &git.command(["notes", "--ref", notes, "merge", "--abort"])
                     .cwd(self.root()),
             );
+            let _ = std::fs::remove_file(&marker);
             return Err(Error::Failed {
                 record: Box::new(merged.record),
             });
@@ -230,30 +246,75 @@ impl Repository {
         let combined = self
             .combine_conflicts(&worktree, &conflicted, &our_tip, &their_tip)
             .and_then(|combined| {
-                // As written: a CRLF note stays CRLF.
                 git.run(
-                    &git.command([
-                        "-c",
-                        "core.autocrlf=false",
-                        "notes",
-                        "--ref",
-                        notes,
-                        "merge",
-                        "--commit",
-                    ])
-                    .cwd(self.root()),
+                    &git.command(["notes", "--ref", notes, "merge", "--commit"])
+                        .cwd(self.root()),
                 )?;
                 Ok(combined)
             });
+        let _ = std::fs::remove_file(&marker);
         if combined.is_err() {
             let _ = git.run_unchecked(
                 &git.command(["notes", "--ref", notes, "merge", "--abort"])
                     .cwd(self.root()),
             );
         }
+        let combined = combined?;
+        // Committing runs the notes through line-ending and attribute
+        // filters (`* text=auto` turns CRLF into LF): put back any that
+        // came out different.
+        for (object, text) in &combined {
+            let blob = git.run(
+                &git.command(["hash-object", "-w", "--no-filters", "--stdin"])
+                    .cwd(self.root())
+                    .stdin(text.clone()),
+            )?;
+            let blob = blob.stdout_lossy().trim().to_owned();
+            let stored = git.run_unchecked(
+                &git.command(["notes", "--ref", notes, "list", object])
+                    .cwd(self.root()),
+            )?;
+            if stored.stdout_lossy().trim() != blob {
+                git.run(
+                    &git.command(["notes", "--ref", notes, "add", "-f", "-C", &blob, object])
+                        .cwd(self.root()),
+                )?;
+            }
+        }
         Ok(NotesGot::Merged {
-            combined: combined?,
+            combined: combined.len(),
         })
+    }
+
+    /// Runs a fetch or push with Git's messages in English: whether the
+    /// remote has notes, and whether a push lost a race, are read from them.
+    fn network_in_c(
+        &self,
+        args: Vec<OsString>,
+        progress: Option<Progress>,
+        cancel: Option<CancelToken>,
+    ) -> Result<()> {
+        let git = self.git();
+        let command = git
+            .command(args)
+            .cwd(self.root())
+            .env("LC_ALL", "C")
+            .env("LANGUAGE", "C");
+        git.run(&crate::sync::with_progress(command, progress, cancel))?;
+        Ok(())
+    }
+
+    /// Whether `name` (a pseudo-ref such as `NOTES_MERGE_REF`) exists.
+    /// Asked of Git, since with the reftable format these aren't files.
+    fn pseudo_ref_exists(&self, name: &str, symbolic: bool) -> Result<bool> {
+        let git = self.git();
+        let args: Vec<&str> = if symbolic {
+            vec!["symbolic-ref", "-q", name]
+        } else {
+            vec!["rev-parse", "-q", "--verify", name]
+        };
+        let output = git.run_unchecked(&git.command(args).cwd(self.root()))?;
+        Ok(output.status.success())
     }
 
     /// Rewrites each conflicted note in `worktree` as both sides' lines,
@@ -265,7 +326,7 @@ impl Repository {
         conflicted: &[String],
         ours: &str,
         theirs: &str,
-    ) -> Result<usize> {
+    ) -> Result<Vec<(String, Vec<u8>)>> {
         let git = self.git();
         let base =
             git.run_unchecked(&git.command(["merge-base", ours, theirs]).cwd(self.root()))?;
@@ -281,7 +342,7 @@ impl Repository {
             .git_dir()
             .join(format!("bonsai-notes-{}", std::process::id()));
         let result = (|| {
-            let mut combined = 0;
+            let mut combined = Vec::new();
             for object in conflicted {
                 let (Some(our_blob), Some(their_blob)) =
                     (our_notes.get(object), their_notes.get(object))
@@ -300,8 +361,8 @@ impl Repository {
                     continue;
                 };
                 let path = worktree.join(object);
-                std::fs::write(&path, text).map_err(|source| Error::Io { path, source })?;
-                combined += 1;
+                std::fs::write(&path, &text).map_err(|source| Error::Io { path, source })?;
+                combined.push((object.clone(), text));
             }
             Ok(combined)
         })();

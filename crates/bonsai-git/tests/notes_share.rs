@@ -169,6 +169,14 @@ fn keeps_shared_notes_apart_and_reports_real_failures() {
         NotesGot::Merged { combined: 0 }
     );
 
+    let kept = std::process::Command::new("git")
+        .args(["notes", "show", "HEAD"])
+        .current_dir(&desktop)
+        .output()
+        .unwrap()
+        .stdout;
+    assert_eq!(kept, b"desk\0top\n");
+
     // Without an identity, Git's own message comes through.
     run(&laptop, &["notes", "append", "-m", "more", "HEAD"]);
     laptop_repo.send_notes("origin", None, None).unwrap();
@@ -184,5 +192,51 @@ fn keeps_shared_notes_apart_and_reports_real_failures() {
     assert!(
         !desktop.join(".git/NOTES_MERGE_REF").exists(),
         "the failed merge is cleaned up"
+    );
+}
+
+#[test]
+fn a_combined_crlf_note_stays_crlf() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let remote = base.join("remote.git");
+    run(base, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+    let laptop = base.join("laptop");
+    run(base, &["init", "-q", "-b", "main", "laptop"]);
+    std::fs::write(laptop.join(".gitattributes"), "* text=auto\n").unwrap();
+    run(&laptop, &["add", "."]);
+    run(&laptop, &["commit", "-q", "-m", "one"]);
+    run(
+        &laptop,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    run(&laptop, &["push", "-q", "origin", "main"]);
+    run(base, &["clone", "-q", remote.to_str().unwrap(), "desktop"]);
+    let desktop = base.join("desktop");
+    let laptop_repo = open(&laptop);
+    let desktop_repo = open(&desktop);
+    let note = |dir: &Path, text: &str| {
+        let file = dir.join("..").join(format!("note-{}", text.len()));
+        std::fs::write(&file, text).unwrap();
+        // `notes add -F` drops carriage returns; -C keeps a blob as is.
+        let blob = run(
+            dir,
+            &["hash-object", "-w", "--no-filters", file.to_str().unwrap()],
+        );
+        run(dir, &["notes", "add", "-f", "-C", blob.trim(), "HEAD"]);
+    };
+    note(&laptop, "a\r\nb\r\n");
+    laptop_repo.send_notes("origin", None, None).unwrap();
+    desktop_repo.get_notes("origin", None, None).unwrap();
+    note(&laptop, "a\r\nb\r\nc\r\n");
+    laptop_repo.send_notes("origin", None, None).unwrap();
+    note(&desktop, "z\r\na\r\nb\r\n");
+    assert_eq!(
+        desktop_repo.get_notes("origin", None, None).unwrap(),
+        NotesGot::Merged { combined: 1 }
+    );
+    assert_eq!(
+        run(&desktop, &["notes", "show", "HEAD"]),
+        "z\r\na\r\nb\r\nc\r\n"
     );
 }
