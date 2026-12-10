@@ -9,7 +9,7 @@ use bonsai_git::{Git, Repository};
 use gpui_kit::{TestAppContext, VisualTestContext};
 
 use super::open_requests::{Host, asked, open_list, open_repository, settle};
-use super::open_screens::runs_host;
+use super::open_screens::{run, runs_host};
 use super::{git, pull};
 use crate::{commands, hosted::Checks};
 
@@ -1096,4 +1096,200 @@ fn a_list_that_could_not_be_read_at_first_is_read_again(cx: &mut TestAppContext)
     assert_eq!(list_reads(&after(cx, &host, 300)), 1);
     assert_eq!(shown(cx), (2, None));
     assert_eq!(list_reads(&after(cx, &host, 900)), 0);
+}
+
+/// One release of `ada/engine`, as GitHub lists it.
+fn release(id: u64, tag: &str) -> String {
+    format!(
+        r#"{{"id":{id},"tag_name":"{tag}","name":"Engine {tag}","body":"Faster","draft":false,"prerelease":false,"published_at":"2026-12-01T10:00:00Z","author":{{"login":"ada"}},"html_url":"https://github.com/ada/engine/releases/tag/{tag}","assets":[]}}"#
+    )
+}
+
+/// How many of `seen` read the runs.
+fn runs_reads(seen: &[String]) -> usize {
+    seen.iter()
+        .filter(|asked| *asked == "GET /actions/runs" || *asked == "GET /actions/runs 304")
+        .count()
+}
+
+/// How many of `seen` read the releases.
+fn release_reads(seen: &[String]) -> usize {
+    seen.iter()
+        .filter(|asked| asked.starts_with("GET /releases"))
+        .count()
+}
+
+/// Leaves the window for `seconds` and comes back; returns what was
+/// asked for as it came back.
+fn away(cx: &mut VisualTestContext, host: &Host, seconds: u64) -> Vec<String> {
+    cx.deactivate_window();
+    settle(cx);
+    after(cx, host, seconds);
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    asked(&host.take(), API)
+}
+
+#[gpui_kit::test]
+fn back_at_the_window_reads_the_runs_again(cx: &mut TestAppContext) {
+    let host = runs_host();
+    // No run is going, so nothing reads them every 20 seconds.
+    let done = |runs: &[String]| format!(r#"{{"workflow_runs":[{}]}}"#, runs.join(","));
+    host.set(
+        "/actions/runs?",
+        done(&[run(9, "completed", r#""success""#)]),
+    );
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    cx.dispatch_action(commands::ShowRuns);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
+    host.take();
+    assert_eq!(requests(cx, &host, 3), 0);
+    // A push starts a run while Bonsai is behind the editor. Before, it
+    // didn't show on coming back: 0 reads, until CI Runs was chosen
+    // again. Now the runs are read once the last read is a minute old,
+    // as the pull requests are.
+    host.set(
+        "/actions/runs?",
+        done(&[
+            run(11, "in_progress", "null"),
+            run(9, "completed", r#""success""#),
+        ]),
+    );
+    assert_eq!(runs_reads(&away(cx, &host, 30)), 1);
+    assert_eq!(view.read_with(cx, |view, _| view.runs().len()), 2);
+    // It's going: read every 20 seconds from here, so coming back reads
+    // nothing more.
+    assert_eq!(runs_reads(&after(cx, &host, 21)), 1);
+    assert_eq!(runs_reads(&away(cx, &host, 10)), 0);
+    // Back within a minute of the last read: not read again.
+    host.set(
+        "/actions/runs?",
+        done(&[
+            run(11, "completed", r#""success""#),
+            run(9, "completed", r#""success""#),
+        ]),
+    );
+    assert_eq!(runs_reads(&after(cx, &host, 21)), 1);
+    assert_eq!(runs_reads(&away(cx, &host, 30)), 0);
+    assert_eq!(runs_reads(&away(cx, &host, 40)), 1);
+    // Not while another screen shows.
+    cx.dispatch_action(commands::ShowChanges);
+    settle(cx);
+    host.take();
+    assert_eq!(runs_reads(&away(cx, &host, 90)), 0);
+}
+
+#[gpui_kit::test]
+fn back_at_the_window_reads_the_releases_again(cx: &mut TestAppContext) {
+    let host = runs_host();
+    host.set("/releases?", format!("[{}]", release(71, "v1.2.0")));
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    cx.dispatch_action(commands::ShowReleases);
+    settle(cx);
+    let view = workspace.read_with(cx, |w, _| w.releases_view()).unwrap();
+    assert_eq!(release_reads(&asked(&host.take(), API)), 1);
+    // A release is published while Bonsai is behind the browser. Before,
+    // it didn't show on coming back: 0 reads, until Releases was chosen
+    // again.
+    host.set(
+        "/releases?",
+        format!("[{},{}]", release(72, "v1.3.0"), release(71, "v1.2.0")),
+    );
+    assert_eq!(release_reads(&away(cx, &host, 30)), 0);
+    assert_eq!(release_reads(&away(cx, &host, 40)), 1);
+    assert_eq!(view.read_with(cx, |view, _| view.releases().len()), 2);
+    // Nothing reads them otherwise.
+    assert_eq!(requests(cx, &host, 15), 0);
+    // Back when the host is down: the releases stay, under a line that
+    // says they weren't updated. A failure page in their place, before.
+    host.fail("/releases", 1, 502, &[]);
+    assert_eq!(release_reads(&away(cx, &host, 61)), 1);
+    assert_eq!(
+        view.read_with(cx, |view, _| (
+            view.releases().len(),
+            view.unavailable().map(str::to_owned),
+            view.stale().map(str::to_owned)
+        )),
+        (
+            2,
+            None,
+            Some("github.com answered with HTTP 502.".to_owned())
+        )
+    );
+    // Read again after 40 seconds, and the line goes.
+    assert_eq!(release_reads(&after(cx, &host, 39)), 0);
+    assert_eq!(release_reads(&after(cx, &host, 2)), 1);
+    assert!(view.read_with(cx, |view, _| view.stale().is_none()));
+    // Not while another screen shows.
+    cx.dispatch_action(commands::ShowChanges);
+    settle(cx);
+    host.take();
+    assert_eq!(release_reads(&away(cx, &host, 90)), 0);
+}
+
+#[gpui_kit::test]
+fn runs_and_releases_that_could_not_be_read_at_first_are_read_again(cx: &mut TestAppContext) {
+    let host = runs_host();
+    host.set("/releases?", format!("[{}]", release(71, "v1.2.0")));
+    let (workspace, cx, _dir, _) = open_repository(cx, REMOTE, false, &host);
+    cx.update(|window, _| window.activate_window());
+    // The host is down as CI Runs first shows: there's nothing to show.
+    host.fail("/actions/runs", usize::MAX, 503, &[]);
+    cx.dispatch_action(commands::ShowRuns);
+    settle(cx);
+    let runs = workspace.read_with(cx, |w, _| w.runs_view()).unwrap();
+    assert_eq!(runs_reads(&asked(&host.take(), API)), 1);
+    assert_eq!(
+        runs.read_with(cx, |view, _| view.unavailable().map(str::to_owned)),
+        Some("github.com answered with HTTP 503.".to_owned())
+    );
+    // Before, "Bonsai could not read CI runs" stayed until the section
+    // was chosen again. Now they're read again after 40 seconds, 80,
+    // 160, then every five minutes.
+    let reads: Vec<usize> = [41, 80, 160, 300]
+        .into_iter()
+        .map(|wait| runs_reads(&after(cx, &host, wait)))
+        .collect();
+    assert_eq!(reads, [1, 1, 1, 1]);
+    // Not on another screen; shown again, once what's left of the wait
+    // is over.
+    cx.dispatch_action(commands::ShowChanges);
+    settle(cx);
+    assert_eq!(runs_reads(&after(cx, &host, 200)), 0);
+    host.recover();
+    cx.dispatch_action(commands::ShowRuns);
+    settle(cx);
+    assert_eq!(runs_reads(&asked(&host.take(), API)), 0);
+    assert_eq!(runs_reads(&after(cx, &host, 101)), 1);
+    assert_eq!(
+        runs.read_with(cx, |view, _| (
+            view.runs().len(),
+            view.unavailable().is_none()
+        )),
+        (3, true)
+    );
+    // Releases the same: a limited host is asked again when it says.
+    host.fail("/releases", 1, 429, &[("Retry-After", "120")]);
+    cx.dispatch_action(commands::ShowReleases);
+    settle(cx);
+    let releases = workspace.read_with(cx, |w, _| w.releases_view()).unwrap();
+    assert_eq!(release_reads(&asked(&host.take(), API)), 1);
+    assert_eq!(
+        releases.read_with(cx, |view, _| view.unavailable().map(str::to_owned)),
+        Some("GitHub is rate limiting requests. Try again in 2 minutes.".to_owned())
+    );
+    assert_eq!(requests(cx, &host, 5), 0);
+    assert_eq!(release_reads(&after(cx, &host, 21)), 1);
+    assert_eq!(
+        releases.read_with(cx, |view, _| (
+            view.releases().len(),
+            view.unavailable().is_none()
+        )),
+        (1, true)
+    );
+    // Read, they aren't read again until the window is come back to.
+    assert_eq!(requests(cx, &host, 15), 0);
 }

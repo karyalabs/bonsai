@@ -397,6 +397,58 @@ are closed; and CI Runs and Releases show on a repository's tab that
 hadn't shown them yet (they were blank until another section was
 chosen and chosen back).
 
+### One gate, and the rest of the watching
+
+Measured on 2026-12-10, the same way: `workspace::tests::hosted::polls`
+counts what a fake GitHub is sent, and `rate_gate`'s own tests what a
+fake host is.
+
+| What | Before | After |
+|---|---|---|
+| CI Runs told `Retry-After: 600`; Pull Requests shown a minute later | 8 requests the host had said not to send | 0, each part saying what CI Runs said |
+| The same, then Reload | 5 requests | 0, answered at once with the same words |
+| The same, the next nine minutes | 79 requests (the checks, every 20 s) | 0; the list is read by itself as the wait ends |
+| GitHub's search quota spent | the next search sent; nothing else knew | searches held until its reset; the list and checks read as ever |
+| A commit's running checks in History, five minutes behind Releases, Welcome or another tab | 15 reads (30 requests) | 0, and read as it shows again |
+| The same, an hour behind other windows | 180 reads | 89, none after half an hour; read at once on coming back |
+| One failed read of a commit's checks | the checks gone from the commit; never read again | kept, with why they weren't updated; read again after 40 s |
+| A pull request's running check, an hour: GraphQL queries about its merge | 180, one with every read | 12, and one with the read that shows a check changed |
+| Pull Requests or Issues read again quietly, and the read fails | the rows left as they were, unsaid; read again when the window is next come back to | "Not updated." and why; read again after 40 s |
+| A first read of Pull Requests, Issues, CI Runs or Releases that fails | the failure page until Reload, or the section chosen again | read again after 40 s, 80 s, 160 s, then every 5 min |
+| A run starts, or a release is published, while Bonsai is behind another app | 0 reads on coming back: not shown until the section was chosen again | read on coming back, once the last read is a minute old |
+| Releases read again, and the read fails | a failure page in place of the releases | the releases stay, with why they weren't updated |
+
+- **One gate for every screen.** `bonsai_providers::RateGate` sits in
+  front of the shared client (`http::default_client`). It remembers the
+  wait a 429, or GitHub's 403, gave, and until it's over answers every
+  request to that host and account itself, with a 429 whose
+  `Retry-After` is what's left: the providers read it as the host's
+  answer, so each screen says the same thing and `Watch` waits it out.
+  It is per account (the host and the `Authorization` sent), since hosts
+  count by account; and on GitHub per resource (`X-RateLimit-Resource`),
+  so a search limit, 30 a minute, doesn't hold the pull requests back.
+- **A click isn't sent either.** The host would refuse it; answering
+  here is immediate rather than a round trip; and GitHub counts requests
+  made while limited against the account. The wait is the host's own,
+  never more than an hour, and nothing is held without one: a limit
+  that gives no time is asked again as before.
+- **The gate is outside the conditional cache**, so what it holds back
+  doesn't drop the answers kept there: after the wait they are asked
+  about conditionally again, and an unchanged one is a 304.
+- **History's commit checks go by `Watch`.** A wait that ends marks them
+  due, and they are read as the pane next draws, which it doesn't
+  behind another screen, tab or Welcome.
+- **The merge is asked about when the checks change.** On GitHub it is a
+  GraphQL query, never answered 304 and a point of the hour's 5,000
+  each; with every read of the checks it was 180 an hour. Now with a
+  read that shows them changed, or once it's five minutes since the
+  last, as a review or a moved base can change it too.
+- **A list that couldn't be read is read again**, by the same `Watch`:
+  the pull requests, the issues, the CI runs and the releases, whether
+  there was nothing to show or rows that stay under "Not updated.".
+  What reading again can't mend (a sign-in that expired, a repository
+  that's gone) isn't asked about again until the screen is shown again.
+
 ## Known limits
 
 - A release's notes are one row, as a comment is, built whole while any

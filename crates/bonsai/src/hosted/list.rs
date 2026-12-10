@@ -1086,27 +1086,7 @@ impl Render for HostedView {
             .when(ready, |this| this.child(header))
             // The rows below are as they were last read.
             .when_some(self.list_stale.clone().filter(|_| listed), |this, why| {
-                this.child(
-                    div()
-                        .id("hosted.list.stale")
-                        .flex()
-                        .items_start()
-                        .gap(px(6.))
-                        .px(px(12.))
-                        .py(px(6.))
-                        .border_b_1()
-                        .border_color(c.border)
-                        .text_xs()
-                        .text_color(c.muted_foreground)
-                        .child(
-                            div().pt(px(1.)).child(
-                                lucide(LucideIcon::TriangleExclamationPoint)
-                                    .size(px(12.))
-                                    .text_color(c.warning),
-                            ),
-                        )
-                        .child(div().min_w_0().child(format!("Not updated. {why}"))),
-                )
+                this.child(super::not_updated("hosted.list.stale", &why, cx))
             })
             .child(match status {
                 Some(status) if !listed => status,

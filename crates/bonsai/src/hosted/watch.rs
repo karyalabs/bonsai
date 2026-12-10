@@ -19,6 +19,11 @@ pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_hours(1);
 /// run can still be watched beside an editor.
 pub(crate) const BEHIND_FOR: Duration = Duration::from_mins(30);
 
+/// How long after a list was read coming back to the window reads it
+/// again: pull requests and issues (with the item shown), the CI runs
+/// and the releases.
+pub(crate) const REFRESH_AFTER: Duration = Duration::from_mins(1);
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Watch {
     /// Failed reads in a row.

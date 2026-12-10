@@ -456,12 +456,30 @@ impl Workspace {
                         }
                         tab.diff
                             .update(cx, |diff, cx| diff.set_in_front(active, cx));
+                        if let Some((releases, _)) = &tab.releases {
+                            releases.update(cx, |view, cx| view.set_in_front(active, cx));
+                        }
                         for (view, _) in [&tab.pulls, &tab.issues].into_iter().flatten() {
                             view.update(cx, |view, cx| view.set_in_front(active, cx));
                         }
                     }
                     if active && let Some(view) = this.hosted_view() {
                         view.update(cx, HostedView::window_activated);
+                    }
+                    // CI Runs and Releases too: a run that started or a
+                    // release published meanwhile shows without choosing
+                    // the section again.
+                    if active && let Some((_, section)) = this.hosted_showing(cx) {
+                        if section == Section::Runs
+                            && let Some(runs) = this.runs_view()
+                        {
+                            runs.update(cx, RunsView::window_activated);
+                        }
+                        if section == Section::Releases
+                            && let Some(releases) = this.releases_view()
+                        {
+                            releases.update(cx, ReleasesView::window_activated);
+                        }
                     }
                 },
             ),
@@ -3749,7 +3767,7 @@ impl Workspace {
         if section == Section::Releases
             && let Some(releases) = self.ensure_releases(cx)
         {
-            releases.update(cx, ReleasesView::load);
+            releases.update(cx, ReleasesView::activate);
         }
         if section == Section::Inbox
             && let Some(inbox) = self.inbox_view()
@@ -3773,6 +3791,11 @@ impl Workspace {
                 && !in_front(Section::Runs)
             {
                 runs.update(cx, |runs, _| runs.deactivate());
+            }
+            if let Some((releases, _)) = &tab.releases
+                && !in_front(Section::Releases)
+            {
+                releases.update(cx, |releases, _| releases.deactivate());
             }
             if let Some((view, _)) = &tab.pulls {
                 view.update(cx, |view, cx| {
@@ -3966,7 +3989,13 @@ impl Workspace {
         }
         let model = tab.model.clone();
         let env = self.hosted_env();
-        let releases = cx.new(|_| ReleasesView::new(model, env));
+        let in_front = self.in_front;
+        let releases = cx.new(|cx| {
+            let mut releases = ReleasesView::new(model, env);
+            // Built behind other windows: as CI Runs is.
+            releases.set_in_front(in_front, cx);
+            releases
+        });
         let events = cx.subscribe(&releases, |this, _, event: &ReleasesEvent, cx| {
             match event {
                 ReleasesEvent::Edit(release) => {

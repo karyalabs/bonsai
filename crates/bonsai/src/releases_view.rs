@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use bonsai_providers::{AssetUpload, Provider, Release};
@@ -22,6 +23,7 @@ use crate::{
     hosted::{
         HostedEnv, parse_time, read_session,
         rows::{Row, Rows},
+        watch::{REFRESH_AFTER, Watch, epoch_now},
     },
     repository::RepositoryModel,
     ui::{
@@ -33,6 +35,11 @@ use crate::{
 
 /// The space around the detail pane's content.
 const PANE_PADDING: f32 = 20.;
+
+/// How long after a read of the releases that failed they are read again,
+/// the first time: twice as long after each failure that follows (see
+/// [`Watch`]).
+const RETRY: Duration = Duration::from_secs(20);
 
 /// A row of the detail pane, which is one list so that it scrolls as one
 /// and draws only the rows on screen: a release with hundreds of files
@@ -81,11 +88,22 @@ pub enum ReleasesEvent {
     Edit(Box<Release>),
 }
 
+#[allow(clippy::struct_excessive_bools, reason = "independent states")]
 pub struct ReleasesView {
     model: Entity<RepositoryModel>,
     env: HostedEnv,
     releases: Vec<Release>,
     status: Status,
+    /// Whether the view shows, and so reads its releases.
+    active: bool,
+    /// When they are read again after a read that failed.
+    watch: Watch,
+    /// Waits to read them again after a read that failed.
+    retry: Option<Task<()>>,
+    /// When the releases were last read, or failed to be.
+    read_at: Option<Instant>,
+    /// Why the releases shown couldn't be read again, when they couldn't.
+    stale: Option<SharedString>,
     /// The selected release, by its tag.
     selected: Option<String>,
     /// Asking whether to delete the selected release.
@@ -113,6 +131,11 @@ impl ReleasesView {
             env,
             releases: Vec::new(),
             status: Status::Loading,
+            active: false,
+            watch: Watch::default(),
+            retry: None,
+            read_at: None,
+            stale: None,
             selected: None,
             confirming: false,
             deleting: false,
@@ -140,6 +163,82 @@ impl ReleasesView {
     #[must_use]
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_ref().map(|(_, text)| text.as_ref())
+    }
+
+    /// Why the releases shown couldn't be read again, when they couldn't:
+    /// they stay, as they were last read.
+    #[must_use]
+    pub fn stale(&self) -> Option<&str> {
+        self.stale.as_deref()
+    }
+
+    /// Why there are no releases to show, when they couldn't be read or
+    /// the host has none.
+    #[must_use]
+    pub fn unavailable(&self) -> Option<&str> {
+        match &self.status {
+            Status::Unavailable(why) | Status::Failed(why) => Some(why),
+            _ => None,
+        }
+    }
+
+    /// Shown: reads the releases.
+    pub fn activate(&mut self, cx: &mut Context<Self>) {
+        self.active = true;
+        match self.watch.held(cx.background_executor().now()) {
+            // A read that failed said to wait: what's left of it, rather
+            // than asking again at once, as a rate limit would refuse.
+            Some(left) => self.retry_in(left, cx),
+            None => self.load(cx),
+        }
+    }
+
+    /// Hidden: a read that failed isn't tried again until it shows.
+    pub fn deactivate(&mut self) {
+        self.active = false;
+        self.retry = None;
+    }
+
+    /// The window came to the front or went behind others: releases that
+    /// couldn't be read when reads stopped are read now.
+    pub fn set_in_front(&mut self, in_front: bool, cx: &mut Context<Self>) {
+        if self.watch.set_in_front(in_front) && self.active {
+            self.load(cx);
+        }
+    }
+
+    /// Back at the window: reads the releases again once the last read is
+    /// a minute old, as Pull Requests does. One published meanwhile
+    /// showed only once the section was chosen again.
+    pub fn window_activated(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if !self.active
+            || self.task.is_some()
+            // Never read: there's no account, or the host has no releases.
+            || self
+                .read_at
+                .is_none_or(|at| now.saturating_duration_since(at) < REFRESH_AFTER)
+            // A read that failed said to wait.
+            || self.watch.held(now).is_some()
+        {
+            return;
+        }
+        self.load(cx);
+    }
+
+    /// Reads the releases in `wait`, while the view shows: after a read
+    /// that failed, later each time, and not once the window has long
+    /// been behind others (see [`Watch`]).
+    fn retry_in(&mut self, wait: Duration, cx: &mut Context<Self>) {
+        self.retry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                this.retry = None;
+                if this.active && this.watch.due(wait) {
+                    this.load(cx);
+                }
+            });
+        }));
     }
 
     /// Reads the releases.
@@ -170,15 +269,35 @@ impl ReleasesView {
             let result = provider.releases(&api, &full_name).await;
             let _ = this.update(cx, |this, cx| {
                 this.task = None;
+                this.retry = None;
+                let now = cx.background_executor().now();
+                this.read_at = Some(now);
                 match result {
                     Ok(releases) => {
+                        this.watch.succeeded();
+                        this.stale = None;
                         this.releases = releases;
                         this.status = Status::Ready;
                         if this.selected().is_none() {
                             this.selected = this.releases.first().map(|r| r.tag.clone());
                         }
                     }
-                    Err(error) => this.status = Status::Failed(error.to_string().into()),
+                    Err(error) => {
+                        let why: SharedString = error.to_string().into();
+                        // The releases shown stay when reading them again
+                        // fails, and say they weren't updated.
+                        if this.status == Status::Ready && !this.releases.is_empty() {
+                            this.stale = Some(why);
+                        } else {
+                            this.status = Status::Failed(why);
+                        }
+                        // Tried again later where that can help: the
+                        // network's or the host's trouble, a rate limit.
+                        if this.watch.failed(&error, RETRY, epoch_now(), now) && this.active {
+                            let wait = this.watch.wait(RETRY);
+                            this.retry_in(wait, cx);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -1021,6 +1140,13 @@ impl Render for ReleasesView {
             .flex()
             .flex_col()
             .child(toolbar)
+            // The releases below are as they were last read.
+            .when_some(
+                self.stale
+                    .clone()
+                    .filter(|_| self.status == Status::Ready && !self.releases.is_empty()),
+                |this, why| this.child(crate::hosted::not_updated("releases.stale", &why, cx)),
+            )
             .child(div().flex_1().min_h_0().child(body))
     }
 }
