@@ -122,9 +122,48 @@ impl Repository {
     /// leaves out, so file history and blame skip commits that didn't
     /// touch the file.
     pub fn optimize(&self, thorough: bool) -> Result<()> {
+        self.pack(thorough, false)
+    }
+
+    /// Lets go of Git's recovery history now, rather than in about a
+    /// month, then optimizes with nothing kept back: commits reset or
+    /// rebased away, deleted branches and dropped stashes are deleted for
+    /// good, so Recover Lost Commits and undo can't bring them back.
+    ///
+    /// Only the recovery entries no branch still reaches go (the
+    /// unreachable ones of `git reflog expire`), in every worktree, so
+    /// `git switch -` and the like keep working. The stash list is a
+    /// reflog too, and stays whole. Settings that keep a ref's entries
+    /// longer (`gc.<pattern>.reflogExpireUnreachable`) are respected.
+    pub fn free_recovery_history(&self, thorough: bool) -> Result<()> {
+        let git = self.git();
+        git.run(
+            &git.command([
+                "-c",
+                "gc.reflogExpireUnreachable=now",
+                "-c",
+                "gc.refs/stash.reflogExpire=never",
+                "-c",
+                "gc.refs/stash.reflogExpireUnreachable=never",
+                "reflog",
+                "expire",
+                "--all",
+            ])
+            .cwd(self.root()),
+        )?;
+        self.pack(thorough, true)
+    }
+
+    /// `git gc`, deleting every unreachable object when `prune_now`
+    /// rather than only ones older than Git's grace period, then the
+    /// commit-graph.
+    fn pack(&self, thorough: bool, prune_now: bool) -> Result<()> {
         let git = self.git();
         // The graph is written below, with the filters, so not twice.
         let mut args = vec!["-c", "gc.writeCommitGraph=false", "gc", "--quiet"];
+        if prune_now {
+            args.push("--prune=now");
+        }
         if thorough {
             args.push("--aggressive");
         }
