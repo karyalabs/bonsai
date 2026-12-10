@@ -29,16 +29,22 @@ impl Repository {
                 "--anonymize",
                 // Signatures can't survive new contents anyway.
                 "--signed-tags=strip",
-                "--exclude=refs/bonsai/*",
-                "--exclude=refs/stash",
-                "--all",
+                // Refs only: a detached HEAD would come out as a stray ref.
+                "--branches",
+                "--tags",
+                "--remotes",
+                "--glob=refs/notes/*",
+                "--glob=refs/replace/*",
             ])
             .cwd(self.root());
         if let Some(cancel) = cancel {
             export = export.cancel(cancel.clone());
         }
-        // Small: every file's contents become a line like "anonymous blob 7".
+        // Every file's contents become a line like "anonymous blob 7", so
+        // this is a few hundred bytes a commit: fine for all but the very
+        // biggest histories.
         let stream = git.run(&export)?.stdout;
+        let existed = dest.exists();
         std::fs::create_dir_all(dest).map_err(|source| Error::Io {
             path: dest.to_path_buf(),
             source,
@@ -46,7 +52,11 @@ impl Repository {
         let made = Self::import_anonymized(git, dest, stream, cancel);
         if made.is_err() {
             // Nothing half made stays behind.
-            let _ = std::fs::remove_dir_all(dest.join(".git"));
+            if existed {
+                let _ = std::fs::remove_dir_all(dest.join(".git"));
+            } else {
+                let _ = std::fs::remove_dir_all(dest);
+            }
         }
         made
     }
@@ -57,12 +67,25 @@ impl Repository {
         stream: Vec<u8>,
         cancel: Option<&CancelToken>,
     ) -> Result<()> {
+        // No template: the user's own hooks and excludes stay out of it.
         git.run(
-            &git.command(["init", "--quiet", "--initial-branch=ref0"])
+            &git.command(["init", "--quiet", "--template=", "--initial-branch=ref0"])
                 .cwd(dest),
         )?;
+        // No reflogs, which would carry the user's name and email, and no
+        // hooks, global ones included.
+        git.run(
+            &git.command(["config", "core.logAllRefUpdates", "false"])
+                .cwd(dest),
+        )?;
+        let quiet = [
+            "-c",
+            "core.logAllRefUpdates=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ];
         let mut import = git
-            .command(["fast-import", "--quiet"])
+            .command(quiet.into_iter().chain(["fast-import", "--quiet"]))
             .cwd(dest)
             .stdin(stream);
         if let Some(cancel) = cancel {
@@ -82,10 +105,17 @@ impl Repository {
         let branch = branches.stdout_lossy().trim().to_owned();
         if !branch.is_empty() {
             git.run(
-                &git.command(["checkout", "--quiet", "--force", &branch])
-                    .cwd(dest),
+                &git.command(quiet.into_iter().chain([
+                    "checkout",
+                    "--quiet",
+                    "--force",
+                    branch.as_str(),
+                ]))
+                .cwd(dest),
             )?;
         }
+        // Whatever log Git wrote anyway goes too.
+        let _ = std::fs::remove_dir_all(dest.join(".git").join("logs"));
         Ok(())
     }
 }

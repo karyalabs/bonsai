@@ -2367,7 +2367,7 @@ impl Workspace {
                             repository.anonymized_copy(&path, Some(&cancel))?;
                             if let Ok(mut line) = note.lock() {
                                 *line = Some(format!(
-                                    "Every name, message, path and file's contents is replaced; dates and the shape of the history stay. It's in {}. Look through it before you share it.",
+                                    "Every name, message, path and file's contents is replaced; dates, time zones and the shape of the history stay. It's in {}. Look through it before you share it.",
                                     path.display()
                                 ));
                             }

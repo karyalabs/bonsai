@@ -126,7 +126,7 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
             tool(
                 "repository.anonymized-copy",
                 "Save Anonymized Copy",
-                "The same history with every name, message and file replaced, to share in a bug report.",
+                "The same history with every name, message, path and file replaced, to share in a bug report.",
                 LucideIcon::VenetianMask,
             ),
             tool(

@@ -84,6 +84,36 @@ fn makes_a_copy_with_nothing_but_the_shape() {
         assert!(!everything.contains(word), "{word} leaked:\n{everything}");
     }
 
+    // Nor anywhere in the copy's own files, such as reflogs or hooks.
+    let mut stack = vec![copy.join(".git")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if !path.starts_with(copy.join(".git/objects")) {
+                // Objects are compressed; Git read them out above.
+                let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+                for word in ["Ada", "secret"] {
+                    assert!(!text.contains(word), "{word} leaked in {}", path.display());
+                }
+            }
+        }
+    }
+    assert!(!copy.join(".git/logs").exists());
+
+    // A detached HEAD leaves no stray ref.
+    git(&root, &["switch", "-q", "--detach", "HEAD~1"]);
+    let detached = dir.path().join("detached");
+    repository.anonymized_copy(&detached, None).unwrap();
+    let stray: Vec<_> = std::fs::read_dir(detached.join(".git"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("ref"))
+        .collect();
+    assert_eq!(stray, ["refs"]);
+
     // A folder with something in it is refused.
     assert!(repository.anonymized_copy(&root, None).is_err());
 }
