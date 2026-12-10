@@ -718,6 +718,19 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         account.username.clone()
     }
 
+    fn pull_request<'a>(
+        &'a self,
+        token: &'a str,
+        full_name: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<PullRequest>> {
+        Box::pin(async move {
+            let url = format!("{}/pullrequests/{number}", repo_url(full_name)?);
+            let response = self.send(Request::get(url), Some(token)).await?;
+            Ok(parse::<Pull>(&response.body)?.into_pull_request(full_name))
+        })
+    }
+
     fn pull_requests<'a>(
         &'a self,
         token: &'a str,

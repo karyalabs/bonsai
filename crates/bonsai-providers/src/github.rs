@@ -2713,6 +2713,10 @@ impl<C: HttpClient> Provider for GitHub<C> {
         Box::pin(self.readiness(token, full_name, number))
     }
 
+    fn has_merge_queues(&self) -> bool {
+        true
+    }
+
     fn enqueue_pull_request<'a>(
         &'a self,
         token: &'a str,

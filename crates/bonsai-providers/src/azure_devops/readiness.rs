@@ -159,6 +159,7 @@ fn readiness(pull: &Pull, evaluations: &[Evaluation]) -> MergeReadiness {
         merge_queue: None,
         fork: None,
         bypass: None,
+        state: None,
     }
 }
 

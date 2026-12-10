@@ -396,7 +396,12 @@ conflicts, a branch behind a base that must be up to date, required checks
 failing or still running, approvals missing, changes requested,
 unresolved conversations, a draft, or a rule or policy in the host's own
 words. The merge box lists them with what to do about each. A base branch
-with a merge queue (GitHub) takes Add to Merge Queue in place of Merge.
+with a merge queue (GitHub) takes Add to Merge Queue in place of Merge;
+a GitLab project's merge train is its merge queue, and takes Add to Merge
+Train. A queued pull request is asked about again while it shows, so the
+box says its place, what the queue is doing with it, and that it merged
+once the queue has merged it. Until the host has said whether the base
+has a queue, the merge button waits.
 On Azure DevOps, Merge When Checks Pass sets the pull request to
 auto-complete, which waits for every required policy.
 _Avoid_: Merge check (Bitbucket's term), merge status

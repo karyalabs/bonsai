@@ -5764,6 +5764,10 @@ mod hosted {
         title.update_in(cx, |input, window, cx| {
             input.set_value("Sync faster (#7)", window, cx);
         });
+        // Once the host has been asked what stands before the merge:
+        // until then merging waits, in case the branch has a merge queue.
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
         view.update(cx, HostedView::merge);
         cx.run_until_parked();
         let sent = client.sent.lock().unwrap().clone();

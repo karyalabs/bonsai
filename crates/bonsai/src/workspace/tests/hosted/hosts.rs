@@ -213,9 +213,15 @@ pub(super) struct World {
     /// Azure DevOps has no such pull request to show.
     pub(super) fork_gone: bool,
     /// The base branch's merge queue, when it has one, and where the
-    /// pull request is in it while it is. GitHub's fake alone has one.
+    /// pull request is in it while it is. GitHub's fake has one, and
+    /// GitLab's, as its project's merge trains.
     pub(super) queue: Queue,
-    /// The GraphQL mutations GitHub's fake was sent, by name.
+    /// What GitHub's queue says it is doing with the pull request
+    /// (`AWAITING_CHECKS`, say), and in how many seconds it reckons to
+    /// merge it.
+    pub(super) queue_entry: Option<(&'static str, Option<u64>)>,
+    /// What was sent to change the queue: the GraphQL mutations GitHub's
+    /// fake was sent, by name, and on GitLab's `board` and `leave`.
     pub(super) mutations: Vec<&'static str>,
     /// Whether the repository deletes branches once they're merged.
     pub(super) deletes_merged_branches: bool,
@@ -223,6 +229,10 @@ pub(super) struct World {
 
 /// What a write to a fake host asks for.
 enum Write {
+    /// Onto GitLab's merge train.
+    Board,
+    /// Off it.
+    Leave,
     Comment(String),
     /// With the review's message, where the host takes one with it.
     Approve(String),
@@ -243,6 +253,7 @@ impl World {
             fork: None,
             fork_gone: false,
             queue: Queue::None,
+            queue_entry: None,
             mutations: Vec::new(),
             deletes_merged_branches: false,
         }
@@ -413,6 +424,33 @@ impl World {
                 );
             }
             ProviderKind::GitLab => {
+                // Before the merge request's own route, which their paths end
+                // with too: the project, with merge trains when it has a queue; the
+                // merge request's car on its branch's train, behind as
+                // many others as its place says.
+                host.set(
+                    "/projects/ada%2Fengine",
+                    format!(
+                        r#"{{"id":1,"path_with_namespace":"ada/engine","merge_trains_enabled":{}}}"#,
+                        self.queue != Queue::None
+                    ),
+                );
+                let car = |id: u32, iid: u32| {
+                    format!(
+                        r#"{{"id":{id},"merge_request":{{"iid":{iid}}},"target_branch":"main","status":"fresh"}}"#
+                    )
+                };
+                host.set("/merge_trains/merge_requests/1", car(500, 1));
+                match self.queue {
+                    Queue::At(position) if self.state == "open" => {
+                        host.set_missing("/merge_trains/merge_requests/1", false);
+                        let mut cars: Vec<String> =
+                            (1..position).map(|ahead| car(ahead, 100 + ahead)).collect();
+                        cars.push(car(500, 1));
+                        host.set("/merge_trains/main", list(kind, &cars));
+                    }
+                    _ => host.set_missing("/merge_trains/merge_requests/1", true),
+                }
                 host.set("/merge_requests?state=opened", list(kind, &open));
                 host.set("/merge_requests?", list(kind, &any));
                 host.set("/merge_requests/1", self.pull());
@@ -582,10 +620,29 @@ impl World {
         let (enabled, queued, entry) = match self.queue {
             Queue::None => (false, false, "null".to_owned()),
             Queue::Empty => (true, false, "null".to_owned()),
-            Queue::At(position) => (true, true, format!(r#"{{"position":{position}}}"#)),
+            Queue::At(position) => (
+                true,
+                true,
+                match self.queue_entry {
+                    Some((state, estimate)) => format!(
+                        r#"{{"position":{position},"state":"{state}","estimatedTimeToMerge":{}}}"#,
+                        estimate.map_or("null".to_owned(), |e| e.to_string())
+                    ),
+                    None => format!(
+                        r#"{{"position":{position},"state":"QUEUED","estimatedTimeToMerge":null}}"#
+                    ),
+                },
+            ),
         };
+        // The queue holds open pull requests alone.
+        let (queued, entry) = if self.state == "open" {
+            (queued, entry)
+        } else {
+            (false, "null".to_owned())
+        };
+        let state = self.state.to_uppercase();
         format!(
-            r#"{{"data":{{"repository":{{"viewerPermission":"ADMIN","pullRequest":{{"isDraft":false,"viewerCanMergeAsAdmin":false,"isCrossRepository":{cross},"maintainerCanModify":{can_modify},"headRepository":{head},"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"isMergeQueueEnabled":{enabled},"isInMergeQueue":{queued},"mergeQueueEntry":{entry},"baseRefName":"main","baseRef":{{"refUpdateRule":null}},"reviewRequests":{{"nodes":[]}},"latestOpinionatedReviews":{{"nodes":[]}},"reviewThreads":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"statusCheckRollup":null}}}}]}}}}}}}}}}"#
+            r#"{{"data":{{"repository":{{"viewerPermission":"ADMIN","pullRequest":{{"state":"{state}","isDraft":false,"viewerCanMergeAsAdmin":false,"isCrossRepository":{cross},"maintainerCanModify":{can_modify},"headRepository":{head},"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"isMergeQueueEnabled":{enabled},"isInMergeQueue":{queued},"mergeQueueEntry":{entry},"baseRefName":"main","baseRef":{{"refUpdateRule":null}},"reviewRequests":{{"nodes":[]}},"latestOpinionatedReviews":{{"nodes":[]}},"reviewThreads":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"statusCheckRollup":null}}}}]}}}}}}}}}}"#
         )
     }
 
@@ -622,6 +679,12 @@ impl World {
                     Some(Write::Approve(String::new()))
                 } else if put && path.ends_with("/merge_requests/1/merge") {
                     Some(Write::Merge)
+                } else if post && path.ends_with("/merge_trains/merge_requests/1") {
+                    Some(Write::Board)
+                } else if post
+                    && path.ends_with("/merge_requests/1/cancel_merge_when_pipeline_succeeds")
+                {
+                    Some(Write::Leave)
                 } else {
                     None
                 }
@@ -691,6 +754,16 @@ impl Fake {
             }
             let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
             let answer = match world.write(request)? {
+                Write::Board => {
+                    world.mutations.push("board");
+                    world.queue = Queue::At(1);
+                    Some("[]".to_owned())
+                }
+                Write::Leave => {
+                    world.mutations.push("leave");
+                    world.queue = Queue::Empty;
+                    Some(world.pull())
+                }
                 Write::Comment(body) => {
                     world.comments.push(("ada", body));
                     Some(world.comment(world.comments.len() - 1))

@@ -56,6 +56,7 @@ impl HostedView {
         }
         let number = item.number;
         if self.readiness.contains_key(&number) {
+            self.resume_queue(number, cx);
             return;
         }
         self.readiness.insert(number, Readiness::Loading);
@@ -154,13 +155,27 @@ impl HostedView {
             };
             let checking = this
                 .update(cx, |this, cx| {
-                    match &error {
-                        Some(error) => this.readiness_failed(number, error, cx),
-                        None => {
-                            if this.readiness_retried == Some(number) {
-                                this.readiness_retried = None;
-                            }
+                    let again = if let Some(error) = &error {
+                        this.readiness_failed(number, error, cx)
+                    } else {
+                        if this.readiness_retried == Some(number) {
+                            this.readiness_retried = None;
                         }
+                        false
+                    };
+                    // What the host said before stays when asking again
+                    // failed and may work later: a pull request in a
+                    // queue goes on showing as queued, not with a plain
+                    // merge button.
+                    if again
+                        && matches!(
+                            this.readiness.get(&number),
+                            Some(Readiness::Loaded(Some(_)))
+                        )
+                    {
+                        this.follow_queue(number, error.as_ref(), cx);
+                        this.resume_check_out(number, cx);
+                        return false;
                     }
                     if let Some(readiness) = &mut result
                         && gitea
@@ -178,7 +193,12 @@ impl HostedView {
                     let checking = result
                         .as_ref()
                         .is_some_and(|r| r.blockers.contains(&MergeBlocker::Checking));
+                    if let Some(readiness) = &result {
+                        this.note_queue_base(number, readiness);
+                        this.settled_elsewhere(number, readiness, cx);
+                    }
                     this.readiness.insert(number, Readiness::Loaded(result));
+                    this.follow_queue(number, error.as_ref(), cx);
                     cx.notify();
                     this.resume_check_out(number, cx);
                     checking
@@ -204,17 +224,18 @@ impl HostedView {
     /// rate limit) it doesn't count as asked, so the next read of its
     /// checks asks again; when none will be read (they're all done, or
     /// it isn't watched), it's asked once more by itself, after the wait
-    /// a failed read of the checks would have.
+    /// a failed read of the checks would have. Returns whether asking
+    /// again may work.
     fn readiness_failed(
         &mut self,
         number: u64,
         error: &bonsai_providers::Error,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let now = cx.background_executor().now();
         let mut watch = Watch::default();
         if !watch.failed(error, CHECKS_POLL, epoch_now(), now) {
-            return;
+            return false;
         }
         if self
             .readiness_asked
@@ -222,9 +243,11 @@ impl HostedView {
         {
             self.readiness_asked = None;
         }
-        let polled = self.checks_watched == Some(number) && self.checks_running(number);
+        // A queued pull request is asked about again by the queue's reads.
+        let polled = (self.checks_watched == Some(number) && self.checks_running(number))
+            || self.queue_followed(number);
         if polled || self.readiness_retried == Some(number) {
-            return;
+            return true;
         }
         self.readiness_retried = Some(number);
         let wait = watch.wait(CHECKS_POLL);
@@ -236,6 +259,7 @@ impl HostedView {
                 }
             });
         }));
+        true
     }
 
     /// Switches to the selected pull request's branch and merges its base
@@ -962,25 +986,25 @@ pub fn fork_note(fork: &ForkHead, mine: bool) -> (String, bool) {
 pub fn queue_label(readiness: &MergeReadiness, busy: bool) -> Option<String> {
     let queue = readiness.merge_queue.as_ref()?;
     Some(
-        match (busy, queue.queued) {
-            (true, false) => "Adding…",
-            (true, true) => "Removing…",
-            (false, false) => "Add to Merge Queue",
-            (false, true) => "Remove from Queue",
+        match (busy, queue.queued, queue.train) {
+            (true, false, _) => "Adding…",
+            (true, true, _) => "Removing…",
+            (false, false, false) => "Add to Merge Queue",
+            (false, false, true) => "Add to Merge Train",
+            (false, true, false) => "Remove from Queue",
+            (false, true, true) => "Remove from Train",
         }
         .to_owned(),
     )
 }
 
 /// What the merge box says of a pull request that is in its base
-/// branch's merge queue, with its place when the host gives one.
+/// branch's merge queue: its place, what the queue is doing with it and
+/// how long until it merges, as far as the host says.
 #[must_use]
 pub fn queue_note(readiness: &MergeReadiness) -> Option<String> {
     let queue = readiness.merge_queue.as_ref().filter(|q| q.queued)?;
-    Some(match queue.position {
-        Some(position) => format!("In the merge queue, #{position} in line"),
-        None => "In the merge queue".to_owned(),
-    })
+    Some(super::queue::note(queue))
 }
 
 /// The merge box's line for a pull request the host won't merge yet.
@@ -2056,6 +2080,7 @@ mod tests {
             merge_queue: None,
             fork: None,
             bypass: None,
+            state: None,
         };
         assert_eq!(
             summary(&readiness).as_deref(),
@@ -2100,6 +2125,7 @@ mod tests {
         readiness.merge_queue = Some(MergeQueue {
             queued: true,
             position: Some(2),
+            ..MergeQueue::default()
         });
         assert_eq!(
             queue_label(&readiness, false).as_deref(),
@@ -2114,6 +2140,7 @@ mod tests {
         readiness.merge_queue = Some(MergeQueue {
             queued: true,
             position: None,
+            ..MergeQueue::default()
         });
         assert_eq!(
             queue_label(&readiness, false).as_deref(),
@@ -2138,6 +2165,7 @@ mod tests {
         let mut readiness = MergeReadiness {
             blockers: vec![approvals(), MergeBlocker::UnresolvedConversations(Some(1))],
             bypass: Some(Bypass::Admin),
+            state: None,
             ..MergeReadiness::default()
         };
         assert!(!blocks_merge(&readiness));

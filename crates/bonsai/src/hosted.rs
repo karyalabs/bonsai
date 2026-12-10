@@ -48,6 +48,7 @@ mod menus;
 mod merge;
 mod merge_blockers;
 mod merge_options;
+mod queue;
 mod review;
 mod reviewers;
 pub(crate) mod rows;
@@ -574,6 +575,17 @@ pub struct HostedView {
     /// The pull request whose failed ask about its merge was asked again
     /// once by itself, as no read of its checks would: until an ask works.
     readiness_retried: Option<u64>,
+    /// Asks again about the selected pull request's merge while it is in
+    /// a merge queue.
+    queue_poll: Option<Task<()>>,
+    /// The queued pull request being asked about again: an ask or the
+    /// wait for one is under way, or asking again can't help.
+    queue_watched: Option<u64>,
+    /// When it is asked about again.
+    queue_watch: watch::Watch,
+    /// Whether each base branch the host has answered about has a merge
+    /// queue.
+    queue_bases: std::collections::HashMap<String, bool>,
     /// A fork's pull request whose Check Out (or, when set, Check Out in
     /// Worktree) waits on the host saying where the fork is.
     check_out_waiting: Option<(u64, bool)>,
@@ -922,6 +934,10 @@ impl HostedView {
             readiness: std::collections::HashMap::new(),
             readiness_refresh: None,
             readiness_retried: None,
+            queue_poll: None,
+            queue_watched: None,
+            queue_watch: watch::Watch::default(),
+            queue_bases: std::collections::HashMap::new(),
             check_out_waiting: None,
             sign_in_expired: false,
             list_stale: None,

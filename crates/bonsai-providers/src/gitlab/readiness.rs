@@ -1,11 +1,16 @@
 //! Why a GitLab merge request can't be merged yet: its
 //! `detailed_merge_status`, with its approvals and reviewers for the
-//! details that status leaves out.
+//! details that status leaves out. And its project's merge train, which
+//! is its merge queue: whether the project has trains, whether the merge
+//! request is on its target branch's, and where.
 
 use serde::Deserialize;
 
 use super::GitLab;
-use crate::{Bypass, Error, ForkHead, HttpClient, MergeBlocker, MergeReadiness, Request, Result};
+use crate::{
+    Bypass, Error, ForkHead, HttpClient, ItemState, MergeBlocker, MergeQueue, MergeReadiness,
+    Request, Result, percent_encode,
+};
 
 impl<C: HttpClient> GitLab<C> {
     pub(super) async fn readiness(
@@ -18,11 +23,23 @@ impl<C: HttpClient> GitLab<C> {
         // Approvals and reviewers fill in who; a host that won't say
         // still has the status. The approvals are asked with the merge
         // request.
-        let (response, approvals) = futures::join!(
+        let (response, approvals, project) = futures::join!(
             self.send(Request::get(url.clone()), Some(token)),
             self.send(Request::get(format!("{url}/approvals")), Some(token)),
+            self.send(Request::get(self.project_url(full_name)), Some(token)),
         );
         let merge: MergeRequest = self.parse(&response?.body)?;
+        // Merge trains are a setting of the project, on the tiers that
+        // have them; a host that doesn't say has none.
+        let trains = project
+            .ok()
+            .and_then(|response| self.parse::<TrainSetting>(&response.body).ok())
+            .is_some_and(|project| project.merge_trains_enabled);
+        let merge_queue = if trains {
+            Some(self.train(token, full_name, number, &merge).await?)
+        } else {
+            None
+        };
         let approvals = match approvals {
             Ok(response) => self.parse::<ApprovalState>(&response.body).ok(),
             Err(_) => None,
@@ -46,7 +63,122 @@ impl<C: HttpClient> GitLab<C> {
         };
         let mut readiness = readiness(merge, approvals, reviewers.unwrap_or_default());
         readiness.fork = fork;
+        readiness.merge_queue = merge_queue;
         Ok(Some(readiness))
+    }
+
+    /// Where merge request `number` stands on its target branch's merge
+    /// train: GitLab answers 404 for one that isn't on it.
+    async fn train(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+        merge: &MergeRequest,
+    ) -> Result<MergeQueue> {
+        let trains = format!("{}/merge_trains", self.project_url(full_name));
+        let off = MergeQueue {
+            train: true,
+            ..MergeQueue::default()
+        };
+        let car: Car = match self
+            .send(
+                Request::get(format!("{trains}/merge_requests/{number}")),
+                Some(token),
+            )
+            .await
+        {
+            Ok(response) => match self.parse(&response.body) {
+                Ok(car) => car,
+                Err(_) => return Ok(off),
+            },
+            Err(Error::Unauthorized(host)) => return Err(Error::Unauthorized(host)),
+            Err(_) => return Ok(off),
+        };
+        // A car that merged, or was skipped, has left the train.
+        if !matches!(car.status.as_str(), "idle" | "fresh" | "stale") {
+            return Ok(off);
+        }
+        // The REST API gives no place: it is the car's among the
+        // train's, oldest first.
+        let position = match merge.target_branch.as_deref() {
+            Some(branch) => {
+                let url = format!(
+                    "{trains}/{}?scope=active&sort=asc&per_page=100",
+                    percent_encode(branch)
+                );
+                match self.send(Request::get(url), Some(token)).await {
+                    Ok(response) => self
+                        .parse::<Vec<Car>>(&response.body)
+                        .ok()
+                        .and_then(|cars| cars.iter().position(|c| c.id == car.id))
+                        .and_then(|at| u32::try_from(at + 1).ok()),
+                    Err(Error::Unauthorized(host)) => return Err(Error::Unauthorized(host)),
+                    Err(_) => None,
+                }
+            }
+            None => None,
+        };
+        Ok(MergeQueue {
+            queued: true,
+            position,
+            ..off
+        })
+    }
+
+    /// Adds merge request `number` to its target branch's merge train:
+    /// now when its pipeline has passed, otherwise once it does.
+    pub(super) async fn board_train(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+        expected_head: Option<&str>,
+    ) -> Result<()> {
+        let url = format!(
+            "{}/merge_trains/merge_requests/{number}",
+            self.project_url(full_name)
+        );
+        let mut body = serde_json::json!({});
+        if let Some(head) = expected_head {
+            body["sha"] = serde_json::json!(head);
+        }
+        let post = |body: &serde_json::Value| {
+            Request::post(url.clone(), body.to_string()).header("Content-Type", "application/json")
+        };
+        let first = match self.send(post(&body), Some(token)).await {
+            Ok(_) => return Ok(()),
+            Err(error) => super::head_moved(error),
+        };
+        // Refused while its pipeline runs: asked to board once it has
+        // passed. `auto_merge` since GitLab 17.11; older servers know
+        // only the name it replaced.
+        if !matches!(first, Error::Rejected(_) | Error::Status { .. }) {
+            return Err(first);
+        }
+        body["auto_merge"] = serde_json::json!(true);
+        body["when_pipeline_succeeds"] = serde_json::json!(true);
+        match self.send(post(&body), Some(token)).await {
+            Ok(_) => Ok(()),
+            // Why it couldn't board now says more than why it can't later.
+            Err(_) => Err(first),
+        }
+    }
+
+    /// Takes merge request `number` off its merge train: GitLab does that
+    /// by cancelling its auto-merge.
+    pub(super) async fn leave_train(
+        &self,
+        token: &str,
+        full_name: &str,
+        number: u64,
+    ) -> Result<()> {
+        let url = format!(
+            "{}/merge_requests/{number}/cancel_merge_when_pipeline_succeeds",
+            self.project_url(full_name)
+        );
+        self.send(Request::post(url, ""), Some(token)).await?;
+        Ok(())
     }
 
     /// The fork project `id` a merge request comes from, or `None` when it
@@ -81,6 +213,12 @@ fn readiness(
     reviewers: Vec<ReviewerState>,
 ) -> MergeReadiness {
     let status = merge.detailed_merge_status.as_str();
+    let state = match merge.state.as_deref() {
+        Some("opened") => Some(ItemState::Open),
+        Some("merged") => Some(ItemState::Merged),
+        Some("closed") => Some(ItemState::Closed),
+        _ => None,
+    };
     let mut blockers = Vec::new();
     if merge.draft || status == "draft_status" {
         blockers.push(MergeBlocker::Draft);
@@ -154,6 +292,7 @@ fn readiness(
         // GitLab works out the rules for this viewer: when it says the
         // merge request can merge, what else was read doesn't hold it.
         bypass: (status == "mergeable").then_some(Bypass::HostAllows),
+        state,
     }
 }
 
@@ -172,6 +311,26 @@ struct MergeRequest {
     target_project_id: Option<u64>,
     /// Whether members who can merge may push to a fork's branch.
     allow_collaboration: Option<bool>,
+    /// `opened`, `closed`, `merged` or `locked`.
+    state: Option<String>,
+    target_branch: Option<String>,
+}
+
+/// `GET /projects/:id`: whether the project merges through merge trains.
+#[derive(Deserialize)]
+struct TrainSetting {
+    #[serde(default)]
+    merge_trains_enabled: bool,
+}
+
+/// One merge request on a merge train.
+#[derive(Deserialize)]
+struct Car {
+    id: u64,
+    /// `idle`, `fresh` or `stale` while it is on the train; `merging`,
+    /// `merged` or `skip_merged` once it has left.
+    #[serde(default)]
+    status: String,
 }
 
 /// `GET /projects/:id`: where a merge request's fork is.

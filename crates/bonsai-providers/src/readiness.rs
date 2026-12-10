@@ -17,6 +17,10 @@ pub struct MergeReadiness {
     /// The host lets this viewer merge despite what `blockers` lists,
     /// when it says so. Conflicts and drafts still hold.
     pub bypass: Option<Bypass>,
+    /// Where the pull request itself stands, when the answer says: one
+    /// that merged or closed since it was listed, as a merge queue
+    /// leaves it, is read again.
+    pub state: Option<crate::ItemState>,
 }
 
 impl MergeReadiness {
@@ -64,6 +68,31 @@ pub struct MergeQueue {
     /// says: GitHub can say a pull request is queued a moment before it
     /// has a place.
     pub position: Option<u32>,
+    /// What the queue is doing with it, when the host says.
+    pub entry: Option<QueueEntryState>,
+    /// How long the host reckons until it merges, in seconds, when it
+    /// gives an estimate (GitHub: `estimatedTimeToMerge`).
+    pub estimated_seconds: Option<u64>,
+    /// The host calls its queue a merge train (GitLab).
+    pub train: bool,
+}
+
+/// What a merge queue is doing with a pull request in it (GitHub:
+/// `MergeQueueEntryState`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueEntryState {
+    /// Waiting for its turn.
+    Waiting,
+    /// Its checks, run on it merged with those ahead of it, haven't
+    /// finished.
+    AwaitingChecks,
+    /// Its checks passed: it merges when those ahead of it have.
+    Mergeable,
+    /// It can't merge as it is: its checks failed or it conflicts with
+    /// what is ahead of it. The queue drops it.
+    Unmergeable,
+    /// It is being merged, and can no longer be taken out.
+    Locked,
 }
 
 /// One reason a pull request can't be merged yet.

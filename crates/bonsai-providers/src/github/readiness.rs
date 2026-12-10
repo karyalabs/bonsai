@@ -9,14 +9,14 @@ use serde_json::json;
 
 use super::GitHub;
 use crate::{
-    Bypass, Error, ForkHead, HttpClient, MergeBlocker, MergeQueue, MergeReadiness, Request, Result,
-    percent_encode,
+    Bypass, Error, ForkHead, HttpClient, ItemState, MergeBlocker, MergeQueue, MergeReadiness,
+    QueueEntryState, Request, Result, percent_encode,
 };
 
 /// One query for everything GitHub knows about the merge. Branch rules
 /// that non-admins may read come from `refUpdateRule`; which checks are
 /// required from each check's `isRequired`.
-const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { viewerPermission pullRequest(number: $number) { isDraft viewerCanMergeAsAdmin isCrossRepository maintainerCanModify headRepository { url sshUrl owner { login } } mergeable mergeStateStatus reviewDecision isMergeQueueEnabled isInMergeQueue mergeQueueEntry { position } baseRefName baseRef { refUpdateRule { requiredApprovingReviewCount requiredStatusCheckContexts requiresConversationResolution } } reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug } } } } latestOpinionatedReviews(first: 50) { nodes { state author { login } } } reviewThreads(first: 100) { nodes { isResolved } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) } ... on StatusContext { context state isRequired(pullRequestNumber: $number) } } } } } } } } } }";
+const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { viewerPermission pullRequest(number: $number) { state isDraft viewerCanMergeAsAdmin isCrossRepository maintainerCanModify headRepository { url sshUrl owner { login } } mergeable mergeStateStatus reviewDecision isMergeQueueEnabled isInMergeQueue mergeQueueEntry { position state estimatedTimeToMerge } baseRefName baseRef { refUpdateRule { requiredApprovingReviewCount requiredStatusCheckContexts requiresConversationResolution } } reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug } } } } latestOpinionatedReviews(first: 50) { nodes { state author { login } } } reviewThreads(first: 100) { nodes { isResolved } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) } ... on StatusContext { context state isRequired(pullRequestNumber: $number) } } } } } } } } } }";
 
 impl<C: HttpClient> GitHub<C> {
     pub(super) async fn readiness(
@@ -287,15 +287,32 @@ fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
     // An entry is the queue's own word that it is queued, should the
     // flag lag behind it.
     let queued = pull.is_in_merge_queue || pull.merge_queue_entry.is_some();
+    let entry = pull.merge_queue_entry;
     let merge_queue = pull.is_merge_queue_enabled.then(|| MergeQueue {
         queued,
-        position: pull.merge_queue_entry.map(|e| e.position),
+        position: entry.as_ref().map(|e| e.position),
+        entry: entry.as_ref().and_then(|e| match e.state.as_deref()? {
+            "QUEUED" => Some(QueueEntryState::Waiting),
+            "AWAITING_CHECKS" => Some(QueueEntryState::AwaitingChecks),
+            "MERGEABLE" => Some(QueueEntryState::Mergeable),
+            "UNMERGEABLE" => Some(QueueEntryState::Unmergeable),
+            "LOCKED" => Some(QueueEntryState::Locked),
+            _ => None,
+        }),
+        estimated_seconds: entry.as_ref().and_then(|e| e.estimated_time_to_merge),
+        train: false,
     });
     MergeReadiness {
         blockers,
         merge_queue,
         fork,
         bypass: bypass(state, pull.viewer_can_merge_as_admin),
+        state: match pull.state.as_deref() {
+            Some("OPEN") => Some(ItemState::Open),
+            Some("MERGED") => Some(ItemState::Merged),
+            Some("CLOSED") => Some(ItemState::Closed),
+            _ => None,
+        },
     }
 }
 
@@ -328,6 +345,8 @@ struct Repository {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Pull {
+    /// `OPEN`, `CLOSED` or `MERGED`.
+    state: Option<String>,
     #[serde(default)]
     is_draft: bool,
     #[serde(default)]
@@ -373,8 +392,12 @@ struct Nodes<T> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct QueueEntry {
     position: u32,
+    state: Option<String>,
+    /// Seconds until it merges, as GitHub reckons.
+    estimated_time_to_merge: Option<u64>,
 }
 
 #[derive(Deserialize)]

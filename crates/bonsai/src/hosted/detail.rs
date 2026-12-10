@@ -914,10 +914,32 @@ impl HostedView {
         // merges it when its turn comes.
         let queue_note = readiness.as_ref().and_then(merge_blockers::queue_note);
         let queued = queue_note.is_some();
+        // A queue that is about to drop it isn't good news.
+        let queue_failing = readiness.as_ref().is_some_and(super::queue::failing);
+        let can_leave_queue = readiness
+            .as_ref()
+            .and_then(|r| r.merge_queue.as_ref())
+            .is_none_or(super::queue::can_leave);
         let (merge_note, merge_color) = match queue_note {
+            Some(note) if queue_failing => (note.into(), c.warning),
             Some(note) => (note.into(), c.success),
             None => (merge_note, merge_color),
         };
+        // Until the host has said how the base branch takes merges, a
+        // plain merge may be one it refuses: the button waits, and says so.
+        let waiting = mergeable && this.merge_waits_for_host(&item);
+        let waiting_label = this.waiting_merge_label(&item);
+        let (merge_note, merge_color) = if waiting && !auto_merge {
+            ("Checking whether it can merge…".into(), c.warning)
+        } else {
+            (merge_note, merge_color)
+        };
+        // A merge train takes "merge when checks pass" as boarding once
+        // they have, which Add to Merge Train asks for itself.
+        let train = readiness
+            .as_ref()
+            .and_then(|r| r.merge_queue.as_ref())
+            .is_some_and(|q| q.train);
         let blocked_count = readiness.as_ref().map_or(0, merge_blockers::blocking_count);
         let blocked_tip = merge_blockers::blocked_tip(blocked_count);
         let blocked = readiness.as_ref().is_some_and(merge_blockers::blocks_merge);
@@ -1014,13 +1036,31 @@ impl HostedView {
                     .size(ButtonSize::Sm)
                     .label(queue_label)
                     .when(queued, |b| b.variant(ButtonVariant::Outline))
-                    .disabled(merging),
+                    .disabled(merging || (queued && !can_leave_queue)),
                 None => Button::new("hosted.merge")
                     .size(ButtonSize::Sm)
-                    .label(if merging { "Merging…" } else { label })
+                    .label(if merging {
+                        "Merging…"
+                    } else if waiting {
+                        waiting_label.unwrap_or(label)
+                    } else {
+                        label
+                    })
                     .disabled(merging),
             };
-            let merge_button = if queued {
+            let merge_button = if waiting {
+                let theme = theme.clone();
+                let label = waiting_label.unwrap_or(label);
+                merge_button
+                    .aria_label(format!(
+                        "{label}, unavailable: {}",
+                        super::queue::WAITING_TIP
+                    ))
+                    .style_with(move |button| {
+                        crate::ui::inactive_primary(button, ButtonSize::Sm, &theme)
+                    })
+                    .into_any_element()
+            } else if queued {
                 // Leaving the queue is open whatever holds a merge back.
                 merge_button
                     .on_click(move |_, _, cx| on_merge.update(cx, Self::dequeue))
@@ -1042,34 +1082,42 @@ impl HostedView {
                     .on_click(move |_, _, cx| on_merge.update(cx, Self::merge))
                     .into_any_element()
             };
-            let merge_button =
-                div()
-                    .id("hosted.merge.tip")
-                    .child(merge_button)
-                    .when(blocked && !queued, |this| {
-                        let tip = SharedString::from(blocked_tip.clone());
-                        this.tooltip(move |_, cx| crate::ui::tooltip::text_tooltip(tip.clone(), cx))
+            let merge_button = div().id("hosted.merge.tip").child(merge_button).when(
+                waiting || (blocked && !queued),
+                |this| {
+                    let tip = SharedString::from(if waiting {
+                        super::queue::WAITING_TIP.to_owned()
+                    } else {
+                        blocked_tip.clone()
                     });
+                    this.tooltip(move |_, cx| crate::ui::tooltip::text_tooltip(tip.clone(), cx))
+                },
+            );
             // Checks or reviews still to come: the host can merge it once
             // they do. While merging itself can't, this is the box's primary.
-            let auto_button = (can_auto_merge && (auto_merge || (offers_auto_merge && !queued)))
-                .then(|| {
-                    let on_auto = view.clone();
-                    Button::new("hosted.auto-merge")
-                        .when(!blocked || auto_merge, |b| {
-                            b.variant(ButtonVariant::Outline)
-                        })
-                        .size(ButtonSize::Sm)
-                        .label(match (setting_auto_merge, auto_merge) {
-                            (true, _) => "Saving…",
-                            (false, true) => "Cancel Auto-Merge",
-                            (false, false) => "Merge When Checks Pass",
-                        })
-                        .disabled(setting_auto_merge)
-                        .on_click(move |_, _, cx| {
-                            on_auto.update(cx, |this, cx| this.set_auto_merge(!auto_merge, cx));
-                        })
-                });
+            let auto_button = (can_auto_merge
+                && if auto_merge {
+                    !(queued && train)
+                } else {
+                    offers_auto_merge && !queued && !train
+                })
+            .then(|| {
+                let on_auto = view.clone();
+                Button::new("hosted.auto-merge")
+                    .when(!blocked || auto_merge, |b| {
+                        b.variant(ButtonVariant::Outline)
+                    })
+                    .size(ButtonSize::Sm)
+                    .label(match (setting_auto_merge, auto_merge) {
+                        (true, _) => "Saving…",
+                        (false, true) => "Cancel Auto-Merge",
+                        (false, false) => "Merge When Checks Pass",
+                    })
+                    .disabled(setting_auto_merge)
+                    .on_click(move |_, _, cx| {
+                        on_auto.update(cx, |this, cx| this.set_auto_merge(!auto_merge, cx));
+                    })
+            });
             // One layout for every pull request: what's going on at the
             // left, the actions at the right, and under it when it's narrow.
             div()

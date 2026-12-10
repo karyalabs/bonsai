@@ -67,6 +67,8 @@ struct Failing {
     body: Option<String>,
     /// Whether only requests that aren't GETs get it.
     writes_only: bool,
+    /// Whether only GETs get it.
+    reads_only: bool,
 }
 
 impl Host {
@@ -141,7 +143,26 @@ impl Host {
                 .collect(),
             body: None,
             writes_only: false,
+            reads_only: false,
         });
+    }
+
+    /// Answers every GET whose path ends with `path` with 404 from
+    /// now on while `missing`, and as it's set up to once it isn't.
+    pub(super) fn set_missing(&self, path: &'static str, missing: bool) {
+        let mut failing = self.failing.lock().unwrap();
+        failing.retain(|f| !(f.path == path && f.status == 404 && f.times > usize::MAX / 2));
+        if missing {
+            failing.push(Failing {
+                path,
+                times: usize::MAX,
+                status: 404,
+                headers: Vec::new(),
+                body: Some(r#"{"message":"404 Not Found"}"#.to_owned()),
+                writes_only: false,
+                reads_only: true,
+            });
+        }
     }
 
     /// Refuses the next request that isn't a GET and whose path ends
@@ -154,6 +175,7 @@ impl Host {
             headers: Vec::new(),
             body: Some(body.to_owned()),
             writes_only: true,
+            reads_only: false,
         });
     }
 
@@ -188,7 +210,9 @@ impl HttpClient for Host {
         let failed = {
             let mut failing = self.failing.lock().unwrap();
             let found = failing.iter().position(|f| {
-                path.ends_with(f.path) && !(f.writes_only && request.method == Method::Get)
+                path.ends_with(f.path)
+                    && !(f.writes_only && request.method == Method::Get)
+                    && !(f.reads_only && request.method != Method::Get)
             });
             found.map(|i| {
                 failing[i].times -= 1;
@@ -664,10 +688,12 @@ fn opening_a_gitlab_merge_request(cx: &mut TestAppContext) {
         Some(5)
     );
     // Twelve before: the list again (a 304), the members and milestones
-    // for menus that aren't open, and the diffs for the code owners.
+    // for menus that aren't open, and the diffs for the code owners. The
+    // project itself is read for whether it merges through merge trains.
     assert_eq!(
         asked(&listing, api),
         [
+            "GET ",
             "GET /merge_requests/5",
             "GET /merge_requests/5/approvals",
             "GET /merge_requests/5/notes",
@@ -683,10 +709,12 @@ fn opening_a_gitlab_merge_request(cx: &mut TestAppContext) {
     // Eleven at first: the merge request was read twice (for its merge
     // and its branch setting) and the discussions for the Files tab;
     // then nine, with the diffs for the reviewer menu.
-    // Both have the same head, so its statuses haven't changed.
+    // Both have the same head, so its statuses haven't changed; nor has
+    // the project, read for its merge trains.
     assert_eq!(
         asked(&host.take(), api),
         [
+            "GET  304",
             "GET /merge_requests/4",
             "GET /merge_requests/4/approvals",
             "GET /merge_requests/4/notes",

@@ -556,3 +556,310 @@ fn a_queue_change_the_host_refuses_says_why(cx: &mut TestAppContext) {
     // when the button was pressed.
     assert_eq!(queue(&view, cx), ("Add to Merge Queue".to_owned(), None));
 }
+
+/// Lets `seconds` pass, with what that starts, and returns how often the
+/// host was asked about the merge meanwhile.
+fn asks_in(cx: &mut VisualTestContext, fake: &Fake, kind: ProviderKind, seconds: u64) -> usize {
+    settle(cx);
+    fake.host.take();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(seconds));
+    settle(cx);
+    merge_asks(cx, fake, kind)
+}
+
+/// How often the host was asked about the merge since the last look,
+/// once everything started is done.
+fn merge_asks(cx: &mut VisualTestContext, fake: &Fake, kind: ProviderKind) -> usize {
+    settle(cx);
+    let seen = fake.host.take();
+    asked(&seen, api(kind))
+        .iter()
+        .filter(|asked| match kind {
+            ProviderKind::GitHub => asked.ends_with("/graphql"),
+            _ => asked.trim_end_matches(" 304") == "GET /merge_requests/1",
+        })
+        .count()
+}
+
+/// A pull request in the queue is read again every little while as long
+/// as it shows, so the box says where it is now and, once the queue has
+/// merged it, that it merged: before, "In the merge queue" stayed until
+/// the list was read again.
+fn a_queued_pull_request_is_followed_until_the_queue_merges_it(
+    cx: &mut TestAppContext,
+    kind: ProviderKind,
+) {
+    let fake = Fake::new(kind);
+    fake.change(|world| world.queue = Queue::At(3));
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    cx.update(|window, _| window.activate_window());
+    let line = if kind == ProviderKind::GitLab {
+        "In the merge train"
+    } else {
+        "In the merge queue"
+    };
+    assert_eq!(queue(&view, cx).1, Some(format!("{line}, #3 in line")));
+    // It moves up.
+    fake.change(|world| world.queue = Queue::At(1));
+    assert_eq!(asks_in(cx, &fake, kind, 31), 1);
+    assert_eq!(queue(&view, cx).1, Some(format!("{line}, #1 in line")));
+    // The queue merges it.
+    fake.change(|world| {
+        world.state = "merged";
+        world.queue = Queue::Empty;
+    });
+    asks_in(cx, &fake, kind, 31);
+    asks_in(cx, &fake, kind, 5);
+    view.read_with(cx, |view, _| {
+        let item = view.selected().expect("it stays selected");
+        assert_eq!((item.number, item.state), (1, ItemState::Merged));
+        assert_eq!(view.action_error(1), None);
+    });
+    // Merged, it isn't asked about any more.
+    assert_eq!(asks_in(cx, &fake, kind, 300), 0);
+}
+
+#[gpui_kit::test]
+fn a_queued_pull_request_is_followed_until_the_queue_merges_it_on_github(cx: &mut TestAppContext) {
+    a_queued_pull_request_is_followed_until_the_queue_merges_it(cx, ProviderKind::GitHub);
+}
+
+#[gpui_kit::test]
+fn a_merge_request_on_a_train_is_followed_until_the_train_merges_it(cx: &mut TestAppContext) {
+    a_queued_pull_request_is_followed_until_the_queue_merges_it(cx, ProviderKind::GitLab);
+}
+
+#[gpui_kit::test]
+fn a_pull_request_out_of_the_queue_is_not_followed(cx: &mut TestAppContext) {
+    // The base has a queue, and the pull request isn't in it: nothing
+    // to follow.
+    let fake = Fake::new(KIND);
+    fake.change(|world| world.queue = Queue::Empty);
+    let (_workspace, view, cx, _dir) = open_pulls(cx, KIND, &fake.host);
+    cx.update(|window, _| window.activate_window());
+    assert_eq!(asks_in(cx, &fake, KIND, 120), 0);
+    // Added, it is; taken out again, it no longer is.
+    view.update(cx, HostedView::enqueue);
+    requeue(cx);
+    assert_eq!(asks_in(cx, &fake, KIND, 62), 2);
+    view.update(cx, HostedView::dequeue);
+    requeue(cx);
+    assert_eq!(queue(&view, cx), ("Add to Merge Queue".to_owned(), None));
+    assert_eq!(asks_in(cx, &fake, KIND, 120), 0);
+    // The queue drops it, as when its checks fail there: the box says
+    // it's out, and it stays open.
+    view.update(cx, HostedView::enqueue);
+    requeue(cx);
+    fake.change(|world| world.queue = Queue::Empty);
+    assert_eq!(asks_in(cx, &fake, KIND, 31), 1);
+    assert_eq!(queue(&view, cx), ("Add to Merge Queue".to_owned(), None));
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.selected().unwrap().state, ItemState::Open);
+    });
+    assert_eq!(asks_in(cx, &fake, KIND, 120), 0);
+}
+
+#[gpui_kit::test]
+fn a_queued_pull_request_is_followed_only_while_it_shows(cx: &mut TestAppContext) {
+    let fake = Fake::new(KIND);
+    fake.change(|world| world.queue = Queue::At(2));
+    let (_workspace, view, cx, _dir) = open_pulls(cx, KIND, &fake.host);
+    cx.update(|window, _| window.activate_window());
+    assert_eq!(asks_in(cx, &fake, KIND, 62), 2);
+    // Behind another screen it isn't asked about.
+    cx.dispatch_action(commands::ShowChanges);
+    assert_eq!(asks_in(cx, &fake, KIND, 300), 0);
+    // Shown again, it is asked about at once, having moved up
+    // meanwhile, and followed again.
+    fake.change(|world| world.queue = Queue::At(1));
+    cx.dispatch_action(commands::ShowPullRequests);
+    assert_eq!(merge_asks(cx, &fake, KIND), 1);
+    assert_eq!(
+        queue(&view, cx).1.as_deref(),
+        Some("In the merge queue, #1 in line")
+    );
+    assert_eq!(asks_in(cx, &fake, KIND, 31), 1);
+    // Nor once the window has been behind others for half an hour: 59
+    // reads in the first half hour, and none in the next.
+    cx.deactivate_window();
+    assert_eq!(asks_in(cx, &fake, KIND, 30 * 60), 59);
+    assert_eq!(asks_in(cx, &fake, KIND, 30 * 60), 0);
+    // Back in front, it is asked about again.
+    cx.update(|window, _| window.activate_window());
+    assert_eq!(merge_asks(cx, &fake, KIND), 1);
+    assert_eq!(asks_in(cx, &fake, KIND, 31), 1);
+}
+
+#[gpui_kit::test]
+fn a_queue_read_that_fails_keeps_the_box_and_is_made_again_later(cx: &mut TestAppContext) {
+    let fake = Fake::new(KIND);
+    fake.change(|world| world.queue = Queue::At(2));
+    let (_workspace, view, cx, _dir) = open_pulls(cx, KIND, &fake.host);
+    cx.update(|window, _| window.activate_window());
+    let queued = (
+        "Remove from Queue".to_owned(),
+        Some("In the merge queue, #2 in line".to_owned()),
+    );
+    assert_eq!(queue(&view, cx), queued);
+    // The host fails one read. The box stays as it was: before, a failed
+    // read left a plain Merge button, which GitHub refuses on a queue's
+    // branch.
+    fake.host.fail_once("/graphql");
+    assert_eq!(asks_in(cx, &fake, KIND, 31), 1);
+    assert_eq!(queue(&view, cx), queued);
+    // The next waits twice as long, then all is well again.
+    assert_eq!(asks_in(cx, &fake, KIND, 31), 0);
+    fake.change(|world| world.queue = Queue::At(1));
+    assert_eq!(asks_in(cx, &fake, KIND, 30), 1);
+    assert_eq!(
+        queue(&view, cx).1.as_deref(),
+        Some("In the merge queue, #1 in line")
+    );
+    assert_eq!(asks_in(cx, &fake, KIND, 31), 1);
+}
+
+#[gpui_kit::test]
+fn the_box_says_what_the_queue_is_doing_and_when_it_reckons_to_merge(cx: &mut TestAppContext) {
+    let fake = Fake::new(KIND);
+    fake.change(|world| {
+        world.queue = Queue::At(2);
+        world.queue_entry = Some(("AWAITING_CHECKS", Some(540)));
+    });
+    let (_workspace, view, cx, _dir) = open_pulls(cx, KIND, &fake.host);
+    cx.update(|window, _| window.activate_window());
+    assert_eq!(
+        queue(&view, cx).1.as_deref(),
+        Some("In the merge queue, #2 in line, waiting for its checks. About 9 minutes to go.")
+    );
+    fake.change(|world| world.queue_entry = Some(("UNMERGEABLE", None)));
+    asks_in(cx, &fake, KIND, 31);
+    assert_eq!(
+        queue(&view, cx).1.as_deref(),
+        Some(
+            "In the merge queue, #2 in line, but it can't merge as it is: the queue will drop it."
+        )
+    );
+    // Being merged, it can no longer be taken out.
+    fake.change(|world| {
+        world.queue = Queue::At(1);
+        world.queue_entry = Some(("LOCKED", Some(30)));
+    });
+    asks_in(cx, &fake, KIND, 31);
+    assert_eq!(
+        queue(&view, cx).1.as_deref(),
+        Some("In the merge queue, #1 in line, being merged now. Under a minute to go.")
+    );
+}
+
+#[gpui_kit::test]
+fn a_merge_request_boards_the_merge_train_and_leaves_it(cx: &mut TestAppContext) {
+    let kind = ProviderKind::GitLab;
+    let fake = Fake::new(kind);
+    fake.change(|world| world.queue = Queue::Empty);
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    assert_eq!(queue(&view, cx), ("Add to Merge Train".to_owned(), None));
+    view.update(cx, HostedView::enqueue);
+    requeue(cx);
+    assert_eq!(fake.world().mutations, ["board"]);
+    assert_eq!(
+        queue(&view, cx),
+        (
+            "Remove from Train".to_owned(),
+            Some("In the merge train, #1 in line".to_owned())
+        )
+    );
+    view.read_with(cx, |view, _| assert_eq!(view.action_error(1), None));
+    view.update(cx, HostedView::dequeue);
+    requeue(cx);
+    assert_eq!(fake.world().mutations, ["board", "leave"]);
+    assert_eq!(queue(&view, cx), ("Add to Merge Train".to_owned(), None));
+    view.read_with(cx, |view, _| assert_eq!(view.action_error(1), None));
+    // A project without trains merges as ever.
+    let fake = Fake::new(kind);
+    let (_workspace, view, cx, _dir) = open_pulls(cx, kind, &fake.host);
+    view.read_with(cx, |view, _| assert_eq!(view.queue_state(1), None));
+}
+
+#[gpui_kit::test]
+fn merging_waits_until_the_host_has_said_whether_the_branch_has_a_queue(cx: &mut TestAppContext) {
+    let fake = Fake::new(KIND);
+    fake.change(|world| world.queue = Queue::Empty);
+    // The host is slow to say what stands before the merge.
+    let answer = fake.host.hold_once("/graphql");
+    let (_workspace, view, cx, _dir) = open_pulls(cx, KIND, &fake.host);
+    let item = view.read_with(cx, |view, _| view.selected().cloned().unwrap());
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.merge_readiness(1), None);
+        assert!(view.merge_waits_for_host(&item));
+        // Nothing said yet of this base: the button doesn't claim a
+        // queue.
+        assert_eq!(view.waiting_merge_label(&item), None);
+    });
+    // Merging meanwhile sends nothing: before, the plain merge went out,
+    // and GitHub refused it on a queue's branch.
+    fake.host.take();
+    view.update(cx, HostedView::merge);
+    settle(cx);
+    assert_eq!(
+        asked(&fake.host.take(), api(KIND))
+            .iter()
+            .filter(|asked| asked.starts_with("POST "))
+            .collect::<Vec<_>>(),
+        Vec::<&String>::new()
+    );
+    assert_eq!(fake.world().state, "open");
+    // Answered: the queue's button.
+    answer.send(()).unwrap();
+    settle(cx);
+    view.read_with(cx, |view, _| assert!(!view.merge_waits_for_host(&item)));
+    assert_eq!(queue(&view, cx), ("Add to Merge Queue".to_owned(), None));
+    // Selected again, the base is known to have a queue while the host
+    // is asked again, and the button says so.
+    let answer = fake.host.hold_once("/graphql");
+    view.update(cx, |view, cx| view.select(1, cx));
+    settle(cx);
+    view.read_with(cx, |view, _| {
+        assert!(view.merge_waits_for_host(&item));
+        assert_eq!(view.waiting_merge_label(&item), Some("Add to Merge Queue"));
+    });
+    answer.send(()).unwrap();
+    settle(cx);
+    view.read_with(cx, |view, _| assert!(!view.merge_waits_for_host(&item)));
+}
+
+#[gpui_kit::test]
+fn a_branch_known_to_have_no_queue_merges_without_waiting(cx: &mut TestAppContext) {
+    let fake = Fake::new(KIND);
+    let (_workspace, view, cx, _dir) = open_pulls(cx, KIND, &fake.host);
+    let item = view.read_with(cx, |view, _| view.selected().cloned().unwrap());
+    view.read_with(cx, |view, _| assert!(!view.merge_waits_for_host(&item)));
+    // Asked again, as on selecting it: the host has said `main` has no
+    // queue, so merging doesn't wait for it to say so again.
+    let _answer = fake.host.hold_once("/graphql");
+    view.update(cx, |view, cx| view.select(1, cx));
+    settle(cx);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.merge_readiness(1), None);
+        assert!(!view.merge_waits_for_host(&item));
+    });
+    view.update(cx, HostedView::merge);
+    finish(cx);
+    assert_eq!(fake.world().state, "merged");
+    // A host that couldn't say doesn't hold the merge back either.
+    let fake = Fake::new(KIND);
+    fake.host.fail("/graphql", 100, 500, &[]);
+    let (_workspace, view, cx, _dir) = open_pulls(cx, KIND, &fake.host);
+    view.read_with(cx, |view, _| {
+        let item = view.selected().cloned().unwrap();
+        assert!(!view.merge_waits_for_host(&item));
+    });
+    // Nor one without merge queues at all, while it is asked.
+    let fake = Fake::new(ProviderKind::Gitea);
+    let _answer = fake.host.hold_once("/pulls/1");
+    let (_workspace, view, cx, _dir) = open_pulls(cx, ProviderKind::Gitea, &fake.host);
+    view.read_with(cx, |view, _| {
+        let item = view.selected().cloned().unwrap();
+        assert!(!view.merge_waits_for_host(&item));
+    });
+}

@@ -249,6 +249,11 @@ impl HostedView {
         if item.pull.is_none() || item.state != ItemState::Open || self.merging.is_some() {
             return;
         }
+        // Not before the host has said the base branch has no merge
+        // queue, where a plain merge is refused.
+        if self.merge_waits_for_host(&item) {
+            return;
+        }
         let (target, api, provider) = match self.session() {
             Ok(session) => session,
             Err(error) => {

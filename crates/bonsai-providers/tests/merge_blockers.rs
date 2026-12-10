@@ -4,11 +4,17 @@
 mod recorded;
 
 use bonsai_providers::{
-    AzureDevOps, Bitbucket, Bypass, ForkHead, GitHub, GitLab, Gitea, MergeBlocker, MergeQueue,
-    MergeReadiness, Method, Provider,
+    AzureDevOps, Bitbucket, Bypass, ForkHead, GitHub, GitLab, Gitea, ItemState, MergeBlocker,
+    MergeQueue, MergeReadiness, Method, Provider, QueueEntryState,
 };
 use futures::executor::block_on;
 use recorded::{Offline, Recorded, json};
+
+/// The GitLab project the merge requests are in, which has no merge
+/// trains.
+const PROJECT: &str = "https://gitlab.com/api/v4/projects/team%2Fengine";
+const NO_TRAINS: &str =
+    r#"{"id":3,"path_with_namespace":"team/engine","merge_trains_enabled":false}"#;
 
 /// A GitHub pull request held back by a failing required check, one that
 /// hasn't reported, a missing approval and an unresolved conversation.
@@ -63,6 +69,7 @@ fn github_names_what_blocks_a_merge() {
             merge_queue: None,
             fork: None,
             bypass: None,
+            state: None,
         }
     );
     let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
@@ -101,7 +108,8 @@ fn github_reports_conflicts_changes_requested_and_a_merge_queue() {
         readiness.merge_queue,
         Some(MergeQueue {
             queued: true,
-            position: Some(3)
+            position: Some(3),
+            ..MergeQueue::default()
         })
     );
     assert!(client.finished());
@@ -236,6 +244,7 @@ fn gitlab_lets_a_mergeable_status_through_whatever_else_it_read() {
             &format!("{mr}/approvals"),
             json(200, r#"{"approved":true,"approved_by":[]}"#),
         ),
+        (Method::Get, PROJECT, json(200, NO_TRAINS)),
     ]);
     let readiness = block_on(GitLab::new(&client).merge_readiness("t", "team/engine", 4))
         .unwrap()
@@ -277,7 +286,8 @@ fn github_says_a_pull_request_is_queued_before_it_has_a_place() {
         readiness.merge_queue,
         Some(MergeQueue {
             queued: true,
-            position: None
+            position: None,
+            ..MergeQueue::default()
         })
     );
     assert!(client.finished());
@@ -376,6 +386,7 @@ fn gitlab_reads_the_detailed_merge_status_and_approvals() {
                 r#"{"id":5,"iid":4,"project_id":1,"state":"opened","merge_status":"cannot_be_merged","approved":false,"approvals_required":2,"approvals_left":1,"approved_by":[{"user":{"id":1,"username":"root","name":"Administrator"},"approved_at":"2016-06-09T01:45:21.720Z"}],"user_has_approved":false,"user_can_approve":true}"#,
             ),
         ),
+        (Method::Get, PROJECT, json(200, NO_TRAINS)),
     ]);
     let readiness = block_on(GitLab::new(&client).merge_readiness("t", "team/engine", 4))
         .unwrap()
@@ -416,6 +427,7 @@ fn gitlab_names_who_requested_changes() {
                 r#"{"approved":false,"approved_by":[],"user_has_approved":false,"user_can_approve":true}"#,
             ),
         ),
+        (Method::Get, PROJECT, json(200, NO_TRAINS)),
         (
             Method::Get,
             &format!("{mr}/reviewers"),
@@ -690,6 +702,7 @@ fn gitlab_reads_where_a_forks_branch_is() {
             &format!("{mr}/approvals"),
             json(404, r#"{"message":"404 Not found"}"#),
         ),
+        (Method::Get, PROJECT, json(200, NO_TRAINS)),
         (
             Method::Get,
             "https://gitlab.com/api/v4/projects/9",
@@ -789,4 +802,284 @@ fn hosts_bonsai_doesnt_ask_report_nothing() {
     );
     let error = block_on(bitbucket.enqueue_pull_request("t", "ada/engine", 7, None)).unwrap_err();
     assert!(error.to_string().contains("merge queue"), "{error}");
+}
+
+#[test]
+fn github_says_what_the_queue_is_doing_with_a_pull_request_and_when_it_merges() {
+    let answer = GITHUB_BLOCKED
+        .replace(
+            r#""isMergeQueueEnabled":false"#,
+            r#""isMergeQueueEnabled":true"#,
+        )
+        .replace(r#""isInMergeQueue":false"#, r#""isInMergeQueue":true"#)
+        .replace(
+            r#""mergeQueueEntry":null"#,
+            r#""mergeQueueEntry":{"position":2,"state":"AWAITING_CHECKS","estimatedTimeToMerge":540}"#,
+        )
+        .replace(r#""isDraft":false"#, r#""state":"OPEN","isDraft":false"#);
+    let rules = || {
+        (
+            Method::Get,
+            "https://api.github.com/repos/ada/engine/rules/branches/main?per_page=100",
+            json(404, r#"{"message":"Not Found"}"#),
+        )
+    };
+    let client = Recorded::new(vec![
+        (
+            Method::Post,
+            "https://api.github.com/graphql",
+            json(200, &answer),
+        ),
+        rules(),
+    ]);
+    let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        readiness.merge_queue,
+        Some(MergeQueue {
+            queued: true,
+            position: Some(2),
+            entry: Some(QueueEntryState::AwaitingChecks),
+            estimated_seconds: Some(540),
+            train: false,
+        })
+    );
+    assert_eq!(readiness.state, Some(ItemState::Open));
+    // The query asks for them.
+    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
+    let query = sent["query"].as_str().unwrap();
+    assert!(
+        query.contains("mergeQueueEntry { position state estimatedTimeToMerge }"),
+        "{query}"
+    );
+    // Merged by the queue since: out of it, and the answer says so. A
+    // state GitHub adds later, or no estimate, is no trouble.
+    let merged = answer
+        .replace(r#""state":"OPEN""#, r#""state":"MERGED""#)
+        .replace(r#""isInMergeQueue":true"#, r#""isInMergeQueue":false"#)
+        .replace(
+            r#"{"position":2,"state":"AWAITING_CHECKS","estimatedTimeToMerge":540}"#,
+            "null",
+        );
+    let later = answer.replace(
+        r#""state":"AWAITING_CHECKS","estimatedTimeToMerge":540"#,
+        r#""state":"SOMETHING_NEW","estimatedTimeToMerge":null"#,
+    );
+    let client = Recorded::new(vec![
+        (
+            Method::Post,
+            "https://api.github.com/graphql",
+            json(200, &merged),
+        ),
+        rules(),
+        (
+            Method::Post,
+            "https://api.github.com/graphql",
+            json(200, &later),
+        ),
+        rules(),
+    ]);
+    let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+        .unwrap()
+        .unwrap();
+    assert_eq!(readiness.state, Some(ItemState::Merged));
+    assert_eq!(
+        readiness.merge_queue,
+        Some(MergeQueue::default()),
+        "merged: no longer queued"
+    );
+    let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        readiness.merge_queue,
+        Some(MergeQueue {
+            queued: true,
+            position: Some(2),
+            ..MergeQueue::default()
+        })
+    );
+}
+
+/// A GitLab merge request that can merge, in a project with merge
+/// trains.
+fn gitlab_train_script<'a>(
+    mr: &'a str,
+    state: &str,
+    rest: Vec<(Method, &'a str, bonsai_providers::Response)>,
+) -> Vec<(Method, &'a str, bonsai_providers::Response)> {
+    let approvals: &'static str =
+        "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/4/approvals";
+    let mut script = vec![
+        (
+            Method::Get,
+            mr,
+            json(
+                200,
+                &format!(
+                    r#"{{"iid":4,"state":"{state}","draft":false,"has_conflicts":false,"blocking_discussions_resolved":true,"detailed_merge_status":"mergeable","target_branch":"release/1.x","reviewers":[]}}"#
+                ),
+            ),
+        ),
+        (
+            Method::Get,
+            approvals,
+            json(200, r#"{"approved":true,"approved_by":[]}"#),
+        ),
+        (
+            Method::Get,
+            PROJECT,
+            json(
+                200,
+                r#"{"id":3,"merge_trains_enabled":true,"merge_pipelines_enabled":true}"#,
+            ),
+        ),
+    ];
+    script.extend(rest);
+    script
+}
+
+#[test]
+fn gitlab_reads_a_merge_train_as_a_merge_queue() {
+    let mr = "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/4";
+    let car = "https://gitlab.com/api/v4/projects/team%2Fengine/merge_trains/merge_requests/4";
+    let train = "https://gitlab.com/api/v4/projects/team%2Fengine/merge_trains/release%2F1.x?scope=active&sort=asc&per_page=100";
+    // Not on the train: GitLab answers 404, and it can be added.
+    let client = Recorded::new(gitlab_train_script(
+        mr,
+        "opened",
+        vec![(
+            Method::Get,
+            car,
+            json(404, r#"{"message":"404 Not Found"}"#),
+        )],
+    ));
+    let readiness = block_on(GitLab::new(&client).merge_readiness("t", "team/engine", 4))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        readiness.merge_queue,
+        Some(MergeQueue {
+            train: true,
+            ..MergeQueue::default()
+        })
+    );
+    assert_eq!(readiness.state, Some(ItemState::Open));
+    assert!(client.finished());
+    // On it, second of the cars on its branch's train, oldest first.
+    let client = Recorded::new(gitlab_train_script(
+        mr,
+        "opened",
+        vec![
+            (
+                Method::Get,
+                car,
+                json(
+                    200,
+                    r#"{"id":267,"merge_request":{"id":273,"iid":4,"project_id":3,"title":"Speed up","state":"opened"},"user":{"id":1,"username":"root"},"pipeline":{"id":237,"status":"running"},"created_at":"2022-10-31T19:06:05.725Z","updated_at":"2022-10-31T19:06:05.725Z","target_branch":"release/1.x","status":"fresh","merged_at":null,"duration":null}"#,
+                ),
+            ),
+            (
+                Method::Get,
+                train,
+                json(
+                    200,
+                    r#"[{"id":260,"merge_request":{"iid":2},"target_branch":"release/1.x","status":"idle"},{"id":267,"merge_request":{"iid":4},"target_branch":"release/1.x","status":"fresh"},{"id":270,"merge_request":{"iid":9},"target_branch":"release/1.x","status":"fresh"}]"#,
+                ),
+            ),
+        ],
+    ));
+    let readiness = block_on(GitLab::new(&client).merge_readiness("t", "team/engine", 4))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        readiness.merge_queue,
+        Some(MergeQueue {
+            queued: true,
+            position: Some(2),
+            train: true,
+            ..MergeQueue::default()
+        })
+    );
+    assert!(client.finished());
+    // The train merged it: its car is kept, as merged, and the merge
+    // request says so.
+    let client = Recorded::new(gitlab_train_script(
+        mr,
+        "merged",
+        vec![(
+            Method::Get,
+            car,
+            json(
+                200,
+                r#"{"id":267,"target_branch":"release/1.x","status":"merged","merged_at":"2022-10-31T19:16:05.725Z","duration":70}"#,
+            ),
+        )],
+    ));
+    let readiness = block_on(GitLab::new(&client).merge_readiness("t", "team/engine", 4))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        readiness.merge_queue,
+        Some(MergeQueue {
+            train: true,
+            ..MergeQueue::default()
+        })
+    );
+    assert_eq!(readiness.state, Some(ItemState::Merged));
+    assert!(client.finished());
+}
+
+#[test]
+fn gitlab_adds_a_merge_request_to_its_train_and_takes_it_off() {
+    let car = "https://gitlab.com/api/v4/projects/team%2Fengine/merge_trains/merge_requests/4";
+    let client = Recorded::new(vec![
+        (Method::Post, car, json(201, "[]")),
+        // Its pipeline is still running: refused now, so asked to board
+        // once it has passed.
+        (
+            Method::Post,
+            car,
+            json(
+                400,
+                r#"{"message":"400 Bad request - Failed to add merge request to train"}"#,
+            ),
+        ),
+        (Method::Post, car, json(202, "")),
+        // Refused both ways: why it couldn't board now is what's said.
+        (
+            Method::Post,
+            car,
+            json(400, r#"{"message":"The merge request is a draft"}"#),
+        ),
+        (
+            Method::Post,
+            car,
+            json(400, r#"{"message":"400 Bad request"}"#),
+        ),
+        (
+            Method::Post,
+            "https://gitlab.com/api/v4/projects/team%2Fengine/merge_requests/4/cancel_merge_when_pipeline_succeeds",
+            json(201, "{}"),
+        ),
+    ]);
+    let gitlab = GitLab::new(&client);
+    block_on(gitlab.enqueue_pull_request("t", "team/engine", 4, Some("abc1"))).unwrap();
+    block_on(gitlab.enqueue_pull_request("t", "team/engine", 4, Some("abc1"))).unwrap();
+    let refused = block_on(gitlab.enqueue_pull_request("t", "team/engine", 4, None)).unwrap_err();
+    assert_eq!(refused.to_string(), "The merge request is a draft");
+    block_on(gitlab.dequeue_pull_request("t", "team/engine", 4)).unwrap();
+    assert!(client.finished());
+    let bodies: Vec<serde_json::Value> = client
+        .requests()
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap_or_default())
+        .collect();
+    assert_eq!(bodies[0], serde_json::json!({"sha": "abc1"}));
+    assert_eq!(
+        bodies[2],
+        serde_json::json!({"sha": "abc1", "auto_merge": true, "when_pipeline_succeeds": true})
+    );
+    assert_eq!(bodies[3], serde_json::json!({}));
 }
