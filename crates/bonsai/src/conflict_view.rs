@@ -24,6 +24,50 @@ use crate::{
     workspace::title_bar::ghost_trigger,
 };
 
+/// An operation that may leave a line for its notice once it finishes,
+/// such as a submodule whose checkout was left as it was.
+#[derive(Clone)]
+pub struct NoteAfter {
+    pub operation: SharedString,
+    pub slot: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl NoteAfter {
+    #[must_use]
+    pub fn new(operation: &str) -> Self {
+        Self {
+            operation: operation.to_owned().into(),
+            slot: std::sync::Arc::default(),
+        }
+    }
+
+    /// Sets the line, when there is one.
+    fn set(&self, line: Option<String>) {
+        if let Some(line) = line
+            && let Ok(mut slot) = self.slot.lock()
+        {
+            *slot = Some(line);
+        }
+    }
+}
+
+impl std::fmt::Debug for NoteAfter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("NoteAfter").field(&self.operation).finish()
+    }
+}
+
+/// The same operation's slot.
+impl PartialEq for NoteAfter {
+    fn eq(&self, other: &Self) -> bool {
+        self.operation == other.operation && std::sync::Arc::ptr_eq(&self.slot, &other.slot)
+    }
+}
+
+impl Eq for NoteAfter {}
+
+impl gpui_kit::EventEmitter<NoteAfter> for ConflictView {}
+
 /// Unchanged lines shown on each side of a conflict before the rest fold.
 const CONTEXT: usize = 3;
 
@@ -34,6 +78,8 @@ pub enum Status {
     /// The file's regions; no conflicts means the markers are gone or the
     /// conflict isn't about the text.
     Ready(Vec<Segment>),
+    /// A submodule both sides moved to different commits.
+    Submodule(Box<bonsai_git::SubmoduleConflict>),
     Failed(SharedString),
 }
 
@@ -137,18 +183,32 @@ impl ConflictView {
         }
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn(async move {
+            if let Ok(Some(conflict)) = repository.submodule_conflict(&path) {
+                return (Err(conflict), false);
+            }
             let segments = repository.read_conflicts(&path);
             // Only a file with no markers left can hold one.
             let remembered = segments
                 .as_ref()
                 .is_ok_and(|segments| !segments.iter().any(|s| matches!(s, Segment::Conflict(_))))
                 && repository.is_remembered_resolution(&path).unwrap_or(false);
-            (segments, remembered)
+            (Ok(segments), remembered)
         });
         self.load = Some(cx.spawn(async move |this, cx| {
             let (result, remembered) = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.remembered = remembered;
+                let result = match result {
+                    Ok(result) => result,
+                    Err(conflict) => {
+                        this.status = Status::Submodule(Box::new(conflict));
+                        this.resolutions.clear();
+                        this.editing = None;
+                        this.rebuild_menus(cx);
+                        cx.notify();
+                        return;
+                    }
+                };
                 match result {
                     Ok(segments) => {
                         let count = segments
@@ -386,6 +446,54 @@ impl ConflictView {
         cx.notify();
     }
 
+    fn is_submodule(&self) -> bool {
+        matches!(self.status, Status::Submodule(_))
+    }
+
+    /// Settles the submodule in conflict on `commit`.
+    fn use_submodule_commit(&mut self, commit: bonsai_git::Oid, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let name = format!("Use {} for {}", short(&commit), path.display());
+        let note = NoteAfter::new(&name);
+        cx.emit(note.clone());
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| {
+                    // Recorded either way; a checkout left on the old commit
+                    // gets a line, since staging it would record that again.
+                    let checkout = repository.resolve_submodule(&path, &commit)?;
+                    note.set(checkout.note(&path, &commit));
+                    Ok(())
+                },
+                cx,
+            );
+        });
+    }
+
+    /// Settles the submodule in conflict by removing it, as one side did.
+    fn remove_submodule(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let name = format!("Remove the submodule {}", path.display());
+        let note = NoteAfter::new(&name);
+        cx.emit(note.clone());
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| {
+                    let folder = repository.remove_conflicted_submodule(&path)?;
+                    note.set(folder.note(&path));
+                    Ok(())
+                },
+                cx,
+            );
+        });
+    }
+
     pub fn take_side(&mut self, side: Side, cx: &mut Context<Self>) {
         let Some(path) = self.path.clone() else {
             return;
@@ -395,10 +503,16 @@ impl ConflictView {
             if side == Side::Ours { "our" } else { "their" },
             path.display()
         );
+        let note = NoteAfter::new(&name);
+        cx.emit(note.clone());
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
-                move |repository| repository.resolve_with(&[path], side),
+                move |repository| {
+                    let notes = repository.resolve_with_notes(&[path], side)?;
+                    note.set((!notes.is_empty()).then(|| notes.join(" ")));
+                    Ok(())
+                },
                 cx,
             );
         });
@@ -913,35 +1027,37 @@ impl Render for ConflictView {
                     .items_center()
                     .gap(px(6.))
                     .flex_shrink_0()
-                    .child(
-                        Button::new("conflict.review")
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::Sm)
-                            .child(
-                                lucide(LucideIcon::FileDiff)
-                                    .size(px(13.))
-                                    .text_color(c.foreground),
-                            )
-                            .label("Review Resolution")
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(
-                                    Box::new(crate::commands::ReviewResolution),
-                                    cx,
-                                );
-                            }),
-                    )
-                    .child(
-                        Button::new("conflict.merge-tool")
-                            .variant(ButtonVariant::Outline)
-                            .size(ButtonSize::Sm)
-                            .child(
-                                lucide(LucideIcon::SquareArrowUpRightExit)
-                                    .size(px(13.))
-                                    .text_color(c.foreground),
-                            )
-                            .label("Open in Merge Tool")
-                            .on_click(cx.listener(|this, _, _, cx| this.open_merge_tool(cx))),
-                    ),
+                    .when(!self.is_submodule(), |this| {
+                        this.child(
+                            Button::new("conflict.review")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .child(
+                                    lucide(LucideIcon::FileDiff)
+                                        .size(px(13.))
+                                        .text_color(c.foreground),
+                                )
+                                .label("Review Resolution")
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(crate::commands::ReviewResolution),
+                                        cx,
+                                    );
+                                }),
+                        )
+                        .child(
+                            Button::new("conflict.merge-tool")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .child(
+                                    lucide(LucideIcon::SquareArrowUpRightExit)
+                                        .size(px(13.))
+                                        .text_color(c.foreground),
+                                )
+                                .label("Open in Merge Tool")
+                                .on_click(cx.listener(|this, _, _, cx| this.open_merge_tool(cx))),
+                        )
+                    }),
             );
         let body = match &self.status {
             Status::Idle | Status::Loading => div()
@@ -951,6 +1067,7 @@ impl Render for ConflictView {
                 .child("Reading the conflicts…")
                 .into_any_element(),
             Status::Failed(error) => self.render_whole_file(Some(error.clone()), &theme, cx),
+            Status::Submodule(conflict) => self.render_submodule(conflict, &theme, cx),
             Status::Ready(_) if conflicts == 0 => self.render_whole_file(None, &theme, cx),
             Status::Ready(segments) => {
                 let mut list = div()
@@ -1203,6 +1320,216 @@ impl ConflictView {
                         )
                     }),
             )
+            .into_any_element()
+    }
+}
+
+/// A commit's first seven characters, as Git abbreviates them.
+fn short(oid: &bonsai_git::Oid) -> &str {
+    oid.as_str().get(..7).unwrap_or(oid.as_str())
+}
+
+impl ConflictView {
+    /// For a submodule both sides moved: each side's commit and the
+    /// submodule's commits that have both, each to settle on.
+    fn render_submodule(
+        &self,
+        conflict: &bonsai_git::SubmoduleConflict,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let c = &theme.colors;
+        let operation = self.operation(cx);
+        let ours = side_name(Side::Ours, operation);
+        let theirs = side_name(Side::Theirs, operation);
+        let detail = match (&conflict.ours, &conflict.theirs) {
+            (Some(_), Some(_)) if conflict.base.is_none() => format!(
+                "{ours} and {theirs} each added this submodule at a different commit. Choose the commit to keep; Bonsai checks it out in the submodule too, unless the submodule has changes of its own."
+            ),
+            (Some(_), Some(_)) => format!(
+                "{ours} and {theirs} each moved this submodule to another commit. Choose the commit to keep; Bonsai checks it out in the submodule too, unless the submodule has changes of its own."
+            ),
+            (None, _) => format!(
+                "{ours} deleted this submodule; {theirs} moved it. Use This keeps it at that commit; Remove Submodule removes it, and its folder unless it has files or history of its own."
+            ),
+            (_, None) => format!(
+                "{theirs} deleted this submodule; {ours} moved it. Use This keeps it at that commit; Remove Submodule removes it, and its folder unless it has files or history of its own."
+            ),
+        };
+        let missing = [(ours, &conflict.ours), (theirs, &conflict.theirs)]
+            .into_iter()
+            .find(|(_, commit)| commit.as_ref().is_some_and(|c| !c.present))
+            .map(|(side, _)| side);
+        let note = match (&conflict.ours, &conflict.theirs) {
+            (Some(_), Some(_)) if conflict.cloned && missing.is_some() => Some(format!(
+                "The submodule doesn't have the commit {} uses yet. Fetch in the submodule, then come back to find a commit that has both.",
+                missing.unwrap_or_default()
+            )),
+            (Some(_), Some(_)) if conflict.containing.is_empty() && conflict.cloned => Some(
+                "No commit in the submodule has both yet. Merge them in the submodule, then come back and use its commit."
+                    .to_owned(),
+            ),
+            (Some(_), Some(_)) if !conflict.cloned => Some(
+                "The submodule isn't cloned here, so Bonsai can't look for a commit that has both."
+                    .to_owned(),
+            ),
+            _ => None,
+        };
+        // One side's commit can already have the other's: one row says so.
+        let side_of = |oid: &bonsai_git::Oid| {
+            [(ours, &conflict.ours), (theirs, &conflict.theirs)]
+                .into_iter()
+                .find(|(_, commit)| commit.as_ref().is_some_and(|c| &c.oid == oid))
+                .map(|(side, _)| side)
+        };
+        let mut rows: Vec<(String, &bonsai_git::PinnedCommit, bool)> = Vec::new();
+        for commit in &conflict.containing {
+            let label = match side_of(&commit.oid) {
+                Some(side) => format!("{side}, has both"),
+                None => "Has both".to_owned(),
+            };
+            rows.push((label, commit, true));
+        }
+        for commit in [&conflict.ours, &conflict.theirs].into_iter().flatten() {
+            if !conflict.containing.iter().any(|c| c.oid == commit.oid) {
+                let side = side_of(&commit.oid).unwrap_or_default();
+                rows.push((side.to_owned(), commit, false));
+            }
+        }
+        if let Some(commit) = &conflict.checked_out {
+            rows.push(("Checked out in the submodule".to_owned(), commit, false));
+        }
+        let mono = theme.fonts.mono.clone();
+        let mut list = div()
+            .w_full()
+            .max_w(px(480.))
+            .flex()
+            .flex_col()
+            .border_1()
+            .border_color(c.border)
+            .rounded(px(8.));
+        for (index, (label, commit, recommended)) in rows.into_iter().enumerate() {
+            let oid = commit.oid.clone();
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .when(index > 0, |this| this.border_t_1().border_color(c.border))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if recommended {
+                                        c.primary
+                                    } else {
+                                        c.muted_foreground
+                                    })
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .text_sm()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(mono.clone())
+                                            .text_color(c.muted_foreground)
+                                            .child(short(&commit.oid).to_owned()),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .when(commit.summary.is_none(), |this| {
+                                                this.text_color(c.muted_foreground)
+                                            })
+                                            .child(match &commit.summary {
+                                                Some(summary) => summary.clone(),
+                                                None if !conflict.cloned => {
+                                                    "Submodule isn't cloned".to_owned()
+                                                }
+                                                None if !commit.present => {
+                                                    "Not fetched into the submodule yet".to_owned()
+                                                }
+                                                None => "No message".to_owned(),
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Button::new(("conflict.submodule.use", index))
+                            .variant(if recommended {
+                                ButtonVariant::Default
+                            } else {
+                                ButtonVariant::Outline
+                            })
+                            .size(ButtonSize::Sm)
+                            .label("Use This")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.use_submodule_commit(oid.clone(), cx);
+                            })),
+                    ),
+            );
+        }
+        let deleted = conflict.ours.is_none() || conflict.theirs.is_none();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .p(px(24.))
+            .child(
+                lucide(LucideIcon::GitMerge)
+                    .size(px(24.))
+                    .text_color(c.muted_foreground),
+            )
+            .child(
+                div()
+                    .max_w(px(420.))
+                    .text_center()
+                    .text_sm()
+                    .text_color(c.muted_foreground)
+                    .child(detail),
+            )
+            .child(list)
+            .when_some(note, |this, note| {
+                this.child(
+                    div()
+                        .max_w(px(420.))
+                        .text_center()
+                        .text_xs()
+                        .text_color(c.muted_foreground)
+                        .child(note),
+                )
+            })
+            .when(deleted, |this| {
+                this.child(
+                    Button::new("conflict.submodule.delete")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm)
+                        .label("Remove Submodule")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_submodule(cx);
+                        })),
+                )
+            })
             .into_any_element()
     }
 }

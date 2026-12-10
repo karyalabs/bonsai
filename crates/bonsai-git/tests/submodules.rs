@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use bonsai_git::{Git, Oid, Repository, SubmoduleState};
+use bonsai_git::{Git, Oid, Repository, SubmoduleCheckout, SubmoduleState};
 
 /// Git that may clone submodules from a local folder, which Git refuses by
 /// default since 2.38.
@@ -244,5 +244,187 @@ fn edits_a_submodule_named_apart_from_its_path() {
         .lines()
         .count(),
         2
+    );
+}
+
+#[test]
+fn settles_a_submodule_both_sides_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library");
+    repo(&library);
+    let commit = |file: &str, message: &str| {
+        std::fs::write(library.join(file), "x\n").unwrap();
+        run(&library, &["add", "."]);
+        run(&library, &["commit", "-qm", message]);
+        run(&library, &["rev-parse", "HEAD"])
+    };
+    let start = commit("lib.txt", "Start");
+    run(&library, &["switch", "-qc", "fast"]);
+    let fast = commit("fast.txt", "Faster parsing");
+    run(&library, &["switch", "-qc", "safe", &start]);
+    let safe = commit("safe.txt", "Safer defaults");
+    run(
+        &library,
+        &["merge", "-q", "--no-edit", "fast", "-m", "Merge fast"],
+    );
+    let both = run(&library, &["rev-parse", "HEAD"]);
+    // A later merge has both too, but isn't the earliest.
+    commit("later.txt", "Later");
+
+    let app = dir.path().join("app");
+    let repository = repo(&app);
+    std::fs::write(app.join("app.txt"), "app\n").unwrap();
+    run(&app, &["add", "."]);
+    run(&app, &["commit", "-qm", "App"]);
+    let url = library.to_string_lossy().into_owned();
+    repository
+        .add_submodule(&url, Path::new("vendor/lib"))
+        .unwrap();
+    let sub = app.join("vendor/lib");
+    let pin = |oid: &str, message: &str| {
+        run(&sub, &["checkout", "-q", "--detach", oid]);
+        run(&app, &["add", "vendor/lib"]);
+        run(&app, &["commit", "-qm", message]);
+    };
+    pin(&start, "Add the library");
+    run(&app, &["switch", "-qc", "parser"]);
+    pin(&fast, "Use the faster parser");
+    run(&app, &["switch", "-q", "main"]);
+    pin(&safe, "Use safer defaults");
+    let merge = git()
+        .run_unchecked(&git().command(["merge", "-q", "parser"]).cwd(&app))
+        .unwrap();
+    assert!(!merge.status.success());
+
+    assert_eq!(
+        repository.submodule_conflict(Path::new("app.txt")).unwrap(),
+        None
+    );
+    let conflict = repository
+        .submodule_conflict(Path::new("vendor/lib"))
+        .unwrap()
+        .unwrap();
+    assert!(conflict.cloned);
+    assert_eq!(conflict.base, Some(Oid::new(&start)));
+    let ours = conflict.ours.unwrap();
+    assert_eq!(ours.oid, Oid::new(&safe));
+    assert_eq!(ours.summary.as_deref(), Some("Safer defaults"));
+    assert_eq!(conflict.theirs.unwrap().oid, Oid::new(&fast));
+    let containing: Vec<Oid> = conflict.containing.iter().map(|c| c.oid.clone()).collect();
+    assert_eq!(containing, [Oid::new(&both)]);
+    assert_eq!(conflict.checked_out, None);
+
+    // Taking theirs records their commit, not the one checked out.
+    repository
+        .resolve_with(&[PathBuf::from("vendor/lib")], bonsai_git::Side::Theirs)
+        .unwrap();
+    assert_eq!(run(&app, &["rev-parse", ":vendor/lib"]), fast);
+    assert_eq!(run(&sub, &["rev-parse", "HEAD"]), fast);
+
+    // Settling on the commit with both instead checks it out too.
+    assert_eq!(
+        repository
+            .submodule_conflict(Path::new("vendor/lib"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        repository
+            .resolve_submodule(Path::new("vendor/lib"), &Oid::new(&both))
+            .unwrap(),
+        SubmoduleCheckout::Moved
+    );
+    assert_eq!(run(&app, &["rev-parse", ":vendor/lib"]), both);
+    assert_eq!(run(&sub, &["rev-parse", "HEAD"]), both);
+
+    // A submodule with its own changes keeps its checkout.
+    std::fs::write(sub.join("lib.txt"), "mine\n").unwrap();
+    assert_eq!(
+        repository
+            .resolve_submodule(Path::new("vendor/lib"), &Oid::new(&safe))
+            .unwrap(),
+        SubmoduleCheckout::HasChanges
+    );
+    assert_eq!(run(&app, &["rev-parse", ":vendor/lib"]), safe);
+    assert_eq!(run(&sub, &["rev-parse", "HEAD"]), both);
+}
+
+#[test]
+fn removes_a_submodule_one_side_deleted_without_losing_its_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library");
+    repo(&library);
+    let commit = |file: &str| {
+        std::fs::write(library.join(file), "x\n").unwrap();
+        run(&library, &["add", "."]);
+        run(&library, &["commit", "-qm", file]);
+        run(&library, &["rev-parse", "HEAD"])
+    };
+    let start = commit("lib.txt");
+    let newer = commit("more.txt");
+
+    let app = dir.path().join("app");
+    let repository = repo(&app);
+    std::fs::write(app.join("app.txt"), "app\n").unwrap();
+    run(&app, &["add", "."]);
+    run(&app, &["commit", "-qm", "App"]);
+    let url = library.to_string_lossy().into_owned();
+    repository
+        .add_submodule(&url, Path::new("vendor/lib"))
+        .unwrap();
+    let sub = app.join("vendor/lib");
+    run(&sub, &["checkout", "-q", "--detach", &start]);
+    run(&app, &["add", "vendor/lib"]);
+    run(&app, &["commit", "-qm", "Add the library"]);
+    run(&app, &["switch", "-qc", "drop"]);
+    run(&app, &["rm", "-q", "--cached", "vendor/lib"]);
+    run(&app, &["commit", "-qm", "Drop the library"]);
+    run(&app, &["switch", "-q", "main"]);
+    run(&sub, &["checkout", "-q", "--detach", &newer]);
+    run(&app, &["add", "vendor/lib"]);
+    run(&app, &["commit", "-qm", "Newer library"]);
+    let merge = git()
+        .run_unchecked(&git().command(["merge", "-q", "drop"]).cwd(&app))
+        .unwrap();
+    assert!(!merge.status.success());
+
+    let conflict = repository
+        .submodule_conflict(Path::new("vendor/lib"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(conflict.ours.unwrap().oid, Oid::new(&newer));
+    assert_eq!(conflict.theirs, None);
+    assert_eq!(conflict.containing, []);
+
+    // Their side deleted it; its folder has work of its own, so it stays.
+    std::fs::write(sub.join("notes.txt"), "mine\n").unwrap();
+    repository
+        .resolve_with(&[PathBuf::from("vendor/lib")], bonsai_git::Side::Theirs)
+        .unwrap();
+    assert_eq!(run(&app, &["ls-files", "--stage", "--", "vendor/lib"]), "");
+    assert!(sub.join("notes.txt").exists());
+
+    // Clean and absorbed, the folder goes; its history stays in the
+    // repository's own Git folder.
+    std::fs::remove_file(sub.join("notes.txt")).unwrap();
+    assert_eq!(
+        repository
+            .remove_conflicted_submodule(Path::new("vendor/lib"))
+            .unwrap(),
+        bonsai_git::SubmoduleFolder::Removed
+    );
+    assert!(!sub.exists());
+
+    // Recording a commit for a submodule that isn't cloned here says so.
+    let other = Oid::new("1".repeat(40));
+    let checkout = repository
+        .resolve_submodule(Path::new("vendor/lib"), &other)
+        .unwrap();
+    assert_eq!(checkout, SubmoduleCheckout::NotCloned);
+    assert!(
+        checkout
+            .note(Path::new("vendor/lib"), &other)
+            .unwrap()
+            .contains("isn't cloned here")
     );
 }

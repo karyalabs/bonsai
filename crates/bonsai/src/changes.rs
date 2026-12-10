@@ -352,6 +352,8 @@ pub enum ChangesEvent {
     SearchHistory(String),
     /// Steps… was chosen on a paused rebase: change what it does next.
     EditRemainingSteps(Entity<RepositoryModel>),
+    /// The operation by this name may leave a line to add to its notice.
+    NoteAfter(crate::conflict_view::NoteAfter),
 }
 
 impl ChangeRow {
@@ -1250,10 +1252,21 @@ impl ChangesView {
             },
             &paths,
         );
+        let note = crate::conflict_view::NoteAfter::new(&name);
+        let slot = note.slot.clone();
+        cx.emit(ChangesEvent::NoteAfter(note));
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
-                move |repository| repository.resolve_with(&paths, side),
+                move |repository| {
+                    let notes = repository.resolve_with_notes(&paths, side)?;
+                    if !notes.is_empty()
+                        && let Ok(mut line) = slot.lock()
+                    {
+                        *line = Some(notes.join(" "));
+                    }
+                    Ok(())
+                },
                 cx,
             );
         });
