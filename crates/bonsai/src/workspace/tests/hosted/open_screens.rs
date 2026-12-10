@@ -9,7 +9,7 @@ use crate::{commands, inbox_view::InboxView};
 const REMOTE: &str = "https://github.com/ada/engine.git";
 const API: &str = "https://api.github.com/repos/ada/engine";
 
-fn run(id: u64, status: &str, conclusion: &str) -> String {
+pub(super) fn run(id: u64, status: &str, conclusion: &str) -> String {
     format!(
         r#"{{"id":{id},"name":"CI","display_title":"Run {id}","head_branch":"main","head_sha":"abc{id}","event":"push","status":"{status}","conclusion":{conclusion},"created_at":"2026-12-01T09:00:00Z","html_url":"https://github.com/ada/engine/actions/runs/{id}","actor":{{"login":"grace"}}}}"#
     )

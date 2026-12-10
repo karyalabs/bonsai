@@ -13,7 +13,11 @@ use gpui_kit::{
     Styled as _, div, prelude::FluentBuilder as _, px,
 };
 
-use super::{Availability, Checks, HostedView, Item, checks::RERUN_SETTLE};
+use super::{
+    Availability, Checks, HostedView, Item,
+    checks::{CHECKS_POLL, RERUN_SETTLE},
+    watch::{Watch, epoch_now},
+};
 use crate::{
     remote_browser::repository_key,
     ui::{
@@ -92,16 +96,27 @@ impl HostedView {
             self.readiness.insert(number, Readiness::Loaded(None));
             return;
         };
+        self.readiness_asked = Some((number, cx.background_executor().now()));
         let gitea = target.connected.account.kind == ProviderKind::Gitea;
         self.tasks.push(cx.spawn(async move |this, cx| {
             // A host that can't say leaves the merge box as it was.
-            let mut result = provider
+            let (mut result, error) = match provider
                 .merge_readiness(&api, &target.full_name, number)
                 .await
-                .ok()
-                .flatten();
+            {
+                Ok(result) => (result, None),
+                Err(error) => (None, Some(error)),
+            };
             let checking = this
                 .update(cx, |this, cx| {
+                    match &error {
+                        Some(error) => this.readiness_failed(number, error, cx),
+                        None => {
+                            if this.readiness_retried == Some(number) {
+                                this.readiness_retried = None;
+                            }
+                        }
+                    }
                     if let Some(readiness) = &mut result
                         && gitea
                     {
@@ -135,6 +150,45 @@ impl HostedView {
                     }
                 });
             }
+        }));
+    }
+
+    /// Asking about pull request `number`'s merge failed with `error`.
+    /// When asking again may work (the network's trouble, the host's, or a
+    /// rate limit) it doesn't count as asked, so the next read of its
+    /// checks asks again; when none will be read (they're all done, or
+    /// it isn't watched), it's asked once more by itself, after the wait
+    /// a failed read of the checks would have.
+    fn readiness_failed(
+        &mut self,
+        number: u64,
+        error: &bonsai_providers::Error,
+        cx: &mut Context<Self>,
+    ) {
+        let now = cx.background_executor().now();
+        let mut watch = Watch::default();
+        if !watch.failed(error, CHECKS_POLL, epoch_now(), now) {
+            return;
+        }
+        if self
+            .readiness_asked
+            .is_some_and(|(asked, _)| asked == number)
+        {
+            self.readiness_asked = None;
+        }
+        let polled = self.checks_watched == Some(number) && self.checks_running(number);
+        if polled || self.readiness_retried == Some(number) {
+            return;
+        }
+        self.readiness_retried = Some(number);
+        let wait = watch.wait(CHECKS_POLL);
+        self.readiness_refresh = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected == Some(number) && this.readiness.contains_key(&number) {
+                    this.fetch_readiness(number, cx);
+                }
+            });
         }));
     }
 

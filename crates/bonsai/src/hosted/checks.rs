@@ -12,7 +12,14 @@ use crate::ui::theme::UiTheme;
 use super::{HostedView, fresh, watch::epoch_now};
 
 /// How often running checks are read again.
-const CHECKS_POLL: Duration = Duration::from_secs(20);
+pub(super) const CHECKS_POLL: Duration = Duration::from_secs(20);
+
+/// How often a pull request's merge is asked about while its checks run
+/// and none of them has changed: a review or a moved base can change it
+/// too. On GitHub each ask is a GraphQL query, which is never answered
+/// "not modified" and costs a point of the hour's 5,000, so it isn't
+/// asked with every read of the checks.
+pub(super) const READINESS_EVERY: Duration = Duration::from_mins(5);
 
 /// How long after starting checks again they are read, so the host has
 /// queued them by then.
@@ -141,7 +148,7 @@ impl HostedView {
 
     /// Whether some of the checks shown for pull request `number` are
     /// still running.
-    fn checks_running(&self, number: u64) -> bool {
+    pub(super) fn checks_running(&self, number: u64) -> bool {
         matches!(self.checks.get(&number), Some(Checks::Loaded(checks))
             if checks.iter().any(|c| c.state == CheckState::Pending))
     }
@@ -182,6 +189,12 @@ impl HostedView {
                             )
                     }
                 };
+                // Checks that came out otherwise than they were shown may
+                // have changed what the host says about the merge.
+                let changed = matches!(
+                    (&result, this.checks.get(&number)),
+                    (Ok(now), Some(Checks::Loaded(were))) if now != were
+                );
                 // Checks already shown stay when reading them again fails,
                 // and say they weren't updated.
                 let shown = matches!(this.checks.get(&number), Some(Checks::Loaded(_)));
@@ -205,6 +218,20 @@ impl HostedView {
                 if !watched {
                     cx.notify();
                     return;
+                }
+                // The merge is asked about with the checks only when they
+                // changed, or it hasn't been for a while.
+                if this.shown
+                    && this.selected == Some(number)
+                    && this.readiness.contains_key(&number)
+                    && (changed
+                        || this.readiness_asked.is_none_or(|(asked, at)| {
+                            asked != number
+                                || cx.background_executor().now().saturating_duration_since(at)
+                                    >= READINESS_EVERY
+                        }))
+                {
+                    this.fetch_readiness(number, cx);
                 }
                 if again
                     && this.shown
@@ -235,9 +262,6 @@ impl HostedView {
                     return;
                 }
                 this.fetch_checks(number, sha, cx);
-                if this.readiness.contains_key(&number) {
-                    this.fetch_readiness(number, cx);
-                }
             });
         }));
     }
@@ -255,6 +279,8 @@ impl HostedView {
         } else {
             self.checks_poll = None;
             self.checks_watched = None;
+            // A list that couldn't be read is read as it shows again.
+            self.list_retry = None;
         }
     }
 
@@ -263,6 +289,11 @@ impl HostedView {
     pub fn set_in_front(&mut self, in_front: bool, cx: &mut Context<Self>) {
         if self.checks_watch.set_in_front(in_front) {
             cx.notify();
+        }
+        // A list that couldn't be read while long behind is read as the
+        // window comes back.
+        if self.list_watch.set_in_front(in_front) && self.shown && !self.loading {
+            self.read_unread_list(cx);
         }
     }
 

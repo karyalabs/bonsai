@@ -454,12 +454,32 @@ impl Workspace {
                         if let Some((runs, _)) = &tab.runs {
                             runs.update(cx, |runs, cx| runs.set_in_front(active, cx));
                         }
+                        tab.diff
+                            .update(cx, |diff, cx| diff.set_in_front(active, cx));
+                        if let Some((releases, _)) = &tab.releases {
+                            releases.update(cx, |view, cx| view.set_in_front(active, cx));
+                        }
                         for (view, _) in [&tab.pulls, &tab.issues].into_iter().flatten() {
                             view.update(cx, |view, cx| view.set_in_front(active, cx));
                         }
                     }
                     if active && let Some(view) = this.hosted_view() {
                         view.update(cx, HostedView::window_activated);
+                    }
+                    // CI Runs and Releases too: a run that started or a
+                    // release published meanwhile shows without choosing
+                    // the section again.
+                    if active && let Some((_, section)) = this.hosted_showing(cx) {
+                        if section == Section::Runs
+                            && let Some(runs) = this.runs_view()
+                        {
+                            runs.update(cx, RunsView::window_activated);
+                        }
+                        if section == Section::Releases
+                            && let Some(releases) = this.releases_view()
+                        {
+                            releases.update(cx, ReleasesView::window_activated);
+                        }
                     }
                 },
             ),
@@ -611,6 +631,7 @@ impl Workspace {
                 cx.notify();
             });
             let hosted_env = self.hosted_env();
+            let in_front = self.in_front;
             let changes = cx.new(|cx| {
                 let mut changes = ChangesView::new(model.clone(), cx);
                 changes.set_hosted_env(hosted_env.clone(), cx);
@@ -625,6 +646,9 @@ impl Workspace {
                 let mut diff = DiffPane::new(model.clone(), cx);
                 diff.set_hosted_env(hosted_env.clone());
                 diff.set_commit_pulls(commit_pulls.clone(), cx);
+                // Built behind other windows: its checks stop being read
+                // in a while, as an older tab's do.
+                diff.set_in_front(in_front, cx);
                 diff
             });
             let branch_pull = cx.new(|cx| {
@@ -3743,7 +3767,7 @@ impl Workspace {
         if section == Section::Releases
             && let Some(releases) = self.ensure_releases(cx)
         {
-            releases.update(cx, ReleasesView::load);
+            releases.update(cx, ReleasesView::activate);
         }
         if section == Section::Inbox
             && let Some(inbox) = self.inbox_view()
@@ -3767,6 +3791,11 @@ impl Workspace {
                 && !in_front(Section::Runs)
             {
                 runs.update(cx, |runs, _| runs.deactivate());
+            }
+            if let Some((releases, _)) = &tab.releases
+                && !in_front(Section::Releases)
+            {
+                releases.update(cx, |releases, _| releases.deactivate());
             }
             if let Some((view, _)) = &tab.pulls {
                 view.update(cx, |view, cx| {
@@ -3960,7 +3989,13 @@ impl Workspace {
         }
         let model = tab.model.clone();
         let env = self.hosted_env();
-        let releases = cx.new(|_| ReleasesView::new(model, env));
+        let in_front = self.in_front;
+        let releases = cx.new(|cx| {
+            let mut releases = ReleasesView::new(model, env);
+            // Built behind other windows: as CI Runs is.
+            releases.set_in_front(in_front, cx);
+            releases
+        });
         let events = cx.subscribe(&releases, |this, _, event: &ReleasesEvent, cx| {
             match event {
                 ReleasesEvent::Edit(release) => {

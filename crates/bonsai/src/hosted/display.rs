@@ -4,8 +4,10 @@
 use std::time::{Duration, SystemTime};
 
 use bonsai_providers::{ItemState, Label};
-use gpui_icons::LucideIcon;
-use gpui_kit::{App, IntoElement, ParentElement as _, Styled, div, px, rgb};
+use gpui_icons::{LucideIcon, lucide};
+use gpui_kit::{
+    App, InteractiveElement as _, IntoElement, ParentElement as _, Styled, div, px, rgb,
+};
 
 use crate::{activity_panel::ago, ui::theme::UiTheme};
 
@@ -175,6 +177,35 @@ pub(super) fn branch_chip(name: String, cx: &App) -> impl IntoElement {
         .bg(c.muted)
         .text_color(c.foreground)
         .child(name)
+}
+
+/// The line over a list that couldn't be read again, saying so and why:
+/// what's below it is as it was last read.
+pub(crate) fn not_updated(
+    id: &'static str,
+    why: &str,
+    cx: &App,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let c = &UiTheme::read(cx).colors;
+    div()
+        .id(id)
+        .flex()
+        .items_start()
+        .gap(px(6.))
+        .px(px(12.))
+        .py(px(6.))
+        .border_b_1()
+        .border_color(c.border)
+        .text_xs()
+        .text_color(c.muted_foreground)
+        .child(
+            div().pt(px(1.)).child(
+                lucide(LucideIcon::TriangleExclamationPoint)
+                    .size(px(12.))
+                    .text_color(c.warning),
+            ),
+        )
+        .child(div().min_w_0().child(format!("Not updated. {why}")))
 }
 
 #[cfg(test)]

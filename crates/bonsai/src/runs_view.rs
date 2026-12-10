@@ -39,7 +39,7 @@ use crate::{
     hosted::{
         HostedEnv, check_color, check_icon, parse_time, read_session,
         rows::{Row, Rows},
-        watch::{Watch, epoch_now},
+        watch::{REFRESH_AFTER, Watch, epoch_now},
     },
     job_log::JobLog,
     log_viewer::LogViewer,
@@ -161,6 +161,8 @@ pub struct RunsView {
     poll: Option<Task<()>>,
     /// When the runs are read again while one is going.
     watch: Watch,
+    /// When the runs were last read, or failed to be.
+    read_at: Option<std::time::Instant>,
     /// Why the runs shown couldn't be read again, when they couldn't.
     stale: Option<SharedString>,
     /// Why the selected run's jobs, artifacts or approvals shown couldn't
@@ -273,6 +275,7 @@ impl RunsView {
             action_task: None,
             poll: None,
             watch: Watch::default(),
+            read_at: None,
             stale: None,
             detail_stale: DetailStale::default(),
             log: None,
@@ -324,6 +327,26 @@ impl RunsView {
         if self.watch.set_in_front(in_front) && self.active {
             self.load(cx);
         }
+    }
+
+    /// Back at the window: reads the runs again once the last read is a
+    /// minute old, as Pull Requests does. While a run is going they're
+    /// read every 20 seconds anyway; this is for the run that started
+    /// meanwhile, which showed only once the section was chosen again.
+    pub fn window_activated(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if !self.active
+            || self.task.is_some()
+            // Never read: there's no account, or the host has no runs.
+            || self
+                .read_at
+                .is_none_or(|at| now.saturating_duration_since(at) < REFRESH_AFTER)
+            // A read that failed said to wait.
+            || self.watch.held(now).is_some()
+        {
+            return;
+        }
+        self.load(cx);
     }
 
     /// Why the runs shown, or the selected run's jobs, artifacts or
@@ -474,6 +497,7 @@ impl RunsView {
             let result = provider.ci_runs(&api, &full_name, branch.as_deref()).await;
             let _ = this.update(cx, |this, cx| {
                 this.task = None;
+                this.read_at = Some(cx.background_executor().now());
                 match result {
                     Ok(runs) => {
                         this.watch.succeeded();
@@ -486,21 +510,30 @@ impl RunsView {
                         this.load_jobs(cx);
                         this.schedule_poll(cx);
                     }
-                    // The runs shown stay when reading them again fails,
-                    // and are read again later while one is going: a
-                    // moment offline mustn't end the watch.
-                    Err(error) if this.status == Status::Ready && !this.runs.is_empty() => {
-                        this.stale = Some(error.to_string().into());
+                    // A read that failed is tried again later, whether
+                    // or not a run is going, where that can help: a
+                    // moment offline mustn't end the watch, nor leave
+                    // the failure up until the section is chosen again.
+                    Err(error) => {
+                        let why: SharedString = error.to_string().into();
+                        // The runs shown stay, and say they weren't
+                        // updated.
+                        if this.status == Status::Ready && !this.runs.is_empty() {
+                            this.stale = Some(why);
+                        } else {
+                            this.status = Status::Failed(why);
+                        }
                         if this.watch.failed(
                             &error,
                             POLL,
                             epoch_now(),
                             cx.background_executor().now(),
-                        ) {
-                            this.schedule_poll(cx);
+                        ) && this.active
+                        {
+                            let wait = this.watch.wait(POLL);
+                            this.poll_in(wait, cx);
                         }
                     }
-                    Err(error) => this.status = Status::Failed(error.to_string().into()),
                 }
                 cx.notify();
             });
@@ -2501,29 +2534,7 @@ impl Render for RunsView {
                 self.stale()
                     .map(SharedString::new)
                     .filter(|_| self.status == Status::Ready && !self.runs.is_empty()),
-                |this, why| {
-                    this.child(
-                        div()
-                            .id("runs.stale")
-                            .flex()
-                            .items_start()
-                            .gap(px(6.))
-                            .px(px(12.))
-                            .py(px(6.))
-                            .border_b_1()
-                            .border_color(c.border)
-                            .text_xs()
-                            .text_color(c.muted_foreground)
-                            .child(
-                                div().pt(px(1.)).child(
-                                    lucide(LucideIcon::TriangleExclamationPoint)
-                                        .size(px(12.))
-                                        .text_color(c.warning),
-                                ),
-                            )
-                            .child(div().min_w_0().child(format!("Not updated. {why}"))),
-                    )
-                },
+                |this, why| this.child(crate::hosted::not_updated("runs.stale", &why, cx)),
             )
             .child(div().flex_1().min_h_0().child(body))
             .child(self.render_inputs(window, cx))

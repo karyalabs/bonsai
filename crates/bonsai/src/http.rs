@@ -10,7 +10,8 @@ use std::{
 };
 
 use bonsai_providers::{
-    BoxFuture, ConditionalClient, FileBody, HttpClient, Method, Request, Response, form_file_name,
+    BoxFuture, ConditionalClient, FileBody, HttpClient, Method, RateGate, Request, Response,
+    form_file_name,
 };
 use futures::channel::oneshot;
 
@@ -629,7 +630,9 @@ impl HttpClient for Replay {
 
 /// The client the app uses: the system's curl, asking again about GETs it
 /// has answers for conditionally (one cache for the whole app, so every
-/// view's reads share it), or a replay in debug builds.
+/// view's reads share it) and holding back what a host that limits
+/// requests said to wait for (one gate, so a limit one screen ran into
+/// holds the others' reads back too), or a replay in debug builds.
 #[must_use]
 pub fn default_client() -> std::sync::Arc<dyn HttpClient> {
     static SHARED: std::sync::OnceLock<std::sync::Arc<dyn HttpClient>> = std::sync::OnceLock::new();
@@ -639,7 +642,7 @@ pub fn default_client() -> std::sync::Arc<dyn HttpClient> {
             if let Some(replay) = Replay::from_env() {
                 return std::sync::Arc::new(replay);
             }
-            std::sync::Arc::new(ConditionalClient::new(CurlClient::default()))
+            std::sync::Arc::new(RateGate::new(ConditionalClient::new(CurlClient::default())))
         })
         .clone()
 }

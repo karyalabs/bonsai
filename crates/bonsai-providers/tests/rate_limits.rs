@@ -6,8 +6,8 @@ mod recorded;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bonsai_providers::{
-    AzureDevOps, Bitbucket, BoxFuture, Error, GitHub, GitLab, Gitea, HttpClient, Provider, Request,
-    Response,
+    AzureDevOps, Bitbucket, BoxFuture, Error, GitHub, GitLab, Gitea, HttpClient, Provider,
+    RateGate, Request, Response,
 };
 use futures::executor::block_on;
 use recorded::{json, with_header};
@@ -98,6 +98,103 @@ fn every_other_host_reads_retry_after() {
     let silent = Always(limited(429));
     assert_eq!(wait(&Gitea::new(&silent, "codeberg.org")), None);
     assert_eq!(wait(&Bitbucket::new(&silent)), None);
+}
+
+/// Answers the first request with a response, and 200s after; counts
+/// what it's sent.
+struct Once {
+    first: std::sync::Mutex<Option<Response>>,
+    sent: std::sync::atomic::AtomicUsize,
+}
+
+impl Once {
+    fn new(first: Response) -> Self {
+        Self {
+            first: std::sync::Mutex::new(Some(first)),
+            sent: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn sent(&self) -> usize {
+        self.sent.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl HttpClient for &Once {
+    fn send(&self, _: Request) -> BoxFuture<'_, Result<Response, String>> {
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let response = self
+            .first
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| json(200, "{}"));
+        Box::pin(async move { Ok(response) })
+    }
+}
+
+#[test]
+fn every_host_reads_the_gates_answer_as_the_hosts_own() {
+    // One request is limited for ten minutes. The next isn't sent: the
+    // gate answers, and each provider says what it said of the host's
+    // answer, with the same wait.
+    let said = |provider: &dyn Provider| {
+        let first = block_on(provider.current_user("t")).unwrap_err();
+        let second = block_on(provider.current_user("t")).unwrap_err();
+        assert!(about(wait_of(&first), 600), "{first:?}");
+        assert!(about(wait_of(&second), 600), "{second:?}");
+        assert_eq!(first.to_string(), second.to_string());
+        second.to_string()
+    };
+    let limit = || Once::new(with_header(limited(429), "Retry-After", "600"));
+    let host = limit();
+    assert_eq!(
+        said(&GitHub::new(RateGate::new(&host))),
+        "GitHub is rate limiting requests. Try again in 10 minutes."
+    );
+    assert_eq!(host.sent(), 1);
+    let host = limit();
+    said(&GitLab::new(RateGate::new(&host)));
+    assert_eq!(host.sent(), 1);
+    let host = limit();
+    said(&Gitea::new(RateGate::new(&host), "codeberg.org"));
+    assert_eq!(host.sent(), 1);
+    let host = limit();
+    said(&Bitbucket::new(RateGate::new(&host)));
+    assert_eq!(host.sent(), 1);
+    let host = limit();
+    said(&AzureDevOps::new(
+        RateGate::new(&host),
+        "dev.azure.com/fabrikam",
+    ));
+    assert_eq!(host.sent(), 1);
+    // GitHub's quota spent, a 403: held until its reset.
+    let reset = (now() + 3_000).to_string();
+    let host = Once::new(with_header(
+        with_header(limited(403), "X-RateLimit-Remaining", "0"),
+        "X-RateLimit-Reset",
+        &reset,
+    ));
+    let github = GitHub::new(RateGate::new(&host));
+    for _ in 0..3 {
+        let error = block_on(github.current_user("t")).unwrap_err();
+        assert!(about(wait_of(&error), 3_000), "{error:?}");
+    }
+    assert_eq!(host.sent(), 1);
+    // A limit that gives no time holds nothing: the next is sent.
+    let host = Once::new(limited(429));
+    let gitlab = GitLab::new(RateGate::new(&host));
+    assert!(block_on(gitlab.current_user("t")).is_err());
+    let _ = block_on(gitlab.current_user("t"));
+    assert_eq!(host.sent(), 2);
+}
+
+/// How many seconds from now `error`, a rate limit, says to ask again.
+fn wait_of(error: &Error) -> Option<u64> {
+    match error {
+        Error::RateLimited(_, at) => at.map(|at| at.saturating_sub(now().saturating_sub(1))),
+        other => panic!("not a rate limit: {other:?}"),
+    }
 }
 
 #[test]

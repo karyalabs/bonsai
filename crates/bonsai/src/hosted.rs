@@ -61,8 +61,8 @@ pub use commits::Commits;
 pub use conversation::{Conversation, count_reaction};
 pub(crate) use conversation::{EntryAt, timeline_order};
 pub use detail::DetailSection;
-pub(crate) use display::label_color;
 pub use display::{due_text, parse_time, pull_state_color, pull_state_icon, pull_state_label};
+pub(crate) use display::{label_color, not_updated};
 pub use edit::{Editing, RepoLabels};
 pub use files::Files;
 pub use lines::{SuggestedChange, line_numbers, line_text, range_target};
@@ -512,11 +512,13 @@ pub struct HostedView {
     checks_stale: std::collections::HashMap<u64, SharedString>,
     /// The list's error is a sign-in that expired or was revoked.
     sign_in_expired: bool,
-    /// When the list may be read again after the host limited requests:
-    /// not as soon as the view shows again.
+    /// Why the rows listed couldn't be read again, when they couldn't:
+    /// they stay, as last read.
+    list_stale: Option<SharedString>,
+    /// When the list is read again after a read that failed: later each
+    /// time, and not before a host that limited requests says to.
     list_watch: watch::Watch,
-    /// Reads the list once the host's wait is over, as it showed again
-    /// before.
+    /// Reads the list once that wait is over, while it shows.
     list_retry: Option<Task<()>>,
     /// Reads the selected pull request's checks again while some run.
     checks_poll: Option<Task<()>>,
@@ -530,9 +532,15 @@ pub struct HostedView {
     /// What each open pull request's host says stands between it and its
     /// merge, by number, asked each time it is selected.
     readiness: std::collections::HashMap<u64, merge_blockers::Readiness>,
+    /// The pull request whose merge the host was last asked about, and
+    /// when: with its checks, only once that's a while ago.
+    readiness_asked: Option<(u64, Instant)>,
     /// Asks again about the selected pull request's merge after something
     /// here may have changed it; replaced, so a burst asks once.
     readiness_refresh: Option<Task<()>>,
+    /// The pull request whose failed ask about its merge was asked again
+    /// once by itself, as no read of its checks would: until an ask works.
+    readiness_retried: Option<u64>,
     /// The pull request whose failed checks are being started again.
     rerunning: Option<u64>,
     /// Each pull request's changed files, loaded when Files is first shown.
@@ -861,12 +869,15 @@ impl HostedView {
             checks_stale: std::collections::HashMap::new(),
             readiness: std::collections::HashMap::new(),
             readiness_refresh: None,
+            readiness_retried: None,
             sign_in_expired: false,
+            list_stale: None,
             list_watch: watch::Watch::default(),
             list_retry: None,
             checks_poll: None,
             checks_watched: None,
             checks_watch: watch::Watch::default(),
+            readiness_asked: None,
             shown: true,
             rerunning: None,
             files: std::collections::HashMap::new(),
@@ -1089,13 +1100,14 @@ impl HostedView {
             self.checks_stale.clear();
             self.load_unsent(cx);
             self.restart_list(cx);
-        } else if self.error.is_some() && !self.loading {
+        } else if (self.error.is_some() || self.list_stale.is_some()) && !self.loading {
             // Shown again, or the accounts were looked at: a list that
             // couldn't be read is read again, as after signing in again;
-            // once the host's wait is over, when it limited requests.
+            // once the wait after the read that failed is over, where
+            // reading again later can help.
             match self.list_watch.held(cx.background_executor().now()) {
                 Some(left) => self.retry_list(left, cx),
-                None => self.refresh(false, cx),
+                None => self.read_unread_list(cx),
             }
         } else if let Some(number) = self.selected {
             // Shown again: its merge may have moved on meanwhile.

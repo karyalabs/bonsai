@@ -12,6 +12,7 @@ mod http;
 mod mini_yaml;
 mod oauth;
 mod pull_inbox;
+mod rate_gate;
 mod readiness;
 mod remote_url;
 mod run_inputs;
@@ -31,6 +32,7 @@ pub use http::{
     multipart_file, percent_encode,
 };
 pub use oauth::{Pkce, Tokens};
+pub use rate_gate::RateGate;
 pub use readiness::{Bypass, ForkHead, MergeBlocker, MergeQueue, MergeReadiness};
 pub use remote_url::hosted_repository;
 pub use run_inputs::{

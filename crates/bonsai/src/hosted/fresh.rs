@@ -6,15 +6,13 @@
 //! shown stays until the new answer is in, so nothing flashes empty, and
 //! the selection, scrolling and anything being written stay as they were.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui_kit::Context;
 
 use super::{Availability, HostedView, Item};
 
-/// How long after the list was read coming back to the window reads it
-/// again, and with it the item shown.
-pub(super) const REFRESH_AFTER: Duration = Duration::from_secs(60);
+use super::watch::REFRESH_AFTER;
 
 /// A part of an item's detail that is read from the host on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
