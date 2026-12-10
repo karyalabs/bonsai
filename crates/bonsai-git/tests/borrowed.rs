@@ -94,7 +94,7 @@ fn a_shared_clone_stops_borrowing() {
 }
 
 #[test]
-fn an_alternates_file_left_aside_is_put_back() {
+fn an_alternates_file_left_aside_is_put_back_before_copying() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     server(dir);
@@ -105,9 +105,14 @@ fn an_alternates_file_left_aside_is_put_back() {
     std::fs::rename(info.join("alternates"), info.join("alternates.bonsai-old")).unwrap();
     let git = Git::locate(None).unwrap();
     let repository = Repository::open(&git, &shared).unwrap();
+    // Listing only reads it.
     assert_eq!(repository.borrowed_objects().unwrap().len(), 1);
-    assert!(info.join("alternates").exists());
+    assert!(info.join("alternates.bonsai-old").exists());
+    // Copying starts by putting it back.
+    repository.stop_borrowing_objects().unwrap();
+    assert!(!info.join("alternates").exists());
     assert!(!info.join("alternates.bonsai-old").exists());
+    std::fs::remove_dir_all(dir.join("server.git")).unwrap();
     run(&shared, &["fsck", "--no-dangling", "--no-progress"]);
 }
 

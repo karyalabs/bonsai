@@ -1080,10 +1080,6 @@ fn holds_repository(path: &Path) -> bool {
         || (path.join("HEAD").is_file() && path.join("objects").is_dir())
 }
 
-/// A checkbox with a label and a quieter line explaining it.
-/// What a remote URL is compared by: a hosted repository's host and
-/// path, however it's spelled, or a repository on disk by its real path
-/// (`relative_to` resolves a remote's relative path).
 /// A repository on this Mac that a clone could copy objects from.
 struct KnownRepository {
     root: PathBuf,
@@ -1116,14 +1112,11 @@ fn index_known(git: &Git, paths: Vec<PathBuf>) -> Vec<KnownRepository> {
         let mut keys = Vec::new();
         let mut partial = false;
         for line in text.lines() {
-            let Some((name, value)) = line.split_once(' ') else {
-                continue;
-            };
+            // A setting with no value is printed without one: true.
+            let (name, value) = line.split_once(' ').unwrap_or((line, "true"));
             // Git prints these names in lower case.
             let setting = name.rsplit('.').next().unwrap_or_default();
-            if name == "extensions.partialclone"
-                || (setting == "promisor" && value.trim() == "true")
-            {
+            if name == "extensions.partialclone" || (setting == "promisor" && is_true(value)) {
                 partial = true;
             } else if setting == "url"
                 && let Some(key) = remote_key(value, Some(&root))
@@ -1149,6 +1142,16 @@ fn index_known(git: &Git, paths: Vec<PathBuf>) -> Vec<KnownRepository> {
     known
 }
 
+/// Whether a Git setting's value means yes.
+fn is_true(value: &str) -> bool {
+    ["true", "yes", "on", "1"]
+        .iter()
+        .any(|word| value.trim().eq_ignore_ascii_case(word))
+}
+
+/// What a remote URL is compared by: a hosted repository's host and
+/// path, however it's spelled, or a repository on disk by its real path
+/// (`relative_to` resolves a remote's relative path).
 fn remote_key(url: &str, relative_to: Option<&Path>) -> Option<String> {
     let url = url.trim();
     if let Some(key) = crate::remote_browser::repository_key(url) {
@@ -1173,6 +1176,7 @@ fn remote_key(url: &str, relative_to: Option<&Path>) -> Option<String> {
     Some(format!("file:{}", real.display()))
 }
 
+/// A checkbox with a label and a quieter line explaining it.
 fn option_row(
     checkbox: Checkbox,
     label: &'static str,
