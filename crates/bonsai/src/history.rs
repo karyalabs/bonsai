@@ -76,6 +76,8 @@ pub enum HistoryEvent {
     ShowDiff(bonsai_git::DiffTarget, SharedString),
     /// Show this pull request, which holds a commit, in Pull Requests.
     ShowPullRequest(u64),
+    /// Open Save as Patch Series for these commits, newest first.
+    SavePatchSeries(Vec<Oid>),
 }
 
 /// An interactive rebase to plan: the commits after `base` (`None`: every
@@ -2028,13 +2030,13 @@ impl HistoryView {
                 })),
             MenuItem::new(
                 "history.save-patches",
-                format!("Save {count} Commits as Patches…"),
+                format!("Save {count} Commits as Patch Series…"),
             )
             .icon(LucideIcon::FileDown)
             .disabled(has_merge)
             .on_click(with_this(&this, {
                 let oids = oids.clone();
-                move |view, cx| view.save_patches(oids.clone(), cx)
+                move |_, cx| cx.emit(HistoryEvent::SavePatchSeries(oids.clone()))
             })),
         ]);
         if let Some(current) = self.current_branch(cx) {
@@ -2117,35 +2119,6 @@ impl HistoryView {
             if let Ok(patch) = patch.await {
                 cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(patch)));
             }
-        })
-        .detach();
-    }
-
-    /// Asks for a new folder, then saves the commits there as numbered
-    /// patch files, oldest first.
-    pub fn save_patches(&mut self, oids: Vec<Oid>, cx: &mut Context<Self>) {
-        let root = self.model.read(cx).repository().root().to_path_buf();
-        let Some(newest) = oids.first() else {
-            return;
-        };
-        let name = format!("{}-patches-to-{}", oids.len(), short(newest));
-        let path = cx.prompt_for_new_path(&root, Some(&name));
-        let model = self.model.downgrade();
-        cx.spawn(async move |_, cx| {
-            let Ok(Ok(Some(folder))) = path.await else {
-                return;
-            };
-            let _ = model.update(cx, |model, cx| {
-                let count = oids.len();
-                model.run_read_only(
-                    format!("Save {count} commits as patches"),
-                    move |repository| {
-                        let commits: Vec<&str> = oids.iter().map(Oid::as_str).collect();
-                        repository.save_patch_series(&commits, &folder).map(drop)
-                    },
-                    cx,
-                );
-            });
         })
         .detach();
     }

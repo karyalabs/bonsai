@@ -62,6 +62,7 @@ mod rerere;
 mod runner;
 mod scaffold;
 mod scratch_objects;
+mod series;
 mod skipped;
 mod snapshot;
 mod sparse;
@@ -164,6 +165,7 @@ pub use runner::{
     ASKPASS_MODE_ENV, CancelToken, CommandLog, CommandRecord, Git, GitCommand, Output, OutputStream,
 };
 pub use scaffold::{IgnoreTemplate, License, NewRepository, is_empty_or_missing};
+pub use series::{CoverLetter, PreviousSeries, SeriesOptions, SeriesPlan};
 pub use snapshot::{
     Branch, Change, ChangeKind, ConflictKind, EntryStatus, FileModes, Head, InProgress, Oid,
     PushTarget, Remote, RemoteBranch, Snapshot, Stash, Summary, Tag, Tracking,

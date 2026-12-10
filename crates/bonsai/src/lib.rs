@@ -55,6 +55,7 @@ pub mod repository;
 pub mod review_progress;
 pub mod run_inputs_sheet;
 pub mod runs_view;
+pub mod series_sheet;
 pub mod session;
 pub mod settings;
 pub mod settings_sheet;

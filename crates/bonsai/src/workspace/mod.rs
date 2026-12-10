@@ -77,6 +77,7 @@ use crate::{
     repo_settings_sheet::{RepoSettingsEvent, RepoSettingsSheet},
     repository::{RepositoryEvent, RepositoryModel, UndoNote},
     runs_view::{RunsEvent, RunsView},
+    series_sheet::{SeriesEvent, SeriesSheet},
     session::Session,
     settings_sheet::{SettingsEvent, SettingsSheet},
     sync_bar::SyncBar,
@@ -125,6 +126,8 @@ enum SheetRequest {
     NewIssue,
     /// Check Connection, to this remote or the usual one.
     Connection(Option<String>),
+    /// Save as Patch Series, for these commits, newest first.
+    PatchSeries(Vec<bonsai_git::Oid>),
 }
 
 impl Section {
@@ -239,6 +242,7 @@ pub struct Workspace {
     repo_settings_handle: DialogHandle,
     git_settings_handle: DialogHandle,
     connection_handle: DialogHandle,
+    series_handle: DialogHandle,
     clean_up_handle: DialogHandle,
     clean_up: Option<(Entity<CleanUpDialog>, Subscription)>,
     remove_ignored_handle: DialogHandle,
@@ -256,6 +260,7 @@ pub struct Workspace {
     repo_settings: Option<(Entity<RepoSettingsSheet>, Subscription)>,
     git_settings: Option<(Entity<GitSettingsSheet>, Subscription)>,
     connection: Option<(Entity<ConnectionSheet>, Subscription)>,
+    series: Option<(Entity<SeriesSheet>, Subscription)>,
     /// Fetches open repositories every few minutes, as Settings says.
     auto_fetch: Option<Task<()>>,
     publish_handle: DialogHandle,
@@ -395,6 +400,7 @@ impl Workspace {
             repo_settings_handle: DialogHandle::new(false),
             git_settings_handle: DialogHandle::new(false),
             connection_handle: DialogHandle::new(false),
+            series_handle: DialogHandle::new(false),
             clean_up_handle: DialogHandle::new(false),
             clean_up: None,
             remove_ignored_handle: DialogHandle::new(false),
@@ -412,6 +418,7 @@ impl Workspace {
             repo_settings: None,
             git_settings: None,
             connection: None,
+            series: None,
             settings: None,
             auto_fetch: None,
             publish_handle: DialogHandle::new(false),
@@ -806,6 +813,11 @@ impl Workspace {
                         }
                         HistoryEvent::ShowPullRequest(number) => {
                             this.show_branch_pull(*number, cx);
+                            return;
+                        }
+                        HistoryEvent::SavePatchSeries(commits) => {
+                            this.sheet_request = Some(SheetRequest::PatchSeries(commits.clone()));
+                            cx.notify();
                             return;
                         }
                         HistoryEvent::ShowDiff(target, title) => {
@@ -1747,6 +1759,50 @@ impl Workspace {
         self.git_settings = Some((sheet, events));
         self.git_settings_handle.open(window, cx);
         cx.notify();
+    }
+
+    /// Opens Save as Patch Series for `commits` of the active repository.
+    pub fn show_series(
+        &mut self,
+        commits: Vec<bonsai_git::Oid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let sheet = cx.new(|cx| SeriesSheet::new(model, commits, window, cx));
+        let events = cx.subscribe_in(&sheet, window, |this, _, _: &SeriesEvent, window, cx| {
+            this.series_handle.close(window, cx);
+            this.series = None;
+            cx.notify();
+        });
+        self.series = Some((sheet, events));
+        self.series_handle.open(window, cx);
+        cx.notify();
+    }
+
+    fn render_series(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.series.popup", "Save as Patch Series", cx)
+            .max_w(px(620.))
+            .when_some(
+                self.series.as_ref().map(|(sheet, _)| sheet.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog("workspace.series", &self.series_handle, popup, window, cx).on_cancel(
+            move |_, _, cx| {
+                let _ = this.update(cx, |workspace, cx| {
+                    workspace.series = None;
+                    cx.notify();
+                });
+                true
+            },
+        )
     }
 
     /// Opens Check Connection for `remote` (or the usual one) of the active
@@ -6321,6 +6377,7 @@ impl Render for Workspace {
             Some(SheetRequest::CreatePull) => self.show_create_pull(window, cx),
             Some(SheetRequest::NewIssue) => self.show_new_issue(window, cx),
             Some(SheetRequest::Connection(remote)) => self.show_connection(remote, window, cx),
+            Some(SheetRequest::PatchSeries(commits)) => self.show_series(commits, window, cx),
             None => {}
         }
         self.sync_hosted_shown(cx);
@@ -6584,6 +6641,7 @@ impl Render for Workspace {
             .child(self.render_repo_settings(window, cx))
             .child(self.render_git_settings(window, cx))
             .child(self.render_connection(window, cx))
+            .child(self.render_series(window, cx))
             .child(self.render_clean_up(window, cx))
             .child(self.render_remove_ignored(window, cx))
             .child(self.render_restore_deleted(window, cx))

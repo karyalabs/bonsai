@@ -549,6 +549,23 @@ impl Repository {
     ) -> Result<Vec<std::path::PathBuf>> {
         self.refuse_merges_in_series(commits)?;
         let folder = &self.root().join(folder);
+        self.ensure_empty_folder(folder)?;
+        let output = self.git().run(
+            &self
+                .patch_series_command(commits, Some(folder))
+                .cwd(self.root()),
+        )?;
+        Ok(output
+            .stdout_lossy()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| self.root().join(line))
+            .collect())
+    }
+
+    /// Refuses a folder with files in it, so a series never mixes with
+    /// another.
+    pub(crate) fn ensure_empty_folder(&self, folder: &std::path::Path) -> Result<()> {
         match std::fs::read_dir(folder) {
             Ok(mut entries) => {
                 if entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() != ".DS_Store")) {
@@ -561,22 +578,12 @@ impl Repository {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(source) => {
                 return Err(crate::Error::Io {
-                    path: folder.clone(),
+                    path: folder.to_path_buf(),
                     source,
                 });
             }
         }
-        let output = self.git().run(
-            &self
-                .patch_series_command(commits, Some(folder))
-                .cwd(self.root()),
-        )?;
-        Ok(output
-            .stdout_lossy()
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| self.root().join(line))
-            .collect())
+        Ok(())
     }
 
     fn patch_series_command(
@@ -618,7 +625,7 @@ impl Repository {
 
     /// `git format-patch` leaves merges out without a word, so a series
     /// with one would quietly be missing changes.
-    fn refuse_merges_in_series(&self, commits: &[&str]) -> Result<()> {
+    pub(crate) fn refuse_merges_in_series(&self, commits: &[&str]) -> Result<()> {
         if commits.is_empty() {
             return Err(crate::Error::Refused(
                 "Choose commits to save as patches.".to_owned(),

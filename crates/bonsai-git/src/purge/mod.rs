@@ -636,6 +636,8 @@ impl Repository {
             .filter_map(|l| l.split_once('\x1f'))
             .map(|(oid, message)| (oid.to_owned(), message.to_owned()))
             .collect();
+        // Saved patch series keep old commits alive, the purged file too.
+        self.forget_series(None)?;
         self.git_out([
             "reflog",
             "expire",

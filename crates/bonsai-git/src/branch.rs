@@ -297,7 +297,11 @@ impl Repository {
     }
 
     pub fn rename_branch(&self, old: &str, new: &str) -> Result<()> {
-        self.run_args(["branch", "-m", "--", old, new])
+        self.run_args(["branch", "-m", "--", old, new])?;
+        // Saved patch series versions go along; losing them loses nothing
+        // of the branch.
+        let _ = self.move_series(old, new);
+        Ok(())
     }
 
     /// Hides `full_ref` (such as `refs/heads/topic`) from History's graph
@@ -381,7 +385,10 @@ impl Repository {
     /// Deletes a local branch. Without `force`, Git refuses a branch whose
     /// commits are not merged; check [`Error::is_not_fully_merged`].
     pub fn delete_branch(&self, name: &str, force: bool) -> Result<()> {
-        self.run_args(["branch", if force { "-D" } else { "-d" }, "--", name])
+        self.run_args(["branch", if force { "-D" } else { "-d" }, "--", name])?;
+        // A new branch with the name starts its series afresh.
+        let _ = self.forget_series(Some(name));
+        Ok(())
     }
 
     /// Local branches that can probably go: those whose commits are all in
