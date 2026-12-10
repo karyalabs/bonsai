@@ -29,7 +29,8 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription, Task, Window,
     component::diff::{
-        DiffDecoration, DiffFile, DiffFileStatus, DiffLineRange, DiffMode, DiffSide, DiffState,
+        DiffDecoration, DiffEvent, DiffFile, DiffFileStatus, DiffLineRange, DiffMode, DiffSide,
+        DiffState,
     },
     div, img,
     prelude::FluentBuilder as _,
@@ -513,6 +514,7 @@ pub struct DiffPane {
     /// words it differently from the default.
     nothing: Option<Nothing>,
     _events: Subscription,
+    _state_events: Subscription,
 }
 
 /// The title and hint the pane shows with nothing selected.
@@ -560,6 +562,14 @@ pub fn stash_origin(message: &str, ago: Option<&str>) -> String {
         origin.push_str(ago);
     }
     origin
+}
+
+/// A commit's files as the change map reads them: path and lines changed.
+fn map_input(files: &[DiffFile]) -> Vec<(String, usize)> {
+    files
+        .iter()
+        .map(|file| (file.path().to_string(), file.additions() + file.deletions()))
+        .collect()
 }
 
 fn any_running(checks: &[bonsai_providers::Check]) -> bool {
@@ -620,6 +630,12 @@ impl DiffPane {
                 (event, this.target.clone())
             {
                 this.load_checks(&oid, cx);
+            }
+        });
+        // A file the user opens or closes is theirs again, not the map's.
+        let state_events = cx.subscribe(&state, |this, _, event: &DiffEvent, _| {
+            if let DiffEvent::FileExpanded(path) | DiffEvent::FileCollapsed(path) = event {
+                this.map_collapsed.retain(|collapsed| collapsed != path);
             }
         });
         Self {
@@ -695,6 +711,7 @@ impl DiffPane {
             stash_time: None,
             nothing: None,
             _events: events,
+            _state_events: state_events,
         }
     }
 
@@ -1486,9 +1503,10 @@ impl DiffPane {
                             }
                             _ => None,
                         };
-                        this.clear_map_filter(cx);
                         this.state
                             .update(cx, |state, cx| state.set_files(files, cx));
+                        // Keep reading the same folder after a fetch or a toggle.
+                        this.apply_map_filter(cx);
                         PaneStatus::Ready
                     }
                     Ok(Err(bytes)) => PaneStatus::TooLarge { bytes },
@@ -3036,13 +3054,7 @@ impl DiffPane {
         let note = self.render_note(details, theme, cx);
         let files = self.state.read(cx).files().to_vec();
         let merge_view = self.render_merge_view(details, theme, cx);
-        let map = crate::change_map::change_map(
-            &files
-                .iter()
-                .map(|file| (file.path().to_string(), file.additions() + file.deletions()))
-                .collect::<Vec<_>>(),
-            MAP_MIN_FILES,
-        );
+        let map = crate::change_map::change_map(&map_input(&files), MAP_MIN_FILES);
         let selected = self
             .map_folder
             .as_ref()
@@ -3054,7 +3066,7 @@ impl DiffPane {
             }
         }
         let change_map =
-            (!map.is_empty()).then(|| self.render_change_map(&map, &files, selected, theme, cx));
+            (!map.is_empty()).then(|| self.render_change_map(&map, selected, theme, cx));
         let (shown_count, shown_added, shown_removed) = files
             .iter()
             .zip(&shown)
@@ -3409,48 +3421,82 @@ impl DiffPane {
             })
     }
 
-    /// Narrows the diff to the change map's share holding `paths` in
+    /// Narrows the file list and the diff to the change map's share for
     /// `folder` (collapsing the other files), or opens it all again.
-    fn set_map_filter(
-        &mut self,
-        filter: Option<(Option<String>, Vec<SharedString>)>,
-        cx: &mut Context<Self>,
-    ) {
-        self.clear_map_filter(cx);
-        let Some((folder, paths)) = filter else {
-            cx.notify();
-            return;
-        };
-        let collapse: Vec<SharedString> = {
-            let state = self.state.read(cx);
-            state
-                .files()
-                .iter()
-                .map(|file| file.path().clone())
-                .filter(|path| !paths.contains(path) && !state.is_file_collapsed(path))
-                .collect()
-        };
-        let first = paths.first().cloned();
-        self.state.update(cx, |state, cx| {
-            state.set_files_collapsed(collapse.iter().cloned(), true, cx);
-            if let Some(first) = &first {
-                state.scroll_to_file(first, cx);
-            }
-        });
-        self.map_collapsed = collapse;
-        self.map_folder = Some(MapShare(folder));
+    fn set_map_filter(&mut self, folder: Option<MapShare>, cx: &mut Context<Self>) {
+        self.map_folder = folder;
+        if let Some(first) = self.apply_map_filter(cx) {
+            self.state
+                .update(cx, |state, cx| state.scroll_to_file(&first, cx));
+        }
         cx.notify();
+    }
+
+    /// Collapses the files outside the selected share and opens the ones
+    /// the map collapsed before that are now inside it (or all of them
+    /// with no share, or when the share is gone). The share's first file.
+    fn apply_map_filter(&mut self, cx: &mut Context<Self>) -> Option<SharedString> {
+        let state = self.state.read(cx);
+        let files = state.files();
+        let map = crate::change_map::change_map(&map_input(files), MAP_MIN_FILES);
+        let share = self
+            .map_folder
+            .as_ref()
+            .and_then(|key| map.iter().find(|share| share.folder == key.0));
+        let inside: HashSet<&SharedString> =
+            share.map_or_default(|share| share.files.iter().map(|&ix| files[ix].path()).collect());
+        let first = share
+            .and_then(|share| share.files.first())
+            .map(|&ix| files[ix].path().clone());
+        let was: HashSet<SharedString> = self.map_collapsed.iter().cloned().collect();
+        // Outside the share, and not a file the user collapsed themselves.
+        let target: Vec<SharedString> = if share.is_some() {
+            files
+                .iter()
+                .map(DiffFile::path)
+                .filter(|path| {
+                    !inside.contains(path)
+                        && (was.contains(*path) || !state.is_file_collapsed(path))
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let found = share.is_some();
+        let target_set: HashSet<&SharedString> = target.iter().collect();
+        let open: Vec<SharedString> = self
+            .map_collapsed
+            .iter()
+            .filter(|path| !target_set.contains(path))
+            .cloned()
+            .collect();
+        let close: Vec<SharedString> = target
+            .iter()
+            .filter(|path| !was.contains(*path))
+            .cloned()
+            .collect();
+        if !found {
+            self.map_folder = None;
+        }
+        self.map_collapsed = target;
+        if !open.is_empty() || !close.is_empty() {
+            self.state.update(cx, |state, cx| {
+                if !open.is_empty() {
+                    state.set_files_collapsed(open, false, cx);
+                }
+                if !close.is_empty() {
+                    state.set_files_collapsed(close, true, cx);
+                }
+            });
+        }
+        first
     }
 
     /// Ends the change map's narrowing: opens the files it collapsed.
     fn clear_map_filter(&mut self, cx: &mut Context<Self>) {
         self.map_folder = None;
-        let collapsed = std::mem::take(&mut self.map_collapsed);
-        if !collapsed.is_empty() {
-            self.state.update(cx, |state, cx| {
-                state.set_files_collapsed(collapsed, false, cx);
-            });
-        }
+        self.apply_map_filter(cx);
     }
 
     /// Where the commit's lines changed, by folder: a bar, and a chip per
@@ -3458,7 +3504,6 @@ impl DiffPane {
     fn render_change_map(
         &self,
         map: &[crate::change_map::FolderShare],
-        files: &[DiffFile],
         selected: Option<usize>,
         theme: &UiTheme,
         cx: &mut Context<Self>,
@@ -3489,19 +3534,9 @@ impl DiffPane {
             Some(folder) => format!("{folder}/"),
         };
         let toggle = |ix: usize| {
-            let share = &map[ix];
-            let filter = (selected != Some(ix)).then(|| {
-                (
-                    share.folder.clone(),
-                    share
-                        .files
-                        .iter()
-                        .map(|&file| files[file].path().clone())
-                        .collect::<Vec<_>>(),
-                )
-            });
+            let folder = (selected != Some(ix)).then(|| MapShare(map[ix].folder.clone()));
             cx.listener(move |this: &mut Self, _: &gpui_kit::ClickEvent, _, cx| {
-                this.set_map_filter(filter.clone(), cx);
+                this.set_map_filter(folder.clone(), cx);
             })
         };
         #[allow(clippy::cast_precision_loss)]
@@ -5761,7 +5796,7 @@ index 0000000..2222222
     }
 
     #[gpui_kit::test]
-    fn change_map_narrows_the_diff_and_lets_go_on_reload(cx: &mut TestAppContext) {
+    fn change_map_narrows_the_diff_and_keeps_it_on_reload(cx: &mut TestAppContext) {
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
         let git = Git::locate(None).unwrap();
@@ -5802,27 +5837,39 @@ index 0000000..2222222
                 .map(|file| file.path().to_string())
                 .collect()
         };
+        let a = Some(MapShare(Some("a".into())));
+        let b = Some(MapShare(Some("b".into())));
         pane.update(cx, |pane, cx| {
-            pane.set_map_filter(
-                Some((Some("a".into()), vec!["a/1".into(), "a/2".into()])),
-                cx,
-            );
+            pane.set_map_filter(a.clone(), cx);
             assert_eq!(collapsed(pane, cx), vec!["b/1", "b/2"]);
-            assert_eq!(pane.map_folder, Some(MapShare(Some("a".into()))));
+            assert_eq!(pane.map_folder, a);
+            // Another folder swaps which files are closed.
+            pane.set_map_filter(b.clone(), cx);
+            assert_eq!(collapsed(pane, cx), vec!["a/1", "a/2"]);
             // Clicking it again shows everything.
             pane.set_map_filter(None, cx);
             assert_eq!(collapsed(pane, cx).len(), 0);
-            pane.set_map_filter(
-                Some((Some("b".into()), vec!["b/1".into(), "b/2".into()])),
-                cx,
-            );
+            // A file the user closed stays closed.
+            pane.state
+                .update(cx, |state, cx| state.set_file_collapsed("b/1", true, cx));
+            pane.set_map_filter(a.clone(), cx);
+            pane.set_map_filter(None, cx);
+            assert_eq!(collapsed(pane, cx), vec!["b/1"]);
+            pane.state
+                .update(cx, |state, cx| state.set_file_collapsed("b/1", false, cx));
+            pane.set_map_filter(b.clone(), cx);
             pane.load(false, cx);
         });
         cx.run_until_parked();
-        // A reload of the same commit lets go of the narrowing.
+        // A reload of the same commit keeps the narrowing.
         pane.read_with(cx, |pane, cx| {
+            assert_eq!(pane.map_folder, b);
+            assert_eq!(collapsed(pane, cx), vec!["a/1", "a/2"]);
+        });
+        // Another commit lets go of it.
+        pane.update(cx, |pane, cx| {
+            pane.show(None, "".into(), cx);
             assert_eq!(pane.map_folder, None);
-            assert_eq!(collapsed(pane, cx).len(), 0);
         });
     }
 

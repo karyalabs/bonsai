@@ -86,10 +86,19 @@ pub fn change_map(files: &[(String, usize)], min_files: usize) -> Vec<FolderShar
             shares[at].2 = true;
             continue;
         }
+        // Going one folder down is free when only one is there.
+        let free = split.len() == 1;
         let dominant = shares.len() == 1 || largest.weight * 2 >= total;
         let fits = shares.len() - 1 + split.len() <= MAX_SHARES;
-        if !(dominant || (fits && largest.weight * 4 >= total)) {
+        if !(free || dominant || (fits && largest.weight * 4 >= total)) {
             break;
+        }
+        // Opening it would bury most of it in "Other Folders", unless it
+        // is nearly all of the change, which then says nothing.
+        let nearly_all = largest.weight * 10 >= total * 9;
+        if !free && !fits && !nearly_all && rest_outweighs(&shares, at, &split) {
+            shares[at].2 = true;
+            continue;
         }
         shares.remove(at);
         shares.extend(split.into_iter().map(|share| (share, depth + 1, false)));
@@ -110,6 +119,24 @@ pub fn change_map(files: &[(String, usize)], min_files: usize) -> Vec<FolderShar
     shares
 }
 
+/// Whether, with share `at` replaced by `split`, the folded rest would
+/// outweigh the largest share shown.
+fn rest_outweighs(shares: &[(FolderShare, usize, bool)], at: usize, split: &[FolderShare]) -> bool {
+    let mut weights: Vec<usize> = shares
+        .iter()
+        .enumerate()
+        .filter(|(ix, _)| *ix != at)
+        .map(|(_, (share, ..))| share.weight)
+        .chain(split.iter().map(|share| share.weight))
+        .collect();
+    if weights.len() <= MAX_SHARES + 1 {
+        return false;
+    }
+    weights.sort_unstable_by(|a, b| b.cmp(a));
+    let rest: usize = weights[MAX_SHARES - 1..].iter().sum();
+    rest > weights[0]
+}
+
 /// Whole percentages of `weights` that add up to 100 (largest remainder).
 #[must_use]
 pub fn percentages(weights: &[usize]) -> Vec<usize> {
@@ -123,6 +150,12 @@ pub fn percentages(weights: &[usize]) -> Vec<usize> {
     let short = 100 - percents.iter().sum::<usize>();
     for &ix in order.iter().take(short) {
         percents[ix] += 1;
+    }
+    // Never 100% beside another share.
+    if weights.iter().filter(|w| **w > 0).count() > 1 {
+        for percent in &mut percents {
+            *percent = (*percent).min(99);
+        }
     }
     percents
 }
@@ -232,7 +265,7 @@ mod tests {
             folders(&map),
             vec![
                 Some("crates/git/src"),
-                Some("crates/app"),
+                Some("crates/app/src/views"),
                 Some("docs"),
                 Some(""),
                 Some("crates/git"),
@@ -294,6 +327,21 @@ mod tests {
             100
         );
         assert_eq!(percentages(&[1, 1, 1]), vec![34, 33, 33]);
-        assert_eq!(percentages(&[1000, 1]), vec![100, 0]);
+        assert_eq!(percentages(&[1000, 1]), vec![99, 0]);
+    }
+
+    #[test]
+    fn keeps_a_big_folder_closed_when_its_parts_would_go_in_the_rest() {
+        let mut list: Vec<(String, usize)> = (0..20)
+            .map(|ix| (format!("src/m{ix:02}/x.rs"), 3))
+            .collect();
+        list.push(("docs/a.md".to_owned(), 40));
+        let map = change_map(&list, 2);
+        assert_eq!(
+            map.iter()
+                .map(|share| share.folder.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("src"), Some("docs")]
+        );
     }
 }
