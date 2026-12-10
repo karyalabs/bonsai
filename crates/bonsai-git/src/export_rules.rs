@@ -113,7 +113,9 @@ fn unquote(line: &str, start: usize) -> Option<(String, usize)> {
                         );
                         ix += 2;
                     }
-                    other => out.push(other),
+                    b'"' | b'\\' => out.push(next),
+                    // Git can't read it quoted either, and reads it as is.
+                    _ => return None,
                 }
             }
             other => {
@@ -133,8 +135,12 @@ fn parse_line(line: &str) -> Option<Line<'_>> {
     if rest.trim().is_empty() || rest.starts_with('#') || rest.starts_with("[attr]") {
         return None;
     }
-    let (pattern, mut at) = if rest.starts_with('"') {
-        unquote(line, start)?
+    let quoted = rest
+        .starts_with('"')
+        .then(|| unquote(line, start))
+        .flatten();
+    let (pattern, mut at) = if let Some(quoted) = quoted {
+        quoted
     } else {
         let end = rest
             .find(char::is_whitespace)
@@ -164,7 +170,6 @@ fn parse_line(line: &str) -> Option<Line<'_>> {
 /// spaces, quotes or backslashes.
 #[must_use]
 pub fn attribute_pattern(pattern: &str) -> String {
-    let pattern = pattern.trim();
     if pattern.contains(char::is_whitespace) || pattern.contains(['"', '\\']) {
         let mut quoted = String::from("\"");
         for c in pattern.chars() {
@@ -232,16 +237,32 @@ impl Repository {
         files.dedup();
         let staged: HashSet<&str> = files.iter().map(String::as_str).collect();
         let mut rules = Vec::new();
-        let mut attribute_files: Vec<&String> = files
-            .iter()
-            .filter(|path| path.rsplit('/').next() == Some(".gitattributes"))
+        // Untracked ones count too: Git reads every one in the work tree.
+        let found = git.run(
+            &git.command([
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                ":(glob)**/.gitattributes",
+            ])
+            .cwd(self.root()),
+        )?;
+        let mut attribute_files: Vec<String> = found
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
             .collect();
+        attribute_files.dedup();
         let root_file = ".gitattributes".to_owned();
-        if !attribute_files.contains(&&root_file) {
-            attribute_files.insert(0, &root_file);
+        if !attribute_files.contains(&root_file) {
+            attribute_files.insert(0, root_file);
         }
         let mut skipped_links = false;
-        for file in attribute_files {
+        for file in &attribute_files {
             let path = self.root().join(file);
             // Git doesn't follow a linked attributes file in the tree.
             match std::fs::symlink_metadata(&path) {
@@ -262,6 +283,10 @@ impl Repository {
                 let Some(parsed) = parse_line(line) else {
                     continue;
                 };
+                // Git skips negative patterns, and lines this long.
+                if parsed.pattern.starts_with('!') || line.len() >= 2048 {
+                    continue;
+                }
                 for kind in [ExportRuleKind::LeaveOut, ExportRuleKind::FillIn] {
                     if parsed
                         .attributes
@@ -428,7 +453,7 @@ impl Repository {
         }
         let mut text = read_or_empty(&path)?;
         let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        let exists = text.lines().any(|line| {
+        let exists = text.trim_start_matches('\u{feff}').lines().any(|line| {
             parse_line(line).is_some_and(|line| {
                 line.pattern == typed
                     && line
@@ -539,8 +564,16 @@ fn read_or_empty(path: &Path) -> Result<String> {
 
 /// Writes `text` to `path` whole or not at all, keeping its permissions.
 fn write_whole(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write as _;
     let next = path.with_file_name(".gitattributes.bonsai-new");
-    let result = std::fs::write(&next, text)
+    // A link planted under that name goes first, so its target is never
+    // written; then only a new file will do.
+    let _ = std::fs::remove_file(&next);
+    let result = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&next)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
         .and_then(|()| match std::fs::metadata(path) {
             Ok(meta) => std::fs::set_permissions(&next, meta.permissions()),
             Err(_) => Ok(()),
@@ -573,7 +606,12 @@ mod tests {
         let line = parse_line(r#""a\"b\\c\tz" export-ignore"#).unwrap();
         assert_eq!(line.pattern, "a\"b\\c\tz");
         assert_eq!(parse_line("# note"), None);
-        assert_eq!(parse_line("\"open export-ignore"), None);
+        // Git reads a quote it can't close as part of the pattern.
+        assert_eq!(
+            parse_line("\"open export-ignore").unwrap().pattern,
+            "\"open"
+        );
+        assert_eq!(parse_line(r#""a\qb" x"#).unwrap().pattern, r#""a\qb""#);
         // Quoting round-trips.
         for pattern in ["my docs", "a\"b", "c\\d", "tab\there"] {
             let written = format!("{} export-ignore", attribute_pattern(pattern));

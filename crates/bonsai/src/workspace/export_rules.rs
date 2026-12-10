@@ -45,15 +45,6 @@ pub struct ExportRulesDialog {
 
 impl EventEmitter<ExportRulesEvent> for ExportRulesDialog {}
 
-/// `count` files, as a phrase.
-fn files(count: usize) -> String {
-    if count == 1 {
-        "1 file".to_owned()
-    } else {
-        format!("{count} files")
-    }
-}
-
 impl ExportRulesDialog {
     pub fn new(
         model: Entity<RepositoryModel>,
@@ -313,17 +304,14 @@ impl Render for ExportRulesDialog {
                 if rules.left_out.len() > LISTED {
                     left_out = format!("{left_out} and {} more", rules.left_out.len() - LISTED);
                 }
-                let summary = if rules.left_out.is_empty() {
-                    format!(
-                        "An export of the staged files has all {}.",
-                        files(rules.files)
-                    )
-                } else {
-                    format!(
-                        "An export of the staged files has {} of {}, leaving out {left_out}.",
-                        rules.files - rules.left_out.len(),
-                        files(rules.files)
-                    )
+                let summary = match (rules.files, rules.left_out.len()) {
+                    (0, _) => "No files are staged yet.".to_owned(),
+                    (1, 0) => "An export would have the 1 staged file.".to_owned(),
+                    (all, 0) => format!("An export would have all {all} staged files."),
+                    (all, out) => format!(
+                        "An export would have {} of the {all} staged files, leaving out {left_out}.",
+                        all - out
+                    ),
                 };
                 div()
                     .flex()

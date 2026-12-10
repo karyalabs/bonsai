@@ -171,3 +171,30 @@ fn refuses_what_git_would_ignore_and_tidies_up_its_own_file() {
     repository.remove_export_rule(&rules.rules[0]).unwrap();
     assert!(!root.join(".gitattributes").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn never_writes_through_a_planted_link_and_lists_untracked_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    let target = outside.path().join("profile");
+    std::fs::write(&target, "keep me\n").unwrap();
+    std::os::unix::fs::symlink(&target, root.join(".gitattributes.bonsai-new")).unwrap();
+    write(root, "sub/.gitattributes", "drafts export-ignore\n");
+    write(root, "sub/drafts/a.md", "x");
+    run(root, &["add", "sub/drafts/a.md"]);
+    repository
+        .add_export_rule("a.txt", ExportRuleKind::LeaveOut)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me\n");
+    let rules = repository.export_rules().unwrap();
+    assert!(
+        rules
+            .rules
+            .iter()
+            .any(|rule| rule.file == "sub/.gitattributes" && rule.pattern == "drafts")
+    );
+    assert_eq!(rules.left_out, vec!["sub/drafts/a.md"]);
+}
