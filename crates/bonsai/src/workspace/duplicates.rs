@@ -40,7 +40,10 @@ struct Checked {
 pub struct DuplicatesDialog {
     model: Entity<RepositoryModel>,
     checked: Option<Result<Checked, SharedString>>,
-    removing: bool,
+    /// While removing, what was checked; once removed, it stays to say
+    /// what happened and what's next.
+    removing: Option<Checked>,
+    removed: Option<Checked>,
     error: Option<SharedString>,
     /// Counts checks, so an older one finishing late is dropped.
     generation: usize,
@@ -60,8 +63,11 @@ impl DuplicatesDialog {
                 if let RepositoryEvent::OperationFinished { name, error, .. } = event
                     && name.as_ref() == REMOVE_DUPLICATES
                 {
-                    this.removing = false;
+                    let removing = this.removing.take();
                     this.error.clone_from(error);
+                    if error.is_none() {
+                        this.removed = removing;
+                    }
                     this.check(cx);
                 }
             }),
@@ -69,7 +75,8 @@ impl DuplicatesDialog {
         let mut this = Self {
             model,
             checked: None,
-            removing: false,
+            removing: None,
+            removed: None,
             error: None,
             generation: 0,
             _subscriptions: subscriptions,
@@ -111,6 +118,11 @@ impl DuplicatesDialog {
         let found = match (branch, trunk(model)) {
             (None, _) => Err("Switch to a branch to check it.".to_owned()),
             (_, Err(message)) => Err(message.to_owned()),
+            (Some(branch), Ok((trunk, _))) if trunk.refname == format!("refs/heads/{branch}") => {
+                Err(format!(
+                    "{branch} is the main branch and has no remote branch to check it against."
+                ))
+            }
             (Some(branch), Ok((trunk, _))) => Ok((branch, trunk)),
         };
         let repository = model.repository().clone();
@@ -142,7 +154,7 @@ impl DuplicatesDialog {
         let Some(Ok(checked)) = self.checked.clone() else {
             return;
         };
-        if self.removing
+        if self.removing.is_some()
             || !matches!(
                 checked.found.fix,
                 DuplicateFix::DropMerge { .. } | DuplicateFix::Rebuild
@@ -150,17 +162,17 @@ impl DuplicatesDialog {
         {
             return;
         }
-        self.removing = true;
         self.error = None;
+        self.removed = None;
         let trunk = match trunk(self.model.read(cx)) {
             Ok((trunk, _)) => trunk.refname,
             Err(message) => {
-                self.removing = false;
                 self.error = Some(message.into());
                 cx.notify();
                 return;
             }
         };
+        self.removing = Some(checked.clone());
         self.model.update(cx, |model, cx| {
             model.run(
                 REMOVE_DUPLICATES,
@@ -180,6 +192,25 @@ impl Render for DuplicatesDialog {
         let mono = theme.fonts.mono.clone();
         let mut body = div().flex().flex_col().gap(px(10.)).text_sm();
         let mut can_remove = false;
+        if let Some(removed) = &self.removed {
+            let count: usize = removed
+                .found
+                .groups
+                .iter()
+                .map(|group| group.copies.len() - 1)
+                .sum();
+            let copies = if count == 1 { "copy" } else { "copies" };
+            let mut text = format!(
+                "Removed {count} duplicate {copies} from {}. Undo puts them back.",
+                removed.branch
+            );
+            if removed.pushed {
+                text.push_str(
+                    " Force push to update the remote branch: pulling first would bring the copies back.",
+                );
+            }
+            body = body.child(div().text_color(c.success).child(text));
+        }
         match &self.checked {
             None => body = body.child(div().text_color(muted).child("Checking the branch…")),
             Some(Err(message)) => body = body.child(message.clone()),
@@ -190,12 +221,12 @@ impl Render for DuplicatesDialog {
                 } else {
                     "commits"
                 };
-                if found.groups.is_empty() {
+                if found.groups.is_empty() && self.removed.is_none() {
                     body = body.child(format!(
                         "No duplicate commits on {} since {}. Checked {} {commits}.",
                         checked.branch, checked.trunk, found.checked
                     ));
-                } else {
+                } else if !found.groups.is_empty() {
                     let count = found.groups.len();
                     body = body.child(if count == 1 {
                         format!(
@@ -209,12 +240,15 @@ impl Render for DuplicatesDialog {
                         )
                     });
                     let rows = found.groups.iter().enumerate().map(|(index, group)| {
-                        let hashes = group
+                        let extra = group
                             .copies
                             .iter()
+                            .skip(1)
                             .map(|copy| short(&copy.oid))
                             .collect::<Vec<_>>()
                             .join(", ");
+                        let hashes =
+                            format!("keeps {}, removes {extra}", short(&group.copies[0].oid));
                         div()
                             .id(("duplicates.row", index))
                             .flex()
@@ -246,14 +280,6 @@ impl Render for DuplicatesDialog {
                             .overflow_y_scroll()
                             .children(rows),
                     );
-                    for (first, second) in &found.similar {
-                        body = body.child(div().text_xs().text_color(muted).child(format!(
-                            "“{}” ({} and {}) looks the same twice but changes different things.",
-                            first.summary,
-                            short(&first.oid),
-                            short(&second.oid)
-                        )));
-                    }
                     let note = match &found.fix {
                         DuplicateFix::DropMerge { keep } => {
                             can_remove = true;
@@ -264,7 +290,7 @@ impl Render for DuplicatesDialog {
                         }
                         DuplicateFix::Rebuild => {
                             can_remove = true;
-                            "Bonsai rebuilds the branch on the same base with one copy of each change, and only keeps the result if every file comes out the same. Commits get new hashes.".to_owned()
+                            "Bonsai rebuilds the branch on the same base with one copy of each change, and only keeps the result if every file comes out the same. Merges on the branch are flattened, and commits after the first copy get new hashes.".to_owned()
                         }
                         DuplicateFix::None(why) => why.clone(),
                     };
@@ -274,6 +300,14 @@ impl Render for DuplicatesDialog {
                         note
                     };
                     body = body.child(div().text_xs().text_color(muted).child(note));
+                }
+                for (first, second) in &found.similar {
+                    body = body.child(div().text_xs().text_color(muted).child(format!(
+                        "“{}” is on the branch twice ({} and {}) but changes different things each time, usually from a conflict resolved while rebasing.",
+                        first.summary,
+                        short(&first.oid),
+                        short(&second.oid)
+                    )));
                 }
             }
         }
@@ -302,12 +336,12 @@ impl Render for DuplicatesDialog {
                     .when(can_remove, |footer| {
                         footer.child(
                             Button::new("duplicates.remove")
-                                .label(if self.removing {
+                                .label(if self.removing.is_some() {
                                     "Removing…"
                                 } else {
                                     "Remove Duplicates"
                                 })
-                                .disabled(self.removing)
+                                .disabled(self.removing.is_some())
                                 .on_click(cx.listener(|this, _, _, cx| this.remove(cx))),
                         )
                     }),

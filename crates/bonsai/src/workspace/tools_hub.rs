@@ -288,7 +288,7 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
             tool(
                 "repository.find-duplicates",
                 "Find Duplicate Commits",
-                "Find changes a branch has twice, often from pulling after a rebase, and take the copies out.",
+                "Find changes the current branch has twice, often from pulling after a rebase, and take the copies out.",
                 LucideIcon::CopyMinus,
             ),
             tool(

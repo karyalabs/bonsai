@@ -94,18 +94,40 @@ fn a_copy_merged_in_earlier_comes_out_with_files_unchanged() {
     let side = run(dir, &["rev-parse", "HEAD"]);
     run(dir, &["switch", "-q", "feature"]);
     commit(dir, "c", "c", "Add c");
+    let c = run(dir, &["rev-parse", "HEAD"]);
     run(dir, &["cherry-pick", &side]);
+    let own_copy = run(dir, &["rev-parse", "HEAD"]);
     run(dir, &["merge", "-q", "--no-edit", "side"]);
     commit(dir, "d", "d", "Add d");
     let before = tree(dir);
+    // Files Git doesn't track stay put: the work tree isn't touched.
+    std::fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+    std::fs::create_dir(dir.join("build")).unwrap();
+    std::fs::write(dir.join("build/out"), "built").unwrap();
+    std::fs::write(dir.join("scratch"), "mine").unwrap();
+    std::fs::write(dir.join("c"), "edited").unwrap();
 
     let found = repository.duplicate_commits("main").unwrap();
     assert_eq!(found.groups.len(), 1);
     assert_eq!(found.groups[0].copies.len(), 2);
+    // The branch's own copy stays, not the one the merge brought.
+    assert_eq!(found.groups[0].copies[0].oid.as_str(), own_copy);
     assert_eq!(found.fix, DuplicateFix::Rebuild);
 
     repository.remove_duplicate_commits("main", &found).unwrap();
     assert_eq!(tree(dir), before);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("build/out")).unwrap(),
+        "built"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("scratch")).unwrap(),
+        "mine"
+    );
+    assert_eq!(std::fs::read_to_string(dir.join("c")).unwrap(), "edited");
+    // Commits up to the first one that moved keep their hashes.
+    assert_eq!(run(dir, &["rev-parse", "HEAD~2"]), c);
+    assert_eq!(run(dir, &["rev-parse", "HEAD~1"]), own_copy);
     assert_eq!(
         run(dir, &["log", "--format=%s", "main..HEAD"]),
         "Add d\nAdd a\nAdd c"
@@ -198,4 +220,29 @@ fn nothing_twice_and_a_moved_branch() {
         .remove_duplicate_commits("main", &found)
         .unwrap_err();
     assert!(error.to_string().contains("changed since"), "{error}");
+}
+
+#[test]
+fn merging_the_rebased_branch_into_the_old_one_keeps_the_rebased_copies() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let repository = repository(dir);
+    commit(dir, "a", "a", "Add a");
+    run(dir, &["branch", "old"]);
+    run(dir, &["switch", "-q", "main"]);
+    commit(dir, "main", "1", "Move main on");
+    run(dir, &["switch", "-q", "feature"]);
+    run(dir, &["rebase", "-q", "main"]);
+    let rebased = run(dir, &["rev-parse", "HEAD"]);
+    run(dir, &["switch", "-q", "old"]);
+    run(dir, &["merge", "-q", "--no-edit", "feature"]);
+
+    let found = repository.duplicate_commits("main").unwrap();
+    assert_eq!(
+        found.fix,
+        DuplicateFix::DropMerge {
+            keep: bonsai_git::Oid::new(rebased.clone())
+        }
+    );
+    assert_eq!(found.groups[0].copies[0].oid.as_str(), rebased);
 }
