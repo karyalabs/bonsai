@@ -560,6 +560,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.readable-diffs",
         "repository.conflict-forecast",
         "repository.export-rules",
+        "repository.prepare-offline",
         "repository.branch-versions",
         "repository.optimize",
         "repository.check",
@@ -8244,4 +8245,55 @@ fn adds_and_removes_export_rules(cx: &mut TestAppContext) {
     dialog.read_with(cx, |dialog, _| {
         assert_eq!(dialog.rules().unwrap().rules.len(), 0);
     });
+}
+
+#[gpui_kit::test]
+fn gets_a_shallow_clone_ready_to_work_offline(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = repository(dir.path(), "origin");
+    let git = Git::locate(None).unwrap();
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+        full.extend_from_slice(args);
+        git.run(&git.command(full).cwd(cwd)).unwrap();
+    };
+    for text in ["one", "two", "three"] {
+        std::fs::write(origin.join("a.txt"), text).unwrap();
+        run(&origin, &["add", "."]);
+        run(&origin, &["commit", "-qm", text]);
+    }
+    let url = format!("file://{}", origin.display());
+    run(dir.path(), &["clone", "-q", "--depth=1", &url, "clone"]);
+    let root = dir.path().join("clone");
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::PrepareOffline);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.offline_dialog().cloned().unwrap()
+    });
+    dialog.read_with(cx, |dialog, _| {
+        let readiness = dialog.readiness().unwrap();
+        assert!(readiness.shallow);
+        assert!(!readiness.ready());
+        let plan = dialog.plan();
+        assert!(plan.fetch && plan.full_history, "{plan:?}");
+    });
+    dialog.update(cx, |dialog, cx| dialog.download(cx));
+    cx.run_until_parked();
+    dialog.read_with(cx, |dialog, _| {
+        let readiness = dialog.readiness().unwrap();
+        assert!(!readiness.shallow);
+        assert!(readiness.ready());
+        assert!(readiness.last_fetch.is_some());
+        assert!(!dialog.plan().full_history);
+    });
+    let log = git
+        .run(&git.command(["rev-list", "--count", "HEAD"]).cwd(&root))
+        .unwrap();
+    assert_eq!(log.stdout_lossy().trim(), "3");
 }

@@ -20,6 +20,7 @@ pub mod learn_resolutions;
 mod local_history;
 mod lost_files;
 mod new_repo;
+mod offline;
 mod only_here;
 mod optimize;
 mod palette;
@@ -50,6 +51,7 @@ pub use learn_resolutions::{LearnResolutionsDialog, LearnResolutionsEvent};
 pub use local_history::{LocalHistoryDialog, LocalHistoryEvent};
 pub use lost_files::{LostFilesDialog, LostFilesEvent, matches_lost_filter, suggested_name};
 pub use new_repo::{NewRepoDialog, NewRepoEvent};
+pub use offline::{OfflineDialog, OfflineEvent, PREPARE_OFFLINE};
 pub use only_here::{OnlyHereDialog, OnlyHereEvent, RepositoryCheck};
 pub use optimize::{OPTIMIZE, OptimizeDialog, OptimizeEvent, OptimizeStatus};
 pub use readable_diffs::{ReadableDiffsDialog, ReadableDiffsEvent};
@@ -274,6 +276,8 @@ pub struct Workspace {
     conflict_forecast_handle: DialogHandle,
     export_rules_handle: DialogHandle,
     export_rules: Option<(Entity<ExportRulesDialog>, Subscription)>,
+    offline_handle: DialogHandle,
+    offline: Option<(Entity<OfflineDialog>, Subscription)>,
     conflict_forecast: Option<(Entity<ConflictForecastDialog>, Subscription)>,
     readable_diffs: Option<(Entity<ReadableDiffsDialog>, Subscription)>,
     learn_resolutions_handle: DialogHandle,
@@ -455,6 +459,8 @@ impl Workspace {
             conflict_forecast_handle: DialogHandle::new(false),
             export_rules_handle: DialogHandle::new(false),
             export_rules: None,
+            offline_handle: DialogHandle::new(false),
+            offline: None,
             conflict_forecast: None,
             readable_diffs: None,
             learn_resolutions_handle: DialogHandle::new(false),
@@ -2733,6 +2739,65 @@ impl Workspace {
             });
             true
         })
+    }
+
+    /// Opens Get Ready to Work Offline for the active repository.
+    pub fn show_offline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| OfflineDialog::new(model, cx));
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &OfflineEvent, window, cx| match event {
+                OfflineEvent::Done => {
+                    this.offline_handle.close(window, cx);
+                    this.offline = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.offline = Some((dialog, events));
+        self.offline_handle.open(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn offline_dialog(&self) -> Option<&Entity<OfflineDialog>> {
+        self.offline.as_ref().map(|(dialog, _)| dialog)
+    }
+
+    fn on_prepare_offline(
+        &mut self,
+        _: &commands::PrepareOffline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_offline(window, cx);
+    }
+
+    fn render_offline(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.offline.popup", "Get Ready to Work Offline", cx)
+            .max_w(px(600.))
+            .when_some(
+                self.offline.as_ref().map(|(dialog, _)| dialog.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog("workspace.offline", &self.offline_handle, popup, window, cx).on_cancel(
+            move |_, _, cx| {
+                let _ = this.update(cx, |workspace, cx| {
+                    workspace.offline = None;
+                    cx.notify();
+                });
+                true
+            },
+        )
     }
 
     /// Opens Readable Diffs for the active repository.
@@ -7275,6 +7340,7 @@ pub fn past_tense(operation: &str) -> String {
         ("Cherry-pick", "Cherry-picked"),
         ("Revert", "Reverted"),
         ("Discard", "Discarded"),
+        ("Download", "Downloaded"),
         ("Stash", "Stashed"),
         ("Apply", "Applied"),
         ("Restore", "Restored"),
@@ -7575,6 +7641,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_readable_diffs))
             .on_action(cx.listener(Self::on_conflict_forecast))
             .on_action(cx.listener(Self::on_export_rules))
+            .on_action(cx.listener(Self::on_prepare_offline))
             .on_action(cx.listener(Self::on_only_here))
             .on_action(cx.listener(Self::on_branch_versions))
             .on_action(cx.listener(Self::on_optimize))
@@ -7668,6 +7735,7 @@ impl Render for Workspace {
             .child(self.render_readable_diffs(window, cx))
             .child(self.render_conflict_forecast(window, cx))
             .child(self.render_export_rules(window, cx))
+            .child(self.render_offline(window, cx))
             .child(self.render_only_here(window, cx))
             .child(self.render_branch_versions(window, cx))
             .child(self.render_optimize(window, cx))
