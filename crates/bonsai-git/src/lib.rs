@@ -20,6 +20,7 @@ mod diff;
 mod dropped;
 mod error;
 mod external_tool;
+mod fetch_scope;
 mod file_mode;
 mod files;
 mod flow;
@@ -94,6 +95,7 @@ pub use diff::{
 pub use dropped::DroppedStash;
 pub use error::{Error, Result};
 pub use external_tool::{EXTERNAL_TOOLS, ExternalTool};
+pub use fetch_scope::FetchScope;
 pub use file_mode::file_is_executable;
 pub use files::{GrepHit, GrepQuery, GrepResults};
 pub use flow::{FlowBranch, FlowConfig, FlowKind};
