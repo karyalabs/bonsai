@@ -340,6 +340,12 @@ pub struct DiffPane {
     remerge: bool,
     /// Leaves out changes that only add or remove blank lines.
     hide_blank: bool,
+    /// Looks for files copied from any file, changed or not.
+    find_copies: bool,
+    /// Git gave up on renames for this diff: too many files changed.
+    renames_skipped: bool,
+    /// Find renames anyway, for this diff only.
+    unlimited_renames: bool,
     /// Leaves out changes whose every line matches this regular expression.
     hide_pattern: Option<String>,
     /// The field for the pattern to hide lines by, while it's open.
@@ -556,6 +562,9 @@ impl DiffPane {
             function_context: crate::settings::get(cx).diff_function_context,
             remerge: false,
             hide_blank: false,
+            find_copies: false,
+            renames_skipped: false,
+            unlimited_renames: false,
             hide_pattern: None,
             pattern_editor: None,
             pattern_error: None,
@@ -1036,6 +1045,8 @@ impl DiffPane {
         self.stash_time = None;
         self.show_ending_lines = false;
         self.show_raw = false;
+        self.unlimited_renames = false;
+        self.renames_skipped = false;
         // The last file's words would show under this one's title.
         self.words = None;
         self.target = target;
@@ -1083,6 +1094,8 @@ impl DiffPane {
             ignore_blank_lines: self.hide_blank,
             ignore_matching: self.hide_pattern.clone(),
             no_textconv: self.show_raw,
+            find_copies: self.find_copies,
+            unlimited_renames: self.unlimited_renames,
             max_bytes: if any_size {
                 None
             } else {
@@ -1121,10 +1134,16 @@ impl DiffPane {
         let mark_moved = crate::settings::get(cx).diff_mark_moved;
         let ignore_indent = self.whitespace != Whitespace::Show;
         self.moved_generation += 1;
+        let skipped_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let renames_skipped = skipped_flag.clone();
         let task = cx.background_spawn(async move {
             repository
-                .diff(&target, options)
+                .diff_noting(&target, options)
                 .map_err(|e| e.to_string())
+                .map(|(output, skipped)| {
+                    renames_skipped.store(skipped, std::sync::atomic::Ordering::Relaxed);
+                    output
+                })
                 .and_then(|output| match output {
                     DiffOutput::Patch(patch) => DiffFile::parse(&patch)
                         .map(|files| Ok((files, patch)))
@@ -1188,6 +1207,7 @@ impl DiffPane {
                 }
                 this.details = details;
                 this.stash_time = stash_time;
+                this.renames_skipped = skipped_flag.load(std::sync::atomic::Ordering::Relaxed);
                 this.loaded_remerge = loaded_remerge;
                 this.patch = None;
                 this.hunks = DiffHunks::default();
@@ -1647,6 +1667,16 @@ impl DiffPane {
                     let _ = pane.update(cx, |pane, cx| pane.set_show_words(!show_words, cx));
                 }),
         );
+        let find_copies = self.find_copies;
+        let pane = cx.entity().downgrade();
+        items.push(
+            MenuItem::new("diff.more.copies", "Find Copied Files")
+                .description("From any file, not only changed ones; slower")
+                .checked(find_copies)
+                .on_click(move |_, _, cx| {
+                    let _ = pane.update(cx, |pane, cx| pane.set_find_copies(!find_copies, cx));
+                }),
+        );
         items.push(MenuItem::separator());
         let hide_blank = self.hide_blank;
         let pane = cx.entity().downgrade();
@@ -1735,6 +1765,23 @@ impl DiffPane {
             (false, Some(pattern)) => Some(format!("lines matching {pattern}")),
             (true, Some(pattern)) => Some(format!("blank lines or lines matching {pattern}")),
         }
+    }
+
+    /// Looks for copied files too, or stops.
+    pub fn set_find_copies(&mut self, find: bool, cx: &mut Context<Self>) {
+        if self.find_copies != find {
+            self.find_copies = find;
+            self.load(false, cx);
+        }
+        self.rebuild_more(cx);
+        cx.notify();
+    }
+
+    /// Finds renames in this diff however many files changed.
+    pub fn find_all_renames(&mut self, cx: &mut Context<Self>) {
+        self.unlimited_renames = true;
+        self.load(false, cx);
+        cx.notify();
     }
 
     /// Leaves out changes that only add or remove blank lines, or stops.
@@ -4272,6 +4319,41 @@ impl Render for DiffPane {
                                     .text_color(c.muted_foreground),
                             )
                             .child(label),
+                    )
+                },
+            )
+            .when(
+                self.renames_skipped
+                    && !self.unlimited_renames
+                    && matches!(self.status, PaneStatus::Ready),
+                |this| {
+                    this.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_sm()
+                            .text_color(c.muted_foreground)
+                            .child(
+                                lucide(LucideIcon::FileSearch)
+                                    .size(px(14.))
+                                    .flex_none()
+                                    .text_color(c.muted_foreground),
+                            )
+                            .child(div().flex_1().min_w_0().child(
+                                "So many files changed that Git didn't look for renamed files: they show as deleted and added.",
+                            ))
+                            .child(
+                                Button::new("diff.renames")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .label("Find Renames")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.find_all_renames(cx);
+                                    })),
+                            ),
                     )
                 },
             )
