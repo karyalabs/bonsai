@@ -26,8 +26,9 @@ use super::{
     rows::{Row, focused_of, hash_of},
 };
 
-/// How long after a read of the line comments failed they are read
-/// again, the first time: later after each further failure.
+/// How often the line comments would be read with all well: the first
+/// read again after one failed waits twice this (40 s), and each further
+/// failure doubles it (see [`super::watch::Watch::wait`]).
 const REVIEW_RETRY: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,8 +217,10 @@ impl HostedView {
                     Ok(comments) => {
                         this.line_comments.insert(number, comments);
                         this.review_stale.remove(&number);
-                        this.review_watch.succeeded();
-                        this.review_retry = None;
+                        // Only this pull request's: another's read
+                        // again still waits for its own.
+                        this.review_watch.remove(&number);
+                        this.review_retry.remove(&number);
                     }
                     // The files still show, with the line comments as
                     // they were last read and a line saying so. Before,
@@ -233,7 +236,8 @@ impl HostedView {
     /// Reading pull request `number`'s line comments failed with
     /// `error`: says so over its files, and reads them again by itself
     /// when that may work (the network's trouble, the host's, or a rate
-    /// limit), later each time, while its files still show.
+    /// limit), later each time: at once if its files show when the wait
+    /// is over, otherwise as they next show.
     fn line_comments_failed(
         &mut self,
         number: u64,
@@ -242,29 +246,33 @@ impl HostedView {
     ) {
         self.review_stale.insert(number, error.to_string().into());
         let now = cx.background_executor().now();
-        let again = self
-            .review_watch
-            .failed(error, REVIEW_RETRY, super::watch::epoch_now(), now);
+        let watch = self.review_watch.entry(number).or_default();
+        let again = watch.failed(error, REVIEW_RETRY, super::watch::epoch_now(), now);
         if !again {
-            self.review_retry = None;
+            self.review_retry.remove(&number);
             return;
         }
-        let wait = self.review_watch.wait(REVIEW_RETRY);
-        self.review_retry = Some(cx.spawn(async move |this, cx| {
+        let wait = watch.wait(REVIEW_RETRY);
+        let retry = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |this, cx| {
-                // Only what still shows, and wasn't read since.
+                // Not if they were read since.
+                if !this.review_stale.contains_key(&number) {
+                    return;
+                }
+                // Read again as they next show, if they don't now: before,
+                // a pull request left meanwhile kept its line for good.
+                this.invalidate(number, fresh::Part::Review);
                 if this.shown
                     && this.selected == Some(number)
                     && this.section == DetailSection::Files
-                    && this.review_stale.contains_key(&number)
                 {
-                    this.invalidate(number, fresh::Part::Review);
                     this.load_files(cx);
-                    cx.notify();
                 }
+                cx.notify();
             });
-        }));
+        });
+        self.review_retry.insert(number, retry);
     }
 
     /// Why pull request `number`'s line comments are as they were last

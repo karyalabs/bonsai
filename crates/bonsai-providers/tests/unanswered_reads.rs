@@ -11,7 +11,7 @@ use bonsai_providers::{
     AzureDevOps, Bitbucket, Error, GitHub, GitLab, Gitea, MergeBlocker, Method, Provider, Response,
 };
 use futures::executor::block_on;
-use recorded::{Recorded, json, with_header};
+use recorded::{Recorded, json, unreachable, with_header};
 
 /// Answers a host gives when it won't say: the part is left out.
 fn wont_say() -> Vec<Response> {
@@ -37,6 +37,20 @@ fn no_answer(host: &str) -> Vec<(Response, Error)> {
         (
             with_header(json(429, ""), "Retry-After", "60"),
             Error::RateLimited(String::new(), None),
+        ),
+        // A sign-in that's refused: the part isn't known to be missing.
+        // (Said as OAuth does for a token that expired, so GitLab
+        // doesn't ask whose it is.)
+        (
+            json(401, r#"{"error":"invalid_token"}"#),
+            Error::Unauthorized(host.to_owned()),
+        ),
+        (
+            unreachable(),
+            Error::Network {
+                host: host.to_owned(),
+                message: "connection refused".to_owned(),
+            },
         ),
     ]
 }
@@ -260,30 +274,120 @@ fn github_statuses_that_werent_answered_fail_the_checks_read() {
     );
 }
 
+const GITHUB_COMMENTS: &str =
+    "https://api.github.com/repos/ada/engine/pulls/7/comments?per_page=100";
+const GITHUB_GRAPHQL: &str = "https://api.github.com/graphql";
+const RESOLVED: &str = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T_1","isResolved":true,"comments":{"nodes":[{"databaseId":104}]}}]}}}}}"#;
+
+/// Pull request 7's line comments, with GraphQL answering `threads` a
+/// page at a time.
+fn github_line_comments(
+    threads: Vec<Response>,
+) -> (Recorded, Result<Vec<bonsai_providers::LineComment>, Error>) {
+    let mut script = vec![get(
+        GITHUB_COMMENTS,
+        r#"[{"id":104,"path":"src/a.rs","line":12,"side":"RIGHT","user":{"login":"grace"},"body":"Rename?","created_at":"2026-11-12T09:00:00Z"}]"#,
+    )];
+    script.extend(
+        threads
+            .into_iter()
+            .map(|answer| (Method::Post, GITHUB_GRAPHQL.to_owned(), answer)),
+    );
+    let client = Recorded::new(
+        script
+            .iter()
+            .map(|(method, url, response)| (*method, url.as_str(), response.clone()))
+            .collect(),
+    );
+    let read = block_on(GitHub::new(&client).line_comments("t", "ada/engine", 7));
+    (client, read)
+}
+
 #[test]
 fn github_threads_that_werent_answered_fail_the_line_comments_read() {
-    let script = [
-        get(
-            "https://api.github.com/repos/ada/engine/pulls/7/comments?per_page=100",
-            r#"[{"id":104,"path":"src/a.rs","line":12,"side":"RIGHT","user":{"login":"grace"},"body":"Rename?","created_at":"2026-11-12T09:00:00Z"}]"#,
-        ),
+    let (_, read) = github_line_comments(vec![json(200, RESOLVED)]);
+    assert!(read.unwrap()[0].resolved);
+    // Before, a resolved thread came back as an open one.
+    let mut failures = no_answer("github.com");
+    failures.extend([
+        // GraphQL's own rate limit, answered with 200.
         (
-            Method::Post,
-            "https://api.github.com/graphql".to_owned(),
             json(
                 200,
-                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T_1","isResolved":true,"comments":{"nodes":[{"databaseId":104}]}}]}}}}}"#,
+                r#"{"data":null,"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded for user ID 1."}]}"#,
             ),
+            Error::RateLimited(String::new(), None),
         ),
-    ];
-    // Before, a resolved thread came back as an open one.
-    each_answer(
-        "github.com",
-        &script,
-        1,
-        |client| block_on(GitHub::new(client).line_comments("t", "ada/engine", 7)),
-        |comments| assert_eq!(comments.len(), 1),
-    );
+        // GitHub's trouble, said in GraphQL.
+        (
+            json(
+                200,
+                r#"{"data":null,"errors":[{"message":"Something went wrong while executing your query."}]}"#,
+            ),
+            Error::Rejected("Something went wrong while executing your query.".to_owned()),
+        ),
+        // Something that isn't an answer.
+        (
+            json(200, "<html>Sign in</html>"),
+            Error::Parse {
+                host: "github.com".to_owned(),
+                message: String::new(),
+            },
+        ),
+    ]);
+    let same = |failed: &Error, error: &Error| match (failed, error) {
+        (Error::RateLimited(..), Error::RateLimited(..))
+        | (Error::Parse { .. }, Error::Parse { .. }) => {}
+        _ => assert_eq!(failed, error),
+    };
+    for (answer, error) in failures {
+        let (client, read) = github_line_comments(vec![answer.clone()]);
+        let failed = read.expect_err("a host that didn't answer fails the read");
+        same(&failed, &error);
+        assert!(client.finished(), "{failed:?}");
+        // On a later page too.
+        let first = RESOLVED.replace(
+            r#""reviewThreads":{"#,
+            r#""reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"c1"},"#,
+        );
+        let (client, read) = github_line_comments(vec![json(200, &first), answer]);
+        let failed = read.expect_err("a later page that didn't answer fails the read");
+        same(&failed, &error);
+        assert!(client.finished(), "{failed:?}");
+    }
+    // GitHub won't say, there or for this token: the threads show as
+    // open.
+    for answer in [
+        json(404, r#"{"message":"Not Found"}"#),
+        json(403, r#"{"message":"403 Forbidden"}"#),
+        with_header(
+            with_header(
+                json(
+                    403,
+                    r#"{"message":"Your token has not been granted the required scopes."}"#,
+                ),
+                "X-Accepted-OAuth-Scopes",
+                "repo",
+            ),
+            "X-OAuth-Scopes",
+            "read:user",
+        ),
+        json(
+            200,
+            r#"{"data":{"repository":null},"errors":[{"type":"NOT_FOUND","message":"Could not resolve to a Repository with the name 'ada/engine'."}]}"#,
+        ),
+        json(
+            200,
+            r#"{"data":{"repository":null},"errors":[{"type":"FORBIDDEN","message":"Resource not accessible by integration"}]}"#,
+        ),
+    ] {
+        let status = answer.status;
+        let (client, read) = github_line_comments(vec![answer]);
+        let comments = read.unwrap_or_else(|error| panic!("{status}: {error:?}"));
+        assert_eq!(comments.len(), 1);
+        assert!(!comments[0].resolved);
+        assert!(client.finished(), "{status}");
+    }
 }
 
 const GITEA: &str = "https://codeberg.org/api/v1/repos/ada/engine";
@@ -400,9 +504,6 @@ fn a_bitbucket_diff_that_wasnt_answered_fails_the_files_read() {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "a.md");
     };
-    let mut wont = wont_say();
-    // A diff with nothing in it is read as one, not refused.
-    wont.pop();
     each_answer("bitbucket.org", &script, 1, files, no_lines);
     // A diff too large to make is Bitbucket's 555: the files still list.
     let mut script: Vec<(Method, &str, Response)> = script
@@ -445,4 +546,131 @@ fn azure_policies_that_werent_answered_fail_the_merge_read() {
             assert_eq!(readiness.blockers, Vec::new());
         },
     );
+}
+
+#[test]
+fn a_gitea_diff_that_wasnt_answered_fails_the_files_read() {
+    let script = [
+        get(
+            format!("{GITEA}/pulls/7/files?limit=100"),
+            r#"[{"filename":"a.md","status":"changed","additions":1,"deletions":0}]"#,
+        ),
+        get(
+            format!("{GITEA}/pulls/7.diff"),
+            "diff --git a/a.md b/a.md\n--- a/a.md\n+++ b/a.md\n@@ -1 +1,2 @@\n x\n+y\n",
+        ),
+    ];
+    let files = |answer: Response| {
+        let mut script: Vec<(Method, &str, Response)> = script
+            .iter()
+            .map(|(m, u, r)| (*m, u.as_str(), r.clone()))
+            .collect();
+        script[1].2 = answer;
+        let client = Recorded::new(script);
+        let read =
+            block_on(Gitea::new(&client, "codeberg.org").changed_files("t", "ada/engine", 7));
+        assert!(client.finished());
+        read
+    };
+    assert!(files(script[1].2.clone()).unwrap()[0].patch.is_some());
+    // A gateway or a server down for now: asked again later, it may
+    // answer.
+    let mut failures = no_answer("codeberg.org");
+    for status in [503, 504] {
+        failures.push((
+            json(status, ""),
+            Error::Status {
+                host: "codeberg.org".to_owned(),
+                status,
+            },
+        ));
+    }
+    for (answer, error) in failures {
+        let failed = files(answer).expect_err("a diff that wasn't answered fails the read");
+        match (&failed, &error) {
+            (Error::RateLimited(..), Error::RateLimited(..)) => {}
+            _ => assert_eq!(failed, error),
+        }
+    }
+    // Gitea's answer, such as a 500 for a diff too large to make: the
+    // files list without their lines. Before, the whole Files tab failed.
+    for answer in [
+        json(500, ""),
+        json(404, r#"{"message":"404 Not Found"}"#),
+        json(403, r#"{"message":"403 Forbidden"}"#),
+    ] {
+        let status = answer.status;
+        let listed = files(answer).unwrap_or_else(|error| panic!("{status}: {error:?}"));
+        assert_eq!(listed.len(), 1, "{status}");
+        assert_eq!(listed[0].path, "a.md");
+        assert_eq!(listed[0].patch, None, "{status}");
+    }
+}
+
+/// A host whose `next` leads back to a page already read, or past the
+/// last comment, isn't read on and on: Bitbucket's comments stop there.
+#[test]
+fn bitbucket_comments_stop_at_a_page_already_read_or_an_empty_one() {
+    let repo = "https://api.bitbucket.org/2.0/repositories/analytical/engine";
+    let first = format!("{repo}/pullrequests/12/comments?pagelen=100&sort=created_on");
+    let second = format!("{first}&page=2");
+    let comment = |id: u64| {
+        format!(
+            r#"{{"id":{id},"content":{{"raw":"Why?"}},"user":{{"display_name":"Grace","nickname":"grace"}},"created_on":"2026-11-12T09:00:00Z","inline":{{"path":"a.md","to":1}}}}"#
+        )
+    };
+    let comments = |script: Vec<(Method, &str, Response)>| {
+        let client = Recorded::new(script);
+        let read =
+            block_on(Bitbucket::new(&client).line_comments("t", "analytical/engine", 12)).unwrap();
+        assert!(client.finished());
+        read.len()
+    };
+    // The second page's `next` is the first again.
+    let script = vec![
+        (
+            Method::Get,
+            first.as_str(),
+            json(
+                200,
+                &format!(r#"{{"values":[{}],"next":"{second}"}}"#, comment(1)),
+            ),
+        ),
+        (
+            Method::Get,
+            second.as_str(),
+            json(
+                200,
+                &format!(r#"{{"values":[{}],"next":"{first}"}}"#, comment(2)),
+            ),
+        ),
+    ];
+    assert_eq!(comments(script), 2);
+    // A page that names itself as the next.
+    let script = vec![(
+        Method::Get,
+        first.as_str(),
+        json(
+            200,
+            &format!(r#"{{"values":[{}],"next":"{first}"}}"#, comment(1)),
+        ),
+    )];
+    assert_eq!(comments(script), 1);
+    // An empty page with a `next` all the same.
+    let script = vec![
+        (
+            Method::Get,
+            first.as_str(),
+            json(
+                200,
+                &format!(r#"{{"values":[{}],"next":"{second}"}}"#, comment(1)),
+            ),
+        ),
+        (
+            Method::Get,
+            second.as_str(),
+            json(200, &format!(r#"{{"values":[],"next":"{second}&more=1"}}"#)),
+        ),
+    ];
+    assert_eq!(comments(script), 1);
 }

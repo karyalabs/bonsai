@@ -187,7 +187,9 @@ impl<C: HttpClient> GitLab<C> {
             return Ok(());
         }
         match self.error(&response) {
-            Error::Unauthorized(_) => Err(self.refused_or_expired(&asked, token).await),
+            Error::Unauthorized(_) if !token_refused(&response.body) => {
+                Err(self.refused_or_expired(&asked, token).await)
+            }
             error => Err(error),
         }
     }
@@ -197,13 +199,23 @@ impl<C: HttpClient> GitLab<C> {
     /// same body: a merge the account isn't allowed to make, say, as much
     /// as a token that expired. Its own advice is to ask who the token
     /// belongs to (see [`Self::refused_or_expired`]).
+    ///
+    /// A 401 whose body says the token itself is no good (OAuth's
+    /// `"error":"invalid_token"`, as for one that expired) is the
+    /// sign-in's at once, with no need to ask.
     async fn send(&self, request: Request, token: Option<&str>) -> Result<Response> {
         let asked = Asked::of(&request);
-        match (self.send_as_is(request, token).await, token) {
-            (Err(Error::Unauthorized(_)), Some(token)) if !self.asks_who(&asked) => {
+        let response = self.send_unread(request, token).await?;
+        if response.is_success() {
+            return Ok(response);
+        }
+        match (self.error(&response), token) {
+            (Error::Unauthorized(_), Some(token))
+                if !self.asks_who(&asked) && !token_refused(&response.body) =>
+            {
                 Err(self.refused_or_expired(&asked, token).await)
             }
-            (answer, _) => answer,
+            (error, _) => Err(error),
         }
     }
 
@@ -234,6 +246,17 @@ impl<C: HttpClient> GitLab<C> {
 
     /// Sends `request` and reads any 401 as the sign-in's.
     async fn send_as_is(&self, request: Request, token: Option<&str>) -> Result<Response> {
+        let response = self.send_unread(request, token).await?;
+        if response.is_success() {
+            Ok(response)
+        } else {
+            Err(self.error(&response))
+        }
+    }
+
+    /// Sends `request`, and gives back whatever GitLab answered: only no
+    /// answer at all is an error.
+    async fn send_unread(&self, request: Request, token: Option<&str>) -> Result<Response> {
         let mut request = request
             .header("Accept", "application/json")
             .header("User-Agent", "Bonsai");
@@ -246,15 +269,10 @@ impl<C: HttpClient> GitLab<C> {
         } else {
             self.client.send(request)
         };
-        let response = sent.await.map_err(|message| Error::Network {
+        sent.await.map_err(|message| Error::Network {
             host: self.host.clone(),
             message,
-        })?;
-        if response.is_success() {
-            Ok(response)
-        } else {
-            Err(self.error(&response))
-        }
+        })
     }
 
     /// Every page of a list from `first`, following `Link: rel="next"` for
@@ -494,6 +512,15 @@ fn merge_refusal(error: Error) -> Error {
 /// The scopes, any one of them, that GitLab's `insufficient_scope` refusal
 /// says would allow the request: `{"error": "insufficient_scope",
 /// "scope": "api read_api"}`.
+/// Whether a 401's `body` says the token itself is no good: OAuth's
+/// `"error":"invalid_token"`, which GitLab answers for a token that
+/// expired or was revoked, and never for a request the account may not
+/// make.
+fn token_refused(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body)
+        .is_ok_and(|body| body.get("error").and_then(Value::as_str) == Some("invalid_token"))
+}
+
 fn insufficient_scope(body: &[u8]) -> Option<Vec<String>> {
     let body: Value = serde_json::from_slice(body).ok()?;
     (body.get("error")?.as_str()? == "insufficient_scope").then_some(())?;

@@ -375,17 +375,27 @@ impl<C: HttpClient> Bitbucket<C> {
     /// `url` and the pages after it: up to [`COMMENT_PAGES`] of them, and
     /// only while they stay on Bitbucket's API, since the token goes
     /// along. One list holds the conversation's comments and the diff's,
-    /// so the first page alone can miss all of either.
-    async fn every_comment(&self, token: &str, mut url: String) -> Result<Vec<CommentBody>> {
+    /// so the first page alone can miss all of either. A page with
+    /// nothing on it, or one whose `next` is a page already read, is the
+    /// last: a host that sends the same page over isn't read again.
+    async fn every_comment(&self, token: &str, url: String) -> Result<Vec<CommentBody>> {
         let mut comments = Vec::new();
-        for _ in 0..COMMENT_PAGES {
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let page: Values<CommentBody> = parse(&response.body)?;
-            comments.extend(page.values);
-            match page.next {
-                Some(next) if is_api_url(&next) => url = next,
-                _ => break,
+        let mut read = std::collections::HashSet::new();
+        let mut url = Some(url);
+        while let Some(this) = url.take() {
+            if read.len() == COMMENT_PAGES {
+                break;
             }
+            let response = self.send(Request::get(this.clone()), Some(token)).await?;
+            read.insert(this);
+            let page: Values<CommentBody> = parse(&response.body)?;
+            if page.values.is_empty() {
+                break;
+            }
+            comments.extend(page.values);
+            url = page
+                .next
+                .filter(|next| is_api_url(next) && !read.contains(next));
         }
         Ok(comments)
     }

@@ -1140,8 +1140,12 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 )
                 .await?;
             // The files list has no hunks; the pull request's diff does.
-            // A diff that wasn't answered fails the read: without it the
-            // files would show with no lines, as if that were the answer.
+            // A diff that wasn't answered (the network, a rate limit, a
+            // sign-in refused, a gateway or a server that's down for now)
+            // fails the read: without it the files would show with no
+            // lines, as if that were the answer. Any other refusal, such
+            // as a 500 from a diff too large for Gitea to make, is its
+            // answer: the files show without their lines.
             let diff = match self
                 .send(
                     Request::get(format!("{}/pulls/{number}.diff", self.repo_url(full_name)?)),
@@ -1150,7 +1154,14 @@ impl<C: HttpClient> Provider for Gitea<C> {
                 .await
             {
                 Ok(response) => String::from_utf8_lossy(&response.body).into_owned(),
-                Err(error) if error.is_no_answer() => return Err(error),
+                Err(
+                    error @ (Error::Network { .. }
+                    | Error::RateLimited(..)
+                    | Error::Unauthorized(_)
+                    | Error::Status {
+                        status: 502..=504, ..
+                    }),
+                ) => return Err(error),
                 Err(_) => String::new(),
             };
             let hunks = split_diff(&diff);

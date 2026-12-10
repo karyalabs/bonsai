@@ -302,6 +302,24 @@ fn a_401_with_a_token_that_no_longer_works_is_an_expired_sign_in() {
     assert!(client.finished());
 }
 
+/// An OAuth token GitLab says is no good (`invalid_token`, as when it
+/// expired) is the sign-in's at once: `/user` isn't asked, which would
+/// only say so again.
+#[test]
+fn a_401_for_an_invalid_oauth_token_is_an_expired_sign_in_without_asking() {
+    let client = Recorded::new(vec![(
+        Method::Put,
+        MERGE,
+        json(
+            401,
+            r#"{"error":"invalid_token","error_description":"Token is expired. You can either do re-authorization or token refresh."}"#,
+        ),
+    )]);
+    assert_eq!(merge(&client), Error::Unauthorized("gitlab.com".into()));
+    assert_eq!(client.requests().len(), 1);
+    assert!(client.finished());
+}
+
 /// Whether the token works couldn't be asked: neither is claimed. The
 /// trouble asking is what's said, and asking again later may tell.
 #[test]

@@ -88,8 +88,18 @@ fn a_list_gitlab_refuses_with_401_offers_sign_in_only_for_a_dead_token(cx: &mut 
     fake.host.take();
     view.update(cx, HostedView::reload);
     settle(cx);
+    let user = "GET https://gitlab.com/api/v4/user".to_owned();
+    let sent = asked(&fake.host.take(), api(KIND));
+    assert!(sent.contains(&user), "the token is checked: {sent:?}");
     view.read_with(cx, |view, _| {
         assert!(!view.sign_in_expired(), "{:?}", view.error());
+        // Over the rows read before, which stay.
+        let error = view.list_stale().expect("the refusal shows").to_owned();
+        assert!(
+            error.contains("doesn't allow this account to read this"),
+            "{error:?}"
+        );
+        assert!(!error.contains("expired"), "{error:?}");
     });
     // Its token dead, Sign In Again is offered in the list's place.
     fake.host.recover();
@@ -97,6 +107,8 @@ fn a_list_gitlab_refuses_with_401_offers_sign_in_only_for_a_dead_token(cx: &mut 
     fake.host.fail("/api/v4/user", 1, 401, &[]);
     view.update(cx, HostedView::reload);
     settle(cx);
+    let sent = asked(&fake.host.take(), api(KIND));
+    assert!(sent.contains(&user), "the token is checked: {sent:?}");
     view.read_with(cx, |view, _| {
         assert!(view.sign_in_expired());
         let error = view.error().expect("the list says why").to_string();
