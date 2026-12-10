@@ -14,47 +14,49 @@ pub struct FolderShare {
     pub weight: usize,
 }
 
-/// The most folders shown before the rest are grouped.
-const MOST: usize = 6;
+/// The most shares shown before the rest are grouped.
+const MAX_SHARES: usize = 6;
 
 /// The folder `path` is in, `depth` levels down; files higher up are in
 /// their own folder.
-fn folder_at(path: &str, depth: usize) -> String {
-    let parts: Vec<&str> = path.split('/').collect();
-    let folders = &parts[..parts.len().saturating_sub(1)];
-    folders[..folders.len().min(depth)].join("/")
+fn folder_at(path: &str, depth: usize) -> &str {
+    let Some(end) = path.rfind('/') else {
+        return "";
+    };
+    let folders = &path[..end];
+    folders
+        .match_indices('/')
+        .nth(depth.saturating_sub(1))
+        .map_or(folders, |(at, _)| &folders[..at])
 }
 
 /// `members` (indices into `files`) grouped by their folder `depth` levels
 /// down.
 fn group(files: &[(&str, usize)], members: &[usize], depth: usize) -> Vec<FolderShare> {
     let mut shares: Vec<FolderShare> = Vec::new();
+    let mut by_folder: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for &ix in members {
         let (path, weight) = files[ix];
         let folder = folder_at(path, depth);
-        match shares
-            .iter_mut()
-            .find(|share| share.folder.as_deref() == Some(folder.as_str()))
-        {
-            Some(share) => {
-                share.files.push(ix);
-                share.weight += weight;
-            }
-            None => shares.push(FolderShare {
-                folder: Some(folder),
-                files: vec![ix],
-                weight,
-            }),
-        }
+        let at = *by_folder.entry(folder).or_insert_with(|| {
+            shares.push(FolderShare {
+                folder: Some(folder.to_owned()),
+                files: Vec::new(),
+                weight: 0,
+            });
+            shares.len() - 1
+        });
+        shares[at].files.push(ix);
+        shares[at].weight += weight;
     }
     shares
 }
 
 /// `files` (path, lines changed) by folder, largest first. Starts at the
-/// top folders, then opens up a folder holding most of the change, such
-/// as `crates/`, while that splits it, so the map says something. Empty
-/// when the change is all in one folder or has fewer than `min_files`
-/// files.
+/// top folders, then opens up big folders, such as `crates/`, so the map
+/// says something: one holding half the change or more always, and one
+/// holding a quarter while the map stays small. Empty when the change has
+/// fewer than `min_files` files or can't be split.
 #[must_use]
 pub fn change_map(files: &[(String, usize)], min_files: usize) -> Vec<FolderShare> {
     if files.len() < min_files {
@@ -66,35 +68,39 @@ pub fn change_map(files: &[(String, usize)], min_files: usize) -> Vec<FolderShar
         .collect();
     let total: usize = weighted.iter().map(|(_, weight)| weight).sum();
     let all: Vec<usize> = (0..weighted.len()).collect();
-    // Each share with the depth it was grouped at.
-    let mut shares: Vec<(FolderShare, usize)> = group(&weighted, &all, 1)
+    // Each share with the depth it was grouped at, and whether it can't be
+    // opened further.
+    let mut shares: Vec<(FolderShare, usize, bool)> = group(&weighted, &all, 1)
         .into_iter()
-        .map(|share| (share, 1))
+        .map(|share| (share, 1, false))
         .collect();
     loop {
-        shares.sort_by(|(a, _), (b, _)| b.weight.cmp(&a.weight).then(a.folder.cmp(&b.folder)));
-        let (largest, depth) = shares[0].clone();
-        // Open only a folder with most of the change (60%), or all of it.
-        if shares.len() > 1 && largest.weight * 5 < total * 3 {
+        shares.sort_by(|(a, ..), (b, ..)| b.weight.cmp(&a.weight).then(a.folder.cmp(&b.folder)));
+        let Some(at) = shares.iter().position(|(.., done)| !done) else {
             break;
-        }
+        };
+        let (largest, depth, _) = shares[at].clone();
         let split = group(&weighted, &largest.files, depth + 1);
         // Files right in the folder: nothing further down to open.
         if split.len() == 1 && split[0].folder == largest.folder {
+            shares[at].2 = true;
+            continue;
+        }
+        let dominant = shares.len() == 1 || largest.weight * 2 >= total;
+        let fits = shares.len() - 1 + split.len() <= MAX_SHARES;
+        if !(dominant || (fits && largest.weight * 4 >= total)) {
             break;
         }
-        if split.len() > 1 && shares.len() - 1 + split.len() > MOST {
-            break;
-        }
-        shares.remove(0);
-        shares.extend(split.into_iter().map(|share| (share, depth + 1)));
+        shares.remove(at);
+        shares.extend(split.into_iter().map(|share| (share, depth + 1, false)));
     }
-    let mut shares: Vec<FolderShare> = shares.into_iter().map(|(share, _)| share).collect();
+    let mut shares: Vec<FolderShare> = shares.into_iter().map(|(share, ..)| share).collect();
     if shares.len() < 2 {
         return Vec::new();
     }
-    if shares.len() > MOST {
-        let rest = shares.split_off(MOST - 1);
+    // Fold the rest, unless that is a single share.
+    if shares.len() > MAX_SHARES + 1 {
+        let rest = shares.split_off(MAX_SHARES - 1);
         shares.push(FolderShare {
             folder: None,
             files: rest.iter().flat_map(|share| share.files.clone()).collect(),
@@ -102,6 +108,23 @@ pub fn change_map(files: &[(String, usize)], min_files: usize) -> Vec<FolderShar
         });
     }
     shares
+}
+
+/// Whole percentages of `weights` that add up to 100 (largest remainder).
+#[must_use]
+pub fn percentages(weights: &[usize]) -> Vec<usize> {
+    let total: usize = weights.iter().sum();
+    if total == 0 {
+        return vec![0; weights.len()];
+    }
+    let mut percents: Vec<usize> = weights.iter().map(|w| w * 100 / total).collect();
+    let mut order: Vec<usize> = (0..weights.len()).collect();
+    order.sort_by_key(|&ix| std::cmp::Reverse(weights[ix] * 100 % total));
+    let short = 100 - percents.iter().sum::<usize>();
+    for &ix in order.iter().take(short) {
+        percents[ix] += 1;
+    }
+    percents
 }
 
 #[cfg(test)]
@@ -155,6 +178,7 @@ mod tests {
                 ("d/1", 6),
                 ("e/1", 1),
                 ("f/1", 1),
+                ("g/1", 1),
             ]),
             2,
         );
@@ -163,7 +187,22 @@ mod tests {
             vec![Some("a"), Some("b"), Some("c"), Some("d"), Some(""), None]
         );
         assert_eq!(map[4].files, vec![0]);
-        assert_eq!(map[5].files, vec![5, 6]);
+        assert_eq!(map[5].files, vec![5, 6, 7]);
+        // A single share past the limit is shown, not folded.
+        let map = change_map(
+            &files(&[
+                ("a/1", 9),
+                ("b/1", 8),
+                ("c/1", 7),
+                ("d/1", 6),
+                ("e/1", 5),
+                ("f/1", 4),
+                ("g/1", 3),
+            ]),
+            2,
+        );
+        assert_eq!(map.len(), 7);
+        assert!(map.iter().all(|share| share.folder.is_some()));
     }
 
     #[test]
@@ -210,5 +249,51 @@ mod tests {
             2,
         );
         assert_eq!(folders(&map), vec![Some("src/ui"), Some("src/git")]);
+    }
+
+    #[test]
+    fn opens_a_dominant_folder_even_past_the_limit() {
+        let mut list: Vec<(String, usize)> = ["a", "b", "c", "d", "e", "f", "g", "h"]
+            .iter()
+            .map(|name| (format!("src/{name}/x.rs"), 10))
+            .collect();
+        list.push(("README.md".to_owned(), 1));
+        let map = change_map(&list, 2);
+        assert_eq!(map.len(), 6);
+        assert_eq!(map[0].folder.as_deref(), Some("src/a"));
+        assert_eq!(map[5].folder, None);
+        assert_eq!(map[5].files.len(), 4);
+    }
+
+    #[test]
+    fn opens_past_a_big_share_that_cant_split() {
+        let map = change_map(
+            &files(&[
+                ("Cargo.lock", 500),
+                ("crates/git/a.rs", 100),
+                ("crates/app/b.rs", 90),
+                ("docs/c.md", 5),
+            ]),
+            2,
+        );
+        assert_eq!(
+            folders(&map),
+            vec![
+                Some(""),
+                Some("crates/git"),
+                Some("crates/app"),
+                Some("docs")
+            ]
+        );
+    }
+
+    #[test]
+    fn percentages_add_up() {
+        assert_eq!(
+            percentages(&[790, 160, 30, 20, 10]).iter().sum::<usize>(),
+            100
+        );
+        assert_eq!(percentages(&[1, 1, 1]), vec![34, 33, 33]);
+        assert_eq!(percentages(&[1000, 1]), vec![100, 0]);
     }
 }

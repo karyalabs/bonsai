@@ -67,6 +67,10 @@ pub const NOTE_OPERATION: &str = "Note on ";
 /// The fewest files a commit needs for its change map.
 const MAP_MIN_FILES: usize = 4;
 
+/// A change map share, by its folder (`None` for the rest).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MapShare(Option<String>);
+
 /// Names of the operations that turn readable diffs on or off, which
 /// change how every diff shows.
 pub const READABLE_OPERATION: &str = "Readable diffs: ";
@@ -423,9 +427,11 @@ pub struct DiffPane {
     readable_error: Option<SharedString>,
     /// Takes the keyboard from a button that goes away when clicked.
     focus: gpui_kit::FocusHandle,
-    /// The change map's share (by its place in the map) the commit's file
-    /// list shows; all files when `None`.
-    map_folder: Option<usize>,
+    /// The change map's share (by its folder, `None` for the rest) the
+    /// commit's files narrow to; all files when `None`.
+    map_folder: Option<MapShare>,
+    /// The files the change map collapsed in the diff, to open again.
+    map_collapsed: Vec<SharedString>,
     /// A diff driver failed, so the diff shows files as stored.
     converter_failed: bool,
     /// Shows the words that changed, in flowing lines, instead of the
@@ -653,6 +659,7 @@ impl DiffPane {
             readable_error: None,
             focus: cx.focus_handle(),
             map_folder: None,
+            map_collapsed: Vec::new(),
             converter_failed: false,
             show_words: false,
             words: None,
@@ -1189,7 +1196,7 @@ impl DiffPane {
         if self.target == target {
             return;
         }
-        self.map_folder = None;
+        self.clear_map_filter(cx);
         self.blame = None;
         self.notice = None;
         self.pattern_editor = None;
@@ -1434,6 +1441,7 @@ impl DiffPane {
                 this.converter_failed = converter_failed.load(std::sync::atomic::Ordering::Relaxed);
                 this.status = match result {
                     Ok(Ok((files, _, _))) if files.is_empty() => {
+                        this.clear_map_filter(cx);
                         this.state
                             .update(cx, |state, cx| state.set_files(Vec::new(), cx));
                         PaneStatus::Empty
@@ -1478,6 +1486,7 @@ impl DiffPane {
                             }
                             _ => None,
                         };
+                        this.clear_map_filter(cx);
                         this.state
                             .update(cx, |state, cx| state.set_files(files, cx));
                         PaneStatus::Ready
@@ -3034,15 +3043,29 @@ impl DiffPane {
                 .collect::<Vec<_>>(),
             MAP_MIN_FILES,
         );
-        let shown_files = self
+        let selected = self
             .map_folder
-            .and_then(|ix| map.get(ix))
-            .map(|share| share.files.clone());
-        let change_map = (!map.is_empty()).then(|| self.render_change_map(&map, theme, cx));
+            .as_ref()
+            .and_then(|key| map.iter().position(|share| share.folder == key.0));
+        let mut shown = vec![selected.is_none(); files.len()];
+        if let Some(share) = selected.map(|ix| &map[ix]) {
+            for &ix in &share.files {
+                shown[ix] = true;
+            }
+        }
+        let change_map =
+            (!map.is_empty()).then(|| self.render_change_map(&map, &files, selected, theme, cx));
+        let (shown_count, shown_added, shown_removed) = files
+            .iter()
+            .zip(&shown)
+            .filter(|(_, shown)| **shown)
+            .fold((0, 0, 0), |(n, a, r), (f, _)| {
+                (n + 1, a + f.additions(), r + f.deletions())
+            });
         let file_rows = files
             .iter()
             .enumerate()
-            .filter(|(ix, _)| shown_files.as_ref().is_none_or(|shown| shown.contains(ix)))
+            .filter(|(ix, _)| shown[*ix])
             .map(|(ix, file)| {
                 let path = file.path().clone();
                 let (folder, name) = path
@@ -3352,11 +3375,27 @@ impl DiffPane {
                                 .text_xs()
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(c.muted_foreground)
-                                .child(format!("{} FILES CHANGED", files.len()))
-                                .child(div().text_color(c.success).child(format!("+{added}")))
-                                .child(
-                                    div().text_color(c.destructive).child(format!("−{removed}")),
-                                ),
+                                .child(if selected.is_some() {
+                                    format!("{shown_count} OF {} FILES CHANGED", files.len())
+                                } else {
+                                    format!("{} FILES CHANGED", files.len())
+                                })
+                                .child(div().text_color(c.success).child(format!(
+                                    "+{}",
+                                    if selected.is_some() {
+                                        shown_added
+                                    } else {
+                                        added
+                                    }
+                                )))
+                                .child(div().text_color(c.destructive).child(format!(
+                                    "−{}",
+                                    if selected.is_some() {
+                                        shown_removed
+                                    } else {
+                                        removed
+                                    }
+                                ))),
                         )
                         .children(change_map)
                         .child(
@@ -3370,26 +3409,110 @@ impl DiffPane {
             })
     }
 
+    /// Narrows the diff to the change map's share holding `paths` in
+    /// `folder` (collapsing the other files), or opens it all again.
+    fn set_map_filter(
+        &mut self,
+        filter: Option<(Option<String>, Vec<SharedString>)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_map_filter(cx);
+        let Some((folder, paths)) = filter else {
+            cx.notify();
+            return;
+        };
+        let collapse: Vec<SharedString> = {
+            let state = self.state.read(cx);
+            state
+                .files()
+                .iter()
+                .map(|file| file.path().clone())
+                .filter(|path| !paths.contains(path) && !state.is_file_collapsed(path))
+                .collect()
+        };
+        let first = paths.first().cloned();
+        self.state.update(cx, |state, cx| {
+            state.set_files_collapsed(collapse.iter().cloned(), true, cx);
+            if let Some(first) = &first {
+                state.scroll_to_file(first, cx);
+            }
+        });
+        self.map_collapsed = collapse;
+        self.map_folder = Some(MapShare(folder));
+        cx.notify();
+    }
+
+    /// Ends the change map's narrowing: opens the files it collapsed.
+    fn clear_map_filter(&mut self, cx: &mut Context<Self>) {
+        self.map_folder = None;
+        let collapsed = std::mem::take(&mut self.map_collapsed);
+        if !collapsed.is_empty() {
+            self.state.update(cx, |state, cx| {
+                state.set_files_collapsed(collapsed, false, cx);
+            });
+        }
+    }
+
     /// Where the commit's lines changed, by folder: a bar, and a chip per
-    /// folder that narrows the file list to it.
+    /// folder that narrows the files and the diff to it.
     fn render_change_map(
         &self,
         map: &[crate::change_map::FolderShare],
+        files: &[DiffFile],
+        selected: Option<usize>,
         theme: &UiTheme,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let c = &theme.colors;
         let total: usize = map.iter().map(|share| share.weight).sum::<usize>().max(1);
         // One color, fading with each smaller share.
-        let shades = [1.0, 0.7, 0.5, 0.36, 0.26, 0.18];
-        let color = |ix: usize| c.primary.opacity(shades[ix % shades.len()]);
+        let shades = [1.0, 0.68, 0.48, 0.34, 0.24, 0.17, 0.12];
+        let color = |ix: usize| c.primary.opacity(shades[ix.min(shades.len() - 1)]);
+        let percents = crate::change_map::percentages(
+            &map.iter().map(|share| share.weight).collect::<Vec<_>>(),
+        );
         let label = |share: &crate::change_map::FolderShare| match share.folder.as_deref() {
-            None => "Other folders".to_owned(),
-            Some("") => "Top level".to_owned(),
+            None => "Other Folders".to_owned(),
+            Some("") => "Top Level".to_owned(),
+            // Beside one of its own subfolders: the files right in it.
+            Some(folder)
+                if map.iter().any(|other| {
+                    other.folder.as_deref().is_some_and(|other| {
+                        other
+                            .strip_prefix(folder)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                    })
+                }) =>
+            {
+                format!("{folder}/ (files here)")
+            }
             Some(folder) => format!("{folder}/"),
+        };
+        let toggle = |ix: usize| {
+            let share = &map[ix];
+            let filter = (selected != Some(ix)).then(|| {
+                (
+                    share.folder.clone(),
+                    share
+                        .files
+                        .iter()
+                        .map(|&file| files[file].path().clone())
+                        .collect::<Vec<_>>(),
+                )
+            });
+            cx.listener(move |this: &mut Self, _: &gpui_kit::ClickEvent, _, cx| {
+                this.set_map_filter(filter.clone(), cx);
+            })
         };
         #[allow(clippy::cast_precision_loss)]
         let fraction = |weight: usize| weight as f32 / total as f32;
+        let files_text = |count: usize| {
+            if count == 1 {
+                "1 file".to_owned()
+            } else {
+                format!("{count} files")
+            }
+        };
         div()
             .flex()
             .flex_col()
@@ -3398,20 +3521,32 @@ impl DiffPane {
             .child(
                 div()
                     .flex()
+                    .gap(px(1.))
                     .h(px(6.))
                     .w_full()
                     .rounded(px(3.))
                     .overflow_hidden()
                     .children(map.iter().enumerate().map(|(ix, share)| {
+                        let tip: SharedString = format!(
+                            "{} · {}% of lines changed · {}",
+                            label(share),
+                            percents[ix],
+                            files_text(share.files.len())
+                        )
+                        .into();
                         div()
+                            .id(("diff.change-map.bar", ix))
                             .h_full()
                             .flex_basis(gpui_kit::relative(fraction(share.weight)))
-                            .flex_shrink_0()
+                            .min_w(px(2.))
+                            .flex_shrink(1.)
+                            .cursor_pointer()
                             .bg(color(ix))
-                            .when(
-                                self.map_folder.is_some_and(|selected| selected != ix),
-                                |this| this.opacity(0.3),
-                            )
+                            .when(selected.is_some_and(|selected| selected != ix), |this| {
+                                this.opacity(0.3)
+                            })
+                            .tooltip(move |_, cx| text_tooltip(tip.clone(), cx))
+                            .on_click(toggle(ix))
                     })),
             )
             .child(
@@ -3420,9 +3555,16 @@ impl DiffPane {
                     .flex_wrap()
                     .gap(px(4.))
                     .children(map.iter().enumerate().map(|(ix, share)| {
-                        let selected = self.map_folder == Some(ix);
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        let percent = (fraction(share.weight) * 100.).round() as usize;
+                        let percent = if percents[ix] == 0 {
+                            "<1%".to_owned()
+                        } else {
+                            format!("{}%", percents[ix])
+                        };
+                        let name = label(share);
+                        let tip: SharedString = format!(
+                            "{name} · {percent} of lines changed. Click to show only these files."
+                        )
+                        .into();
                         div()
                             .id(("diff.change-map", ix))
                             .flex()
@@ -3430,29 +3572,27 @@ impl DiffPane {
                             .gap(px(5.))
                             .px(px(6.))
                             .py(px(2.))
+                            .max_w(px(320.))
                             .rounded(px(4.))
                             .text_xs()
                             .cursor_pointer()
-                            .when(selected, |this| this.bg(c.accent))
+                            .when(selected == Some(ix), |this| this.bg(c.accent))
                             .hover(|this| this.bg(c.muted))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.map_folder = if this.map_folder == Some(ix) {
-                                    None
-                                } else {
-                                    Some(ix)
-                                };
-                                cx.notify();
-                            }))
-                            .child(div().size(px(8.)).rounded(px(2.)).bg(color(ix)))
-                            .child(div().child(label(share)))
-                            .child(div().text_color(c.muted_foreground).child(format!(
-                                "{percent}% · {}",
-                                if share.files.len() == 1 {
-                                    "1 file".to_owned()
-                                } else {
-                                    format!("{} files", share.files.len())
-                                }
-                            )))
+                            .tooltip(move |_, cx| text_tooltip(tip.clone(), cx))
+                            .on_click(toggle(ix))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(8.))
+                                    .rounded(px(2.))
+                                    .bg(color(ix)),
+                            )
+                            .child(div().min_w_0().truncate().child(name))
+                            .child(
+                                div().flex_shrink_0().text_color(c.muted_foreground).child(
+                                    format!("{percent} · {}", files_text(share.files.len())),
+                                ),
+                            )
                     })),
             )
             .into_any_element()
@@ -5618,6 +5758,72 @@ index 0000000..2222222
         pane.update(cx, |pane, cx| pane.set_show_words(false, cx));
         cx.run_until_parked();
         pane.read_with(cx, |pane, _| assert!(pane.words.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn change_map_narrows_the_diff_and_lets_go_on_reload(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec![
+                "-c",
+                "user.name=Ada",
+                "-c",
+                "user.email=ada@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ];
+            full.extend_from_slice(args);
+            git.run(&git.command(full).cwd(dir.path())).unwrap()
+        };
+        for folder in ["a", "b"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+            for name in ["1", "2"] {
+                std::fs::write(dir.path().join(folder).join(name), "x\n").unwrap();
+            }
+        }
+        run(&["add", "."]);
+        run(&["commit", "-qm", "Start"]);
+        let commit = Oid::new(run(&["rev-parse", "HEAD"]).record.stdout.trim());
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show(Some(DiffTarget::Commit(commit.clone())), "Start".into(), cx);
+        });
+        cx.run_until_parked();
+        let collapsed = |pane: &DiffPane, cx: &gpui_kit::App| -> Vec<String> {
+            let state = pane.state.read(cx);
+            state
+                .files()
+                .iter()
+                .filter(|file| state.is_file_collapsed(file.path()))
+                .map(|file| file.path().to_string())
+                .collect()
+        };
+        pane.update(cx, |pane, cx| {
+            pane.set_map_filter(
+                Some((Some("a".into()), vec!["a/1".into(), "a/2".into()])),
+                cx,
+            );
+            assert_eq!(collapsed(pane, cx), vec!["b/1", "b/2"]);
+            assert_eq!(pane.map_folder, Some(MapShare(Some("a".into()))));
+            // Clicking it again shows everything.
+            pane.set_map_filter(None, cx);
+            assert_eq!(collapsed(pane, cx).len(), 0);
+            pane.set_map_filter(
+                Some((Some("b".into()), vec!["b/1".into(), "b/2".into()])),
+                cx,
+            );
+            pane.load(false, cx);
+        });
+        cx.run_until_parked();
+        // A reload of the same commit lets go of the narrowing.
+        pane.read_with(cx, |pane, cx| {
+            assert_eq!(pane.map_folder, None);
+            assert_eq!(collapsed(pane, cx).len(), 0);
+        });
     }
 
     #[gpui_kit::test]
