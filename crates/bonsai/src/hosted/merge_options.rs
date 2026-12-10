@@ -444,6 +444,13 @@ impl HostedView {
 
     /// Reads pull request `number` again, for its head and base.
     pub(super) fn refresh_pull(&mut self, number: u64, cx: &mut Context<Self>) {
+        self.reread_pull(number, true, cx);
+    }
+
+    /// Reads pull request `number` again, and then what stands before its
+    /// merge when `readiness` (when that's asked about already, it isn't
+    /// asked twice).
+    pub(super) fn reread_pull(&mut self, number: u64, readiness: bool, cx: &mut Context<Self>) {
         let Ok((target, api, provider)) = self.session() else {
             return;
         };
@@ -457,7 +464,9 @@ impl HostedView {
                 }
                 // Its commits may have changed with its head.
                 this.commits.remove(&number);
-                this.refresh_readiness(number, cx);
+                if readiness {
+                    this.refresh_readiness(number, cx);
+                }
                 cx.notify();
             });
         }));

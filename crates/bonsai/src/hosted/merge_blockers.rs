@@ -212,6 +212,7 @@ impl HostedView {
                     this.follow_queue(number, error.as_ref(), cx);
                     cx.notify();
                     this.resume_check_out(number, cx);
+                    this.merge_once_ready(number, cx);
                     checking
                 })
                 .unwrap_or(false);
@@ -459,7 +460,14 @@ impl HostedView {
             let _ = this.update(cx, |this, cx| {
                 this.merging = None;
                 match result {
-                    Ok(()) => this.fetch_readiness(number, cx),
+                    Ok(()) => {
+                        this.fetch_readiness(number, cx);
+                        // Joining or leaving can set or clear its
+                        // auto-merge, as boarding a merge train once its
+                        // pipeline passes does: the pull request is read
+                        // again for it.
+                        this.reread_pull(number, false, cx);
+                    }
                     Err(error) => {
                         // A refusal often means the queue isn't as it was
                         // when the button was pressed (someone else took

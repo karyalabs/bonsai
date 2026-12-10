@@ -76,10 +76,18 @@ impl<C: HttpClient> AzureDevOps<C> {
             percent_encode(org),
             percent_encode(id)
         );
+        // A fork that is gone, or that the viewer can't see, is left
+        // unknown; trouble reaching the host is said, so what was read
+        // before stays and is asked for again.
         let fork: ForkRepository = match self.get(token, url).await {
             Ok(fork) => fork,
-            Err(Error::Unauthorized(host)) => return Err(Error::Unauthorized(host)),
-            Err(_) => return Ok(None),
+            Err(
+                Error::NotFound
+                | Error::Rejected(_)
+                | Error::Status { status: 403, .. }
+                | Error::Parse { .. },
+            ) => return Ok(None),
+            Err(error) => return Err(error),
         };
         let Some(https_url) = fork.remote_url.filter(|url| !url.is_empty()) else {
             return Ok(None);

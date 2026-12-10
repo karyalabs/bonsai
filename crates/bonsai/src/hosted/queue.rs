@@ -134,17 +134,35 @@ impl HostedView {
         self.tasks.push(cx.spawn(async move |this, cx| {
             let pull = provider.pull_request(&api, &target.full_name, number).await;
             let _ = this.update(cx, |this, cx| {
-                let Ok(pull) = pull else {
-                    // Asked again later, which reads it again.
-                    this.readiness_refresh = Some(cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(QUEUE_POLL).await;
-                        let _ = this.update(cx, |this, cx| {
-                            if this.shown && this.selected == Some(number) {
-                                this.fetch_readiness(number, cx);
-                            }
-                        });
-                    }));
-                    return;
+                let pull = match pull {
+                    Ok(pull) => {
+                        this.settled_watch.succeeded();
+                        pull
+                    }
+                    Err(error) => {
+                        // Asked again later, which reads it again: later
+                        // after each read that fails, and only where
+                        // reading again can help.
+                        let again = this.settled_watch.failed(
+                            &error,
+                            QUEUE_POLL,
+                            epoch_now(),
+                            cx.background_executor().now(),
+                        );
+                        if !again {
+                            return;
+                        }
+                        let wait = this.settled_watch.wait(QUEUE_POLL);
+                        this.readiness_refresh = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(wait).await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.shown && this.selected == Some(number) {
+                                    this.fetch_readiness(number, cx);
+                                }
+                            });
+                        }));
+                        return;
+                    }
                 };
                 let item = Item::from(pull);
                 let state = item.state;
@@ -258,6 +276,13 @@ pub fn failing(readiness: &MergeReadiness) -> bool {
 /// merges, as far as the host says each.
 pub(super) fn note(queue: &MergeQueue) -> String {
     let name = if queue.train { "train" } else { "queue" };
+    if queue.entry == Some(QueueEntryState::Scheduled) {
+        return if queue.train {
+            "Boards the merge train once its checks pass".to_owned()
+        } else {
+            "Joins the merge queue once its checks pass".to_owned()
+        };
+    }
     let mut note = match queue.position {
         Some(position) => format!("In the merge {name}, #{position} in line"),
         None => format!("In the merge {name}"),
@@ -269,7 +294,7 @@ pub(super) fn note(queue: &MergeQueue) -> String {
         Some(QueueEntryState::Unmergeable) => {
             Some(", but it can't merge as it is: the queue will drop it.")
         }
-        Some(QueueEntryState::Waiting) | None => None,
+        Some(QueueEntryState::Waiting | QueueEntryState::Scheduled) | None => None,
     };
     if let Some(doing) = doing {
         note.push_str(doing);
@@ -355,5 +380,18 @@ mod tests {
             ..MergeQueue::default()
         };
         assert_eq!(note(&train), "In the merge train, #1 in line");
+        // Set to board once its checks pass: not on the train yet, and
+        // it can still be taken off.
+        let scheduled = MergeQueue {
+            queued: true,
+            entry: Some(QueueEntryState::Scheduled),
+            train: true,
+            ..MergeQueue::default()
+        };
+        assert_eq!(
+            note(&scheduled),
+            "Boards the merge train once its checks pass"
+        );
+        assert!(can_leave(&scheduled));
     }
 }

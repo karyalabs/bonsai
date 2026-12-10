@@ -609,6 +609,8 @@ fn edits_a_title_labels_and_assignees(cx: &mut TestAppContext, kind: ProviderKin
     } else {
         Vec::new()
     };
+    // Meanwhile someone changes the description on the host.
+    fake.change(|world| world.description = "Edited on the host".to_owned());
     fake.host.take();
     view.update(cx, HostedView::save_edit);
     let sent = seen(cx, kind, &fake.host);
@@ -616,8 +618,10 @@ fn edits_a_title_labels_and_assignees(cx: &mut TestAppContext, kind: ProviderKin
     let world = fake.world();
     assert_eq!(world.title, "Pull 1, faster", "{sent:?}");
     assert_eq!(world.labels, labels, "{sent:?}");
-    // The description, which wasn't changed, wasn't sent: nothing else
-    // of the pull request changed.
+    // The description, which wasn't changed here, isn't put back as it
+    // was when the editor opened; nothing else of the pull request
+    // changed.
+    assert_eq!(world.description, "Edited on the host", "{sent:?}");
     assert_eq!(world.state, "open");
     // It shows at once, with the editor closed.
     view.read_with(cx, |view, _| assert!(view.editing().is_none()));

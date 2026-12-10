@@ -583,6 +583,10 @@ pub struct HostedView {
     queue_watched: Option<u64>,
     /// When it is asked about again.
     queue_watch: watch::Watch,
+    /// How reads of a pull request that the host said has merged or
+    /// closed, as a queue leaves it, have gone: later after each that
+    /// fails.
+    settled_watch: watch::Watch,
     /// Whether each base branch the host has answered about has a merge
     /// queue.
     queue_bases: std::collections::HashMap<String, bool>,
@@ -649,6 +653,9 @@ pub struct HostedView {
     repository_setting: Option<merge_options::BranchSetting>,
     /// The branch that merged while checked out here.
     merged_here: Option<MergedHere>,
+    /// The pull request whose merge was asked for before the host had
+    /// said how its base branch takes merges: it goes once it has.
+    merge_when_ready: Option<u64>,
     /// The switch away from a merged branch, after which Clean Up
     /// Branches opens.
     clean_up_after: Option<SharedString>,
@@ -937,6 +944,7 @@ impl HostedView {
             queue_poll: None,
             queue_watched: None,
             queue_watch: watch::Watch::default(),
+            settled_watch: watch::Watch::default(),
             queue_bases: std::collections::HashMap::new(),
             check_out_waiting: None,
             sign_in_expired: false,
@@ -974,6 +982,7 @@ impl HostedView {
             branch_settings: std::collections::HashMap::new(),
             repository_setting: None,
             merged_here: None,
+            merge_when_ready: None,
             clean_up_after: None,
             base_menu,
             base_menu_for: None,
@@ -1146,6 +1155,7 @@ impl HostedView {
             // requests share.
             self.merge_message = None;
             self.merged_here = None;
+            self.merge_when_ready = None;
             self.base_menu_for = None;
             self.delete_choice = None;
             self.branch_settings.clear();
@@ -1170,6 +1180,13 @@ impl HostedView {
             self.commits.clear();
             self.checks.clear();
             self.checks_stale.clear();
+            // Whether a branch has a merge queue is the old repository's
+            // (or what the old account could see), and so is the pull
+            // request its reads followed.
+            self.queue_bases.clear();
+            self.unfollow_queue();
+            self.queue_watch.succeeded();
+            self.settled_watch.succeeded();
             self.load_unsent(cx);
             self.restart_list(cx);
         } else if (self.error.is_some() || self.list_stale.is_some()) && !self.loading {

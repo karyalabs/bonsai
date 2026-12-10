@@ -94,6 +94,9 @@ pub enum QueueEntryState {
     Unmergeable,
     /// It is being merged, and can no longer be taken out.
     Locked,
+    /// Not in the queue yet: it joins once its checks pass (GitLab: set
+    /// to board the merge train when its pipeline succeeds).
+    Scheduled,
 }
 
 /// One reason a pull request can't be merged yet.

@@ -215,6 +215,9 @@ pub(super) enum Queue {
     Empty,
     /// The pull request is in it, at this place.
     At(u32),
+    /// Not in it yet: set to join once its checks pass (GitLab: to
+    /// board the merge train when its pipeline succeeds).
+    Boarding,
 }
 
 /// What a fake host holds: pull request 1, its conversation, who
@@ -279,12 +282,17 @@ pub(super) struct World {
     pub(super) mutations: Vec<&'static str>,
     /// Whether the repository deletes branches once they're merged.
     pub(super) deletes_merged_branches: bool,
+    /// Its description.
+    pub(super) description: String,
 }
 
 /// What a write to a fake host asks for.
 enum Write {
-    /// Onto GitLab's merge train.
-    Board,
+    /// Onto GitLab's merge train: now, or `later`, once its pipeline
+    /// passes.
+    Board {
+        later: bool,
+    },
     /// Off it.
     Leave,
     Comment(String),
@@ -330,6 +338,7 @@ impl World {
             queue_entry: None,
             mutations: Vec::new(),
             deletes_merged_branches: false,
+            description: "About **feature**.".to_owned(),
         }
     }
 
@@ -377,7 +386,31 @@ impl World {
 
     /// The pull request as the host writes it now.
     fn pull(&self) -> String {
-        let mut pull = pull(self.kind, self.state);
+        let mut pull = pull(self.kind, self.state).replace(
+            r#""About **feature**.""#,
+            &serde_json::Value::String(self.description.clone()).to_string(),
+        );
+        if self.kind == ProviderKind::GitLab {
+            // Set to board the train once its pipeline passes, and
+            // waiting for it while it runs, on a project with trains.
+            let boarding = self.queue == Queue::Boarding;
+            let status = if self.queue != Queue::None && self.lint == "pending" {
+                "ci_still_running"
+            } else {
+                "mergeable"
+            };
+            pull = pull.replace(
+                r#""detailed_merge_status":"mergeable""#,
+                &format!(
+                    r#""detailed_merge_status":"{status}","merge_when_pipeline_succeeds":{boarding},"auto_merge_strategy":{}"#,
+                    if boarding {
+                        r#""add_to_merge_train_when_checks_pass""#
+                    } else {
+                        "null"
+                    }
+                ),
+            );
+        }
         if self.kind == ProviderKind::GitHub {
             pull = pull.replace(
                 r#""head":{"ref":"feature""#,
@@ -870,7 +903,7 @@ impl World {
         };
         let (enabled, queued, entry) = match self.queue {
             Queue::None => (false, false, "null".to_owned()),
-            Queue::Empty => (true, false, "null".to_owned()),
+            Queue::Empty | Queue::Boarding => (true, false, "null".to_owned()),
             Queue::At(position) => (
                 true,
                 true,
@@ -1023,7 +1056,9 @@ impl World {
                         assignees: by_id("/assignee_ids", ["ada", "grace"], 1),
                     })
                 } else if post && path.ends_with("/merge_trains/merge_requests/1") {
-                    Some(Write::Board)
+                    Some(Write::Board {
+                        later: sent.get("auto_merge") == Some(&serde_json::Value::Bool(true)),
+                    })
                 } else if post
                     && path.ends_with("/merge_requests/1/cancel_merge_when_pipeline_succeeds")
                 {
@@ -1145,13 +1180,31 @@ impl Fake {
         host.on_write(move |host, request| {
             let mut world = written.lock().unwrap();
             if world.kind == ProviderKind::GitHub && request.url.ends_with("/graphql") {
-                return Some(world.graphql(request));
+                return Some((200, world.graphql(request)));
             }
             let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            let mut status = 200;
             let answer = match world.write(request)? {
-                Write::Board => {
-                    world.mutations.push("board");
-                    world.queue = Queue::At(1);
+                // While its pipeline runs no way onto the train is open
+                // now; asked to board once it passes, GitLab accepts
+                // that for later.
+                Write::Board { later: false } if world.lint == "pending" => {
+                    status = 400;
+                    Some(
+                        r#"{"message":"400 Bad request - No available merge train strategy"}"#
+                            .to_owned(),
+                    )
+                }
+                Write::Board { later } => {
+                    if later && world.lint == "pending" {
+                        world.mutations.push("board when its pipeline passes");
+                        world.queue = Queue::Boarding;
+                        status = 202;
+                    } else {
+                        world.mutations.push("board");
+                        world.queue = Queue::At(1);
+                        status = 201;
+                    }
                     Some("[]".to_owned())
                 }
                 Write::Leave => {
@@ -1190,6 +1243,15 @@ impl Fake {
                     labels,
                     assignees,
                 } => {
+                    // GitHub and Gitea call it the body; the others the
+                    // description.
+                    if let Some(description) = sent
+                        .get("body")
+                        .or_else(|| sent.get("description"))
+                        .and_then(|d| d.as_str())
+                    {
+                        world.description = description.to_owned();
+                    }
                     if let Some(title) = title {
                         world.title = title;
                     }
@@ -1233,7 +1295,7 @@ impl Fake {
                 }
             };
             world.publish(host);
-            answer
+            answer.map(|answer| (status, answer))
         });
         Self { host, world }
     }

@@ -299,7 +299,11 @@ fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
             "LOCKED" => Some(QueueEntryState::Locked),
             _ => None,
         }),
-        estimated_seconds: entry.as_ref().and_then(|e| e.estimated_time_to_merge),
+        // An estimate below zero is one that's overdue: none to go.
+        estimated_seconds: entry
+            .as_ref()
+            .and_then(|e| e.estimated_time_to_merge)
+            .map(|seconds| u64::try_from(seconds).unwrap_or(0)),
         train: false,
     });
     MergeReadiness {
@@ -396,8 +400,9 @@ struct Nodes<T> {
 struct QueueEntry {
     position: u32,
     state: Option<String>,
-    /// Seconds until it merges, as GitHub reckons.
-    estimated_time_to_merge: Option<u64>,
+    /// Seconds until it merges, as GitHub reckons: an `Int`, which an
+    /// overdue one may put below zero.
+    estimated_time_to_merge: Option<i64>,
 }
 
 #[derive(Deserialize)]
