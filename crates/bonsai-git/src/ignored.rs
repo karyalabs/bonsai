@@ -156,12 +156,12 @@ impl Repository {
                 let tag = fields.next()?;
                 let mode = fields.next()?;
                 // Not a submodule (untracking one leaves .gitmodules
-                // behind), nor outside a sparse checkout, which `rm`
-                // leaves alone.
-                (mode != "160000" && tag != "S").then(|| path.to_owned())
+                // behind), nor outside a sparse checkout (newer Git's `rm`
+                // leaves those alone), nor conflicted (untracking would
+                // settle the conflict as a deletion).
+                (mode != "160000" && tag != "S" && tag != "M").then(|| path.to_owned())
             })
             .collect();
-        // A conflicted file is listed once per side, together.
         paths.dedup();
         Ok(paths)
     }

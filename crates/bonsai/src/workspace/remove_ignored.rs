@@ -362,6 +362,12 @@ impl Render for RemoveIgnoredDialog {
                                 )
                         })),
                 )
+                .when(self.tracked.len() > TRACKED_SHOWN, |this| {
+                    this.child(div().text_xs().text_color(c.muted_foreground).child(format!(
+                        "And {} more not shown. Select All includes them.",
+                        self.tracked.len() - TRACKED_SHOWN
+                    )))
+                })
                 .child(
                     div()
                         .flex()
