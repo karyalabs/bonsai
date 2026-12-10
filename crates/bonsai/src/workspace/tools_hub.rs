@@ -274,6 +274,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 LucideIcon::Workflow,
             ),
             tool(
+                "repository.export-rules",
+                "Export Rules",
+                "Choose what exported archives and source downloads leave out, and fill in version details.",
+                LucideIcon::FileArchive,
+            ),
+            tool(
                 "repository.learn-resolutions",
                 "Learn Resolutions from Past Merges",
                 "Have Git remember how past merges resolved conflicts, so they resolve themselves next time.",
