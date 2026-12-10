@@ -110,7 +110,8 @@ pub use clone::{
 pub use codeowners::{CODEOWNERS_PATHS, CodeOwners};
 pub use commit::{CommitOptions, Signing};
 pub use commit_tests::{
-    MOST_COMMITS, TEST_WORKTREE_REASON, TestCommit, TestEvent, TestOptions, TestOutcome, TestResult,
+    MOST_COMMITS, TEST_WORKTREE_REASON, TestCommit, TestEvent, TestOptions, TestOutcome, TestRange,
+    TestResult, plain_text,
 };
 pub use compare::Comparison;
 pub use config_list::{ConfigEntry, ConfigScope, NewSettingScope};

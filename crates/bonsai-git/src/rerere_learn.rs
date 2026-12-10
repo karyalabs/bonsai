@@ -91,7 +91,7 @@ fn has_markers(bytes: &[u8]) -> bool {
 
 /// `git` with `config` added after any config it already sets through the
 /// environment.
-fn with_config(git: Git, config: &[(&str, OsString)]) -> Git {
+pub(crate) fn with_config(git: Git, config: &[(&str, OsString)]) -> Git {
     let count = git
         .env_var("GIT_CONFIG_COUNT")
         .and_then(|count| count.trim().parse::<usize>().ok())
@@ -110,7 +110,7 @@ const MARKER: &str = "bonsai-rerere-learn";
 
 /// Whether the process with ID `pid` may still be running: only a clear
 /// "no such process" says it isn't.
-fn alive(pid: u32) -> bool {
+pub(crate) fn alive(pid: u32) -> bool {
     if pid == std::process::id() {
         return true;
     }

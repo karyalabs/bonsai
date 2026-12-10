@@ -769,6 +769,7 @@ impl Repository {
         self.worktrees()
             .ok()?
             .into_iter()
+            .filter(|worktree| worktree.locked.as_deref() != Some(crate::TEST_WORKTREE_REASON))
             .map(|worktree| worktree.path)
             .find(|path| path != self.root() && path.exists())
     }
