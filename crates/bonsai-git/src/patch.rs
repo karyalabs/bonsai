@@ -353,6 +353,25 @@ pub fn partial_patch(
     })
 }
 
+/// For a section that copies a file (`copy from` / `copy to`), a plain
+/// header that changes the copy in place. `git apply --reverse` keeps the
+/// copy flag and would recreate the source, so undoing lines needs this;
+/// only the new side has to match.
+fn copy_header(header: &str) -> Option<String> {
+    if !header.lines().any(|line| line.starts_with("copy from ")) {
+        return None;
+    }
+    let new_path = header.lines().find_map(|line| line.strip_prefix("+++ "))?;
+    let old_path = if let Some(rest) = new_path.strip_prefix("\"b/") {
+        format!("\"a/{rest}")
+    } else {
+        format!("a/{}", new_path.strip_prefix("b/")?)
+    };
+    Some(format!(
+        "diff --git {old_path} {new_path}\n--- {old_path}\n+++ {new_path}\n"
+    ))
+}
+
 /// [`partial_patch`] of one section, keeping the changed lines whose index
 /// across its hunks is in `selected`.
 fn section_patch(
@@ -363,7 +382,13 @@ fn section_patch(
 ) -> Option<String> {
     let reverse = mode.reverse();
 
-    let mut out = header.to_owned();
+    let mut out = match copy_header(header) {
+        // Going forward, a copy section would create the copy again from
+        // its source; there is nothing sensible to apply line by line.
+        Some(_) if !reverse => return None,
+        Some(plain) => plain,
+        None => header.to_owned(),
+    };
     let mut any = false;
     let mut index = 0;
     // How far the new side has moved from the old, from earlier hunks.

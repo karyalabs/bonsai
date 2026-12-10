@@ -440,6 +440,10 @@ impl Repository {
         // The prefixes and submodule format are fixed so the patch parsers
         // read the same shape whatever `diff.noprefix`,
         // `diff.mnemonicPrefix` or `diff.submodule` say.
+        // A pathspec limits copy sources too, so copies only show in the
+        // diffs of whole commits and ranges.
+        let find_copies = options.find_copies
+            && matches!(target, DiffTarget::Commit(_) | DiffTarget::Range { .. });
         let common = |args: &mut Vec<OsString>| {
             push(
                 args,
@@ -476,7 +480,7 @@ impl Repository {
             if options.ignore_blank_lines {
                 push(args, &["--ignore-blank-lines"]);
             }
-            if options.find_copies {
+            if find_copies {
                 push(args, &["--find-copies-harder"]);
             }
             if options.unlimited_renames {

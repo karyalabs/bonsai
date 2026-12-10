@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use bonsai_git::{DiffOptions, DiffOutput, DiffTarget, Git, Oid, Repository};
+use bonsai_git::{ApplyMode, DiffOptions, DiffOutput, DiffTarget, Git, Oid, Repository};
 
 fn run(dir: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
@@ -86,4 +86,49 @@ fn finds_copies_and_renames_past_the_limit_when_asked() {
         .unwrap();
     assert!(!skipped);
     assert!(patch(output).contains("rename from b.txt"));
+}
+
+#[test]
+fn lines_of_a_copied_file_can_be_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    run(root, &["init", "-q", "-b", "main"]);
+    let body = "line\n".repeat(40);
+    std::fs::write(root.join("a.txt"), format!("a\n{body}")).unwrap();
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "Start"]);
+    std::fs::write(root.join("d.txt"), format!("a\n{body}extra\n")).unwrap();
+    run(root, &["add", "."]);
+    run(root, &["commit", "-qm", "Copy"]);
+
+    let git = Git::locate(None).unwrap();
+    let repository = Repository::open(&git, root).unwrap();
+    let head = Oid::new(run(root, &["rev-parse", "HEAD"]).trim());
+    let copies = patch(
+        repository
+            .diff(
+                &DiffTarget::Commit(head),
+                DiffOptions {
+                    find_copies: true,
+                    ..DiffOptions::default()
+                },
+            )
+            .unwrap(),
+    );
+    assert!(copies.contains("copy to d.txt"), "{copies}");
+    let hunks = bonsai_git::PatchHunks::new(&copies);
+    let (from, to) = hunks.file("d.txt")[0];
+    // Applying lines of a copy forward has no sensible meaning.
+    assert!(bonsai_git::partial_patch(&copies, "d.txt", from, to, ApplyMode::Apply).is_none());
+    let undo = bonsai_git::partial_patch(&copies, "d.txt", from, to, ApplyMode::Discard).unwrap();
+    assert!(!undo.contains("copy from"), "{undo}");
+    repository.apply_patch(&undo, ApplyMode::Discard).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("d.txt")).unwrap(),
+        format!("a\n{body}")
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        format!("a\n{body}")
+    );
 }

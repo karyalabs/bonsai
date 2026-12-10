@@ -1667,16 +1667,23 @@ impl DiffPane {
                     let _ = pane.update(cx, |pane, cx| pane.set_show_words(!show_words, cx));
                 }),
         );
-        let find_copies = self.find_copies;
-        let pane = cx.entity().downgrade();
-        items.push(
-            MenuItem::new("diff.more.copies", "Find Copied Files")
-                .description("From any file, not only changed ones; slower")
-                .checked(find_copies)
-                .on_click(move |_, _, cx| {
-                    let _ = pane.update(cx, |pane, cx| pane.set_find_copies(!find_copies, cx));
-                }),
-        );
+        // Copies only show in whole commits and ranges: a single file's
+        // diff can't name where it was copied from.
+        if matches!(
+            self.target,
+            Some(DiffTarget::Commit(_) | DiffTarget::Range { .. })
+        ) {
+            let find_copies = self.find_copies;
+            let pane = cx.entity().downgrade();
+            items.push(
+                MenuItem::new("diff.more.copies", "Find Copied Files")
+                    .description("From any file, not only changed ones; slower")
+                    .checked(find_copies)
+                    .on_click(move |_, _, cx| {
+                        let _ = pane.update(cx, |pane, cx| pane.set_find_copies(!find_copies, cx));
+                    }),
+            );
+        }
         items.push(MenuItem::separator());
         let hide_blank = self.hide_blank;
         let pane = cx.entity().downgrade();
@@ -1771,6 +1778,8 @@ impl DiffPane {
     pub fn set_find_copies(&mut self, find: bool, cx: &mut Context<Self>) {
         if self.find_copies != find {
             self.find_copies = find;
+            // Can take a while on a big repository: show it's working.
+            self.status = PaneStatus::Loading;
             self.load(false, cx);
         }
         self.rebuild_more(cx);
@@ -1780,6 +1789,7 @@ impl DiffPane {
     /// Finds renames in this diff however many files changed.
     pub fn find_all_renames(&mut self, cx: &mut Context<Self>) {
         self.unlimited_renames = true;
+        self.status = PaneStatus::Loading;
         self.load(false, cx);
         cx.notify();
     }
@@ -2590,8 +2600,8 @@ impl DiffPane {
             let (letter, color) = match file.status() {
                 gpui_kit::component::diff::DiffFileStatus::Added => ('A', c.success),
                 gpui_kit::component::diff::DiffFileStatus::Deleted => ('D', c.destructive),
-                gpui_kit::component::diff::DiffFileStatus::Renamed
-                | gpui_kit::component::diff::DiffFileStatus::Copied => ('R', c.info),
+                gpui_kit::component::diff::DiffFileStatus::Renamed => ('R', c.info),
+                gpui_kit::component::diff::DiffFileStatus::Copied => ('C', c.info),
                 _ => ('M', c.warning),
             };
             let target = path.clone();
@@ -4342,14 +4352,16 @@ impl Render for DiffPane {
                                     .flex_none()
                                     .text_color(c.muted_foreground),
                             )
-                            .child(div().flex_1().min_w_0().child(
-                                "So many files changed that Git didn't look for renamed files: they show as deleted and added.",
-                            ))
+                            .child(div().flex_1().min_w_0().child(if self.find_copies {
+                                "So many files that Git didn't look everywhere for renamed and copied files."
+                            } else {
+                                "So many files changed that Git didn't look for renamed files: they show as deleted and added."
+                            }))
                             .child(
                                 Button::new("diff.renames")
                                     .variant(ButtonVariant::Ghost)
                                     .size(ButtonSize::Sm)
-                                    .label("Find Renames")
+                                    .label(if self.find_copies { "Find All" } else { "Find Renames" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.find_all_renames(cx);
                                     })),
