@@ -880,14 +880,23 @@ fn frees_what_only_the_recovery_history_keeps_once_asked(cx: &mut TestAppContext
     run(&["add", "."]);
     run(&["commit", "-q", "-m", "Big"]);
     run(&["reset", "-q", "--hard", "HEAD~1"]);
-    // Recovery entries are timed to the second.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
 
     let (workspace, cx) = setup(cx, Session::default(), None);
     workspace.update(cx, |workspace, cx| {
         workspace.open_paths(std::slice::from_ref(&root), cx);
     });
     cx.run_until_parked();
+    // Something to undo, which can't be undone after.
+    let model = workspace.read_with(cx, |w, _| w.active_model().unwrap().clone());
+    model.update(cx, |model, cx| {
+        model.run(
+            "Create branch",
+            |r| r.create_branch("spare", None, false),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(model.read_with(cx, |model, _| model.undo_name().is_some()));
     cx.dispatch_action(commands::OptimizeRepository);
     cx.run_until_parked();
     let dialog = workspace.read_with(cx, |workspace, _| {
@@ -927,6 +936,7 @@ fn frees_what_only_the_recovery_history_keeps_once_asked(cx: &mut TestAppContext
         dialog.read_with(cx, |dialog, _| dialog.usage().unwrap().reflog_only),
         0
     );
+    assert!(model.read_with(cx, |model, _| model.undo_name().is_none()));
 }
 
 #[gpui_kit::test]

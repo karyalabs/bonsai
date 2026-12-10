@@ -1,7 +1,9 @@
 //! Optimize Repository: how much room the repository's objects take, and
 //! packing them tighter with `git gc`.
 
-use bonsai_git::{CancelToken, DiskUsage, LfsPruneBlocker, LfsStorage, StorageStats};
+use bonsai_git::{
+    CancelToken, DiskUsage, FreeHistoryBlocker, LfsPruneBlocker, LfsStorage, StorageStats,
+};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
@@ -82,6 +84,8 @@ pub struct OptimizeDialog {
     prune_error: Option<SharedString>,
     /// Asking whether to let go of the recovery history now.
     confirm_free: bool,
+    /// What stops that now, read with the breakdown.
+    free_blocker: Option<FreeHistoryBlocker>,
     _events: Subscription,
 }
 
@@ -129,6 +133,7 @@ impl OptimizeDialog {
                 }
                 cx.notify();
             } else if name.as_ref() == OPTIMIZE || name.as_ref() == FREE_HISTORY {
+                this.confirm_free = false;
                 if let Some(error) = error {
                     this.status = OptimizeStatus::Failed(error.clone());
                     cx.notify();
@@ -159,6 +164,7 @@ impl OptimizeDialog {
             pruning: false,
             prune_error: None,
             confirm_free: false,
+            free_blocker: None,
             _events: events,
         };
         this.measure(cx);
@@ -279,15 +285,21 @@ impl OptimizeDialog {
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn({
             let cancel = cancel.clone();
-            async move { repository.disk_usage(None, Some(&cancel)) }
+            async move {
+                (
+                    repository.disk_usage(None, Some(&cancel)),
+                    repository.free_history_blocker(),
+                )
+            }
         });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (result, blocker) = task.await;
             if cancel.is_cancelled() {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
                 this.usage = result.ok();
+                this.free_blocker = blocker;
                 this.usage_cancel = None;
                 cx.notify();
             });
@@ -385,6 +397,7 @@ impl OptimizeDialog {
             return;
         }
         self.status = OptimizeStatus::Optimizing(before);
+        self.confirm_free = false;
         let thorough = self.thorough;
         self.model.update(cx, |model, cx| {
             model.run(
@@ -408,7 +421,7 @@ impl OptimizeDialog {
         let OptimizeStatus::Ready(before) = self.status else {
             return;
         };
-        if !self.confirm_free || self.busy(cx) {
+        if !self.confirm_free || self.busy(cx) || self.free_blocker.is_some() {
             return;
         }
         self.confirm_free = false;
@@ -641,7 +654,16 @@ impl OptimizeDialog {
     fn free_history_row(&self, bytes: u64, cx: &mut Context<Self>) -> gpui_kit::Div {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let ready = matches!(self.status, OptimizeStatus::Ready(_)) && !self.busy(cx);
+        let ready = matches!(self.status, OptimizeStatus::Ready(_))
+            && !self.busy(cx)
+            && self.free_blocker.is_none();
+        if let Some(blocker) = &self.free_blocker {
+            return div()
+                .pt(px(2.))
+                .text_xs()
+                .text_color(c.muted_foreground)
+                .child(format!("To free it now: {blocker}"));
+        }
         if !self.confirm_free {
             return div().flex().pt(px(2.)).child(
                 Button::new("optimize.free_history")
@@ -657,7 +679,7 @@ impl OptimizeDialog {
             .gap(px(6.))
             .pt(px(2.))
             .child(div().text_xs().text_color(c.destructive).child(
-                "This deletes commits you reset or rebased away, deleted branches and dropped stashes for good: Recover Lost Commits and Undo can't bring them back. Your branches, tags and stashes stay.",
+                "This deletes for good the commits you reset or rebased away, deleted branches and dropped stashes, in every worktree. Recover Lost Commits can't bring them back, and Undo starts over. Your branches, tags and stashes stay. Close other Git apps working on this repository first.",
             ))
             .child(
                 div()

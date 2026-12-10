@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use bonsai_git::{Git, Repository};
+use bonsai_git::{FreeHistoryBlocker, Git, Repository};
 
 fn git_status(root: &Path, args: &[&str]) -> (bool, String) {
     let mut full = vec![
@@ -96,8 +96,6 @@ fn frees_what_only_recovery_history_holds() {
         assert!(has_object(root, oid));
     }
 
-    // Recovery entries are timed to the second: let these be older than now.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
     let repository = Repository::open(&Git::locate(None).unwrap(), root).unwrap();
     repository.free_recovery_history(false).unwrap();
 
@@ -131,7 +129,6 @@ fn keeps_what_settings_ask_to_keep() {
     git(root, &["commit", "-qm", "Reset away"]);
     let reset_away = git(root, &["rev-parse", "HEAD"]);
     git(root, &["reset", "-q", "--hard", "HEAD~1"]);
-    std::thread::sleep(std::time::Duration::from_millis(1100));
 
     Repository::open(&Git::locate(None).unwrap(), root)
         .unwrap()
@@ -139,4 +136,61 @@ fn keeps_what_settings_ask_to_keep() {
         .unwrap();
     // main's own recovery history still has it.
     assert!(has_object(root, &reset_away));
+}
+
+#[test]
+fn waits_for_a_paused_rebase_or_a_running_command_in_any_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("main");
+    std::fs::create_dir(&root).unwrap();
+    let root = root.as_path();
+    git(root, &["init", "-q"]);
+    std::fs::write(root.join("a.txt"), "a\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "Start"]);
+
+    // In another worktree, on a detached HEAD, a rebase stops on a
+    // conflict with uncommitted work stashed away for it.
+    let other = dir.path().join("other");
+    git(
+        root,
+        &["worktree", "add", "-q", "--detach", other.to_str().unwrap()],
+    );
+    std::fs::write(other.join("a.txt"), "detached\n").unwrap();
+    git(&other, &["commit", "-qam", "Detached"]);
+    let detached = git(&other, &["rev-parse", "HEAD"]);
+    std::fs::write(root.join("a.txt"), "main\n").unwrap();
+    git(root, &["commit", "-qam", "Main"]);
+    std::fs::write(other.join("b.txt"), "work in progress\n").unwrap();
+    git(&other, &["add", "b.txt"]);
+    assert!(!git_status(&other, &["rebase", "--autostash", "main"]).0);
+
+    let repository = Repository::open(&Git::locate(None).unwrap(), root).unwrap();
+    let other = std::fs::canonicalize(&other).unwrap();
+    match repository.free_history_blocker() {
+        Some(FreeHistoryBlocker::Paused(path)) => {
+            assert_eq!(std::fs::canonicalize(path).unwrap(), other);
+        }
+        blocker => panic!("{blocker:?}"),
+    }
+    assert!(repository.free_recovery_history(false).is_err());
+    assert!(has_object(root, &detached));
+    // Cancelling brings it all back.
+    git(&other, &["rebase", "--abort"]);
+    assert_eq!(git(&other, &["rev-parse", "HEAD"]), detached);
+    assert!(other.join("b.txt").exists());
+
+    // A command holding the index.
+    std::fs::write(root.join(".git/index.lock"), "").unwrap();
+    assert!(matches!(
+        repository.free_history_blocker(),
+        Some(FreeHistoryBlocker::Busy(_))
+    ));
+    std::fs::remove_file(root.join(".git/index.lock")).unwrap();
+
+    // Nothing in the way: the other worktree's detached commit stays too.
+    assert_eq!(repository.free_history_blocker(), None);
+    repository.free_recovery_history(false).unwrap();
+    assert!(has_object(root, &detached));
+    assert!(git_status(root, &["fsck", "--no-progress"]).0);
 }

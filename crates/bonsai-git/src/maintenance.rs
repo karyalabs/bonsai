@@ -1,7 +1,58 @@
 //! How much room a repository's objects take, and packing them tighter
 //! (`git gc`).
 
+use std::path::{Path, PathBuf};
+
 use crate::{Repository, Result};
+
+/// Why Bonsai won't let go of the recovery history right now: deleting
+/// every unreachable object at once is only safe while nothing else needs
+/// them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FreeHistoryBlocker {
+    /// A rebase, merge, cherry-pick or revert is paused in the worktree at
+    /// this path: the commits and autostash it goes back to are often in
+    /// no branch.
+    Paused(PathBuf),
+    /// A Git command looks to be running in the worktree at this path (it
+    /// holds a lock file), and the objects it is writing aren't in a
+    /// branch yet.
+    Busy(PathBuf),
+}
+
+impl std::fmt::Display for FreeHistoryBlocker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Paused(path) => write!(
+                f,
+                "A rebase, merge, cherry-pick or revert is paused in {}. Finish or cancel it first.",
+                path.display()
+            ),
+            Self::Busy(path) => write!(
+                f,
+                "A Git command seems to be running in {}. Try again once it's done.",
+                path.display()
+            ),
+        }
+    }
+}
+
+/// State Git leaves in a worktree's git dir while an operation is paused.
+const PAUSED: [&str; 7] = [
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+    "MERGE_HEAD",
+    "MERGE_AUTOSTASH",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+];
+
+/// Lock files a running Git command holds in a worktree's git dir.
+const LOCKS: [&str; 2] = ["index.lock", "HEAD.lock"];
+
+/// Lock files in the shared Git folder.
+const SHARED_LOCKS: [&str; 2] = ["packed-refs.lock", "shallow.lock"];
 
 /// What `git count-objects -v` reports, in bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,10 +183,21 @@ impl Repository {
     ///
     /// Only the recovery entries no branch still reaches go (the
     /// unreachable ones of `git reflog expire`), in every worktree, so
-    /// `git switch -` and the like keep working. The stash list is a
-    /// reflog too, and stays whole. Settings that keep a ref's entries
-    /// longer (`gc.<pattern>.reflogExpireUnreachable`) are respected.
+    /// `git switch -` and the like keep working. Settings that keep a
+    /// ref's entries longer (`gc.<pattern>.reflogExpireUnreachable`) are
+    /// respected; a plain `gc.reflogExpireUnreachable` is overridden. The
+    /// stash list is a reflog too: Git never expires it unless a
+    /// `gc.<pattern>` setting matches `refs/stash`, and then it keeps
+    /// what that setting says, as `git gc` would. The `-c` settings below
+    /// say the same for a Git that doesn't.
+    ///
+    /// Refuses while an operation is paused or a Git command seems to be
+    /// running in any worktree ([`Self::free_history_blocker`]): what they
+    /// need may be in no branch, and every unreachable object goes at once.
     pub fn free_recovery_history(&self, thorough: bool) -> Result<()> {
+        if let Some(blocker) = self.free_history_blocker() {
+            return Err(crate::Error::Refused(blocker.to_string()));
+        }
         let git = self.git();
         git.run(
             &git.command([
@@ -152,6 +214,45 @@ impl Repository {
             .cwd(self.root()),
         )?;
         self.pack(thorough, true)
+    }
+
+    /// What stops [`Self::free_recovery_history`] now, in any worktree.
+    #[must_use]
+    pub fn free_history_blocker(&self) -> Option<FreeHistoryBlocker> {
+        let common = self.common_dir();
+        // The main worktree's git dir is the shared one; each linked one
+        // has its own under worktrees/, whose gitdir file names it.
+        let mut dirs: Vec<(PathBuf, PathBuf)> = vec![(
+            common.clone(),
+            common
+                .parent()
+                .map_or_else(|| common.clone(), Path::to_path_buf),
+        )];
+        if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                let shown = std::fs::read_to_string(dir.join("gitdir"))
+                    .ok()
+                    .map(|text| PathBuf::from(text.trim_end_matches(['\n', '\r'])))
+                    .and_then(|file| file.parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| dir.clone());
+                dirs.push((dir, shown));
+            }
+        }
+        for (dir, shown) in &dirs {
+            if PAUSED.iter().any(|name| dir.join(name).exists()) {
+                return Some(FreeHistoryBlocker::Paused(shown.clone()));
+            }
+        }
+        for (dir, shown) in &dirs {
+            if LOCKS.iter().any(|name| dir.join(name).exists()) {
+                return Some(FreeHistoryBlocker::Busy(shown.clone()));
+            }
+        }
+        SHARED_LOCKS
+            .iter()
+            .any(|name| common.join(name).exists())
+            .then(|| FreeHistoryBlocker::Busy(dirs[0].1.clone()))
     }
 
     /// `git gc`, deleting every unreachable object when `prune_now`
