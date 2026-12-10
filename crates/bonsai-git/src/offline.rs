@@ -197,7 +197,11 @@ impl Repository {
         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             return Err(Error::Cancelled);
         }
-        let lfs = self.offline_lfs()?;
+        // Nothing left to download for the branch: listing can't fetch.
+        let branch_here = files
+            .as_ref()
+            .is_none_or(|files| files.branch == 0 && files.complete);
+        let lfs = self.offline_lfs(branch_here)?;
         let submodules = self.uncloned_submodules()?;
         Ok(OfflineReadiness {
             remotes,
@@ -367,7 +371,7 @@ impl Repository {
 
     /// The LFS files the current branch and its upstream need, read
     /// without downloading anything.
-    fn offline_lfs(&self) -> Result<Option<OfflineLfs>> {
+    fn offline_lfs(&self, branch_here: bool) -> Result<Option<OfflineLfs>> {
         let Some(media) = self.lfs_media_dir()? else {
             return Ok(self
                 .has_lfs_attributes()
@@ -379,7 +383,7 @@ impl Repository {
         };
         // Older Git would download the files that point to LFS files to
         // list them, and hang without a connection.
-        if self.git().version() < NO_LAZY_FETCH_SINCE && !self.promisor_remotes()?.is_empty() {
+        if !branch_here && self.git().version() < NO_LAZY_FETCH_SINCE {
             return Ok(self.has_lfs_attributes().then_some(OfflineLfs::Unknown));
         }
         let Some(listed) = self.lfs_listed(head)? else {

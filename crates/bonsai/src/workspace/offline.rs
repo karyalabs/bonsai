@@ -10,7 +10,8 @@ use bonsai_git::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled, Subscription, Window, div, px,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Window, div, px,
 };
 
 use crate::{
@@ -291,7 +292,12 @@ impl Render for OfflineDialog {
                 let mut rows = Vec::new();
                 // New commits.
                 let fetched = readiness.last_fetch.map_or_else(
-                    || format!("Never fetched. Remotes: {}.", readiness.remotes.join(", ")),
+                    || {
+                        format!(
+                            "No fetch recorded here yet. Remotes: {}.",
+                            readiness.remotes.join(", ")
+                        )
+                    },
                     |at| {
                         format!(
                             "Last fetched {} from {}.",
@@ -545,8 +551,8 @@ impl Render for OfflineDialog {
         div()
             .flex()
             .flex_col()
+            .w_full()
             .gap(px(14.))
-            .w(px(520.))
             .child(dialog_title("offline.title", cx).child("Get Ready to Work Offline"))
             .child(dialog_description("offline.description", cx).child(
                 "Download what Bonsai would otherwise fetch from a server when you read history, switch branches or build, so it all works without a connection.",
@@ -554,7 +560,16 @@ impl Render for OfflineDialog {
             .child(body)
             .children(progress)
             .when_some(self.error.clone(), |column, error| {
-                column.child(div().text_xs().text_color(c.destructive).child(error))
+                column.child(
+                    div()
+                        .id("offline.error")
+                        .w_full()
+                        .max_h(px(96.))
+                        .overflow_y_scroll()
+                        .text_xs()
+                        .text_color(c.destructive)
+                        .child(error),
+                )
             })
             .child(
                 dialog_footer(cx)
