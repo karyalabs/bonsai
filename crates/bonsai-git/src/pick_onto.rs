@@ -46,7 +46,7 @@ fn raw_message(raw: &[u8]) -> Vec<u8> {
 }
 
 /// What copying commits onto a tip made.
-enum Copied {
+pub(crate) enum Copied {
     Done {
         tip: String,
         copied: usize,
@@ -63,10 +63,10 @@ enum Copied {
 /// How [`Repository::copy_commits`] words its refusals, and whether it
 /// keeps commits that were empty to begin with.
 #[derive(Clone, Copy)]
-struct CopyHints<'a> {
-    root: &'a str,
-    merge: &'a str,
-    keep_empty: bool,
+pub(crate) struct CopyHints<'a> {
+    pub(crate) root: &'a str,
+    pub(crate) merge: &'a str,
+    pub(crate) keep_empty: bool,
 }
 
 /// What rebasing a branch that isn't checked out did.
@@ -298,7 +298,12 @@ impl Repository {
     /// Copies `oids` (full ids, oldest first) onto `base`, each merged on
     /// with `merge-tree` and committed with `commit-tree`, keeping its
     /// author and message. Moves no ref.
-    fn copy_commits(&self, base: &str, oids: &[String], hints: CopyHints<'_>) -> Result<Copied> {
+    pub(crate) fn copy_commits(
+        &self,
+        base: &str,
+        oids: &[String],
+        hints: CopyHints<'_>,
+    ) -> Result<Copied> {
         let git = self.git();
         let run = |args: &[&str]| git.run(&git.command(args).cwd(self.root()));
         let text = |args: &[&str]| self.text(args);

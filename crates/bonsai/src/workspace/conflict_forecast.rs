@@ -38,21 +38,21 @@ pub enum ConflictForecastEvent {
 
 /// What the branches are checked against.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Trunk {
+pub(super) struct Trunk {
     /// The ref Git reads, such as `refs/remotes/origin/main`.
-    refname: String,
+    pub(super) refname: String,
     /// As shown, such as `origin/main`.
-    shown: String,
+    pub(super) shown: String,
     /// The main branch's own name, left out of the list.
-    local: String,
+    pub(super) local: String,
     /// Commits the local main branch has that its upstream doesn't.
-    local_ahead: u32,
+    pub(super) local_ahead: u32,
 }
 
 /// The main branch's upstream, else the main branch (`main`, `master`,
 /// `trunk` or `develop`, else the current one). Also the branches whose
 /// remote branch is gone.
-fn trunk(model: &RepositoryModel) -> Result<(Trunk, HashSet<String>), &'static str> {
+pub(super) fn trunk(model: &RepositoryModel) -> Result<(Trunk, HashSet<String>), &'static str> {
     let Some(snapshot) = model.snapshot() else {
         return Err("Bonsai is still reading this repository. Try again in a moment.");
     };

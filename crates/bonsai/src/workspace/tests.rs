@@ -562,6 +562,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.export-rules",
         "repository.prepare-offline",
         "repository.test-commits",
+        "repository.find-duplicates",
         "repository.branch-versions",
         "repository.optimize",
         "repository.check",
@@ -8378,4 +8379,66 @@ fn tests_every_commit_of_a_branch(cx: &mut TestAppContext) {
         .run(&git.command(["branch", "--show-current"]).cwd(&root))
         .unwrap();
     assert_eq!(branch.stdout_lossy().trim(), "feature");
+}
+
+#[gpui_kit::test]
+fn removes_commits_a_branch_has_twice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let git = Git::locate(None).unwrap();
+    let run = |args: &[&str]| {
+        git.run(&git.command(args).cwd(&root))
+            .unwrap()
+            .stdout_lossy()
+            .trim()
+            .to_owned()
+    };
+    for (key, value) in [
+        ("user.name", "Ada"),
+        ("user.email", "ada@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(&["config", key, value]);
+    }
+    let commit = |file: &str, message: &str| {
+        std::fs::write(root.join(file), message).unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", message]);
+    };
+    commit("start", "Start");
+    run(&["switch", "-qc", "feature"]);
+    commit("a", "Add a");
+    run(&["branch", "old"]);
+    run(&["switch", "-q", "main"]);
+    commit("main", "Move main on");
+    run(&["switch", "-q", "feature"]);
+    run(&["rebase", "-q", "main"]);
+    let rebased = run(&["rev-parse", "HEAD"]);
+    run(&["merge", "-q", "--no-edit", "old"]);
+
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(commands::FindDuplicates);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.duplicates_dialog().cloned().unwrap()
+    });
+    dialog.read_with(cx, |dialog, _| {
+        let found = dialog.found().expect("checked");
+        assert_eq!(found.groups.len(), 1);
+        assert!(matches!(
+            found.fix,
+            bonsai_git::DuplicateFix::DropMerge { .. }
+        ));
+    });
+    dialog.update(cx, super::DuplicatesDialog::remove);
+    cx.run_until_parked();
+    assert_eq!(run(&["rev-parse", "HEAD"]), rebased);
+    dialog.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.message(), None);
+        assert_eq!(dialog.found().map(|found| found.groups.len()), Some(0));
+    });
 }
