@@ -123,18 +123,22 @@ pub struct CloneOptions {
 pub fn bundle_start_problem(path: &Path) -> Option<&'static str> {
     use std::io::{BufRead as _, Read as _};
     const NOT_A_BUNDLE: &str = "This file isn't a Git bundle.";
+    const MAX_LINE: u64 = 64 * 1024;
     let Ok(file) = std::fs::File::open(path) else {
         return Some("Bonsai can't read this file.");
     };
-    // The header is text up to a blank line; the pack follows.
-    let mut header = std::io::BufReader::new(file.take(1 << 20));
+    // The header is text up to a blank line, a line per ref (so long for
+    // a big repository); the pack follows.
+    let mut header = std::io::BufReader::new(file);
     let mut line = Vec::new();
     let mut first = true;
     let mut branches = 0;
     loop {
         line.clear();
-        match header.read_until(b'\n', &mut line) {
+        match (&mut header).take(MAX_LINE).read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => return Some(NOT_A_BUNDLE),
+            // A line this long is no header line.
+            Ok(_) if line.last() != Some(&b'\n') => return Some(NOT_A_BUNDLE),
             Ok(_) => {}
         }
         let text = String::from_utf8_lossy(&line);
@@ -147,6 +151,19 @@ pub fn bundle_start_problem(path: &Path) -> Option<&'static str> {
         }
         if text.is_empty() {
             break;
+        }
+        // Version 3 capabilities: a bundle without file contents needs a
+        // partial clone, and Git refuses any it doesn't know.
+        if let Some(capability) = text.strip_prefix('@') {
+            if capability.starts_with("filter=") {
+                return Some(
+                    "This bundle leaves out file contents, so a clone can't start from it.",
+                );
+            }
+            if !capability.starts_with("object-format=") {
+                return Some(NOT_A_BUNDLE);
+            }
+            continue;
         }
         if text.starts_with('-') {
             return Some(
@@ -408,9 +425,9 @@ impl Repository {
     }
 
     /// After a clone that started from a bundle: deletes the refs Git
-    /// keeps for it (`refs/bundles/*`, the same commits as the remote's
-    /// branches by then), and says whether there were any, that is,
-    /// whether Git could use the bundle.
+    /// keeps for the bundle's branches (`refs/bundles/*`), which nothing
+    /// else uses, and says whether there were any, that is, whether Git
+    /// could use the bundle.
     #[must_use]
     pub fn forget_clone_bundle(&self) -> bool {
         let git = self.git();

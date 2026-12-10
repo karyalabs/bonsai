@@ -489,6 +489,51 @@ fn says_why_a_clone_cant_start_from_a_bundle() {
             .unwrap()
             .contains("only adds to earlier history")
     );
+    // Without file contents.
+    let filtered = file("filtered.bundle");
+    run(
+        &source,
+        &[
+            "bundle",
+            "create",
+            filtered.to_str().unwrap(),
+            "--filter=blob:none",
+            "main",
+        ],
+    );
+    if std::fs::read(&filtered).is_ok_and(|bytes| bytes.starts_with(b"# v3")) {
+        assert!(
+            bundle_start_problem(&filtered)
+                .unwrap()
+                .contains("leaves out file contents")
+        );
+    }
+    // Many branches: a header over a megabyte.
+    let mut input = String::new();
+    for i in 0..15_000 {
+        input += "create refs/heads/topic/a-rather-long-branch-name-";
+        input += &i.to_string();
+        input += " main
+";
+    }
+    git()
+        .run(
+            &git()
+                .command(["update-ref", "--stdin"])
+                .cwd(&source)
+                .stdin(input.into_bytes()),
+        )
+        .unwrap();
+    run(
+        &source,
+        &[
+            "bundle",
+            "create",
+            file("big.bundle").to_str().unwrap(),
+            "--branches",
+        ],
+    );
+    assert_eq!(bundle_start_problem(&file("big.bundle")), None);
     std::fs::write(file("notes.txt"), "not a bundle\n").unwrap();
     assert_eq!(
         bundle_start_problem(&file("notes.txt")),

@@ -513,7 +513,13 @@ impl CloneDialog {
             };
             // Git would quietly download everything from a bundle it can't
             // start from: say why now instead.
-            let problem = chosen.as_deref().and_then(bonsai_git::bundle_start_problem);
+            let problem = match chosen.clone() {
+                Some(path) => {
+                    cx.background_spawn(async move { bonsai_git::bundle_start_problem(&path) })
+                        .await
+                }
+                None => None,
+            };
             let _ = this.update(cx, |this, cx| {
                 this.start_problem = problem.map(SharedString::from);
                 this.options.start_from = chosen
