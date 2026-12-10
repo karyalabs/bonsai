@@ -352,7 +352,7 @@ fn dir_size(dir: &Path) -> (usize, u64) {
 }
 
 impl Repository {
-    fn lfs_git<I, S>(&self, args: I) -> Result<crate::Output>
+    pub(crate) fn lfs_git<I, S>(&self, args: I) -> Result<crate::Output>
     where
         I: IntoIterator<Item = S>,
         S: Into<std::ffi::OsString>,
@@ -386,7 +386,7 @@ impl Repository {
         }
     }
 
-    fn require_lfs(&self) -> Result<()> {
+    pub(crate) fn require_lfs(&self) -> Result<()> {
         if self.lfs_version().is_none() {
             return Err(Error::Refused(
                 "Git LFS isn't installed. Install it with `brew install git-lfs`, then try again."

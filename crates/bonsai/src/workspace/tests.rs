@@ -545,6 +545,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.push",
         "repository.purge",
         "repository.fix-authors",
+        "repository.move-into-lfs",
         "repository.scan-history",
         "edit.undo",
         "repository.settings",

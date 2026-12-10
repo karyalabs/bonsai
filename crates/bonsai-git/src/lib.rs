@@ -163,9 +163,10 @@ pub use partial::MissingFiles;
 pub use patch::{ApplyMode, LinePosition, LineSide, PatchHunks, hunk_changes, partial_patch};
 pub use pick_onto::{PICK_ONTO_SINCE, PickedOnto, RebasedElsewhere};
 pub use purge::{
-    AuthorReport, AuthorScan, AuthorStep, HistoryIdentity, HistoryScan, Identity, PurgeBlocker,
-    PurgeReport, PurgeScan, PurgeStep, PurgeTarget, RefChange, ScanFinding, ScanOptions,
-    ScanReason, SplitReport, credentials_in, format_bytes, sensitive_name,
+    AuthorReport, AuthorScan, AuthorStep, HistoryIdentity, HistoryScan, Identity, LfsCandidate,
+    LfsHistoryScan, LfsMigrateReport, LfsMigrateStep, PurgeBlocker, PurgeReport, PurgeScan,
+    PurgeStep, PurgeTarget, RefChange, ScanFinding, ScanOptions, ScanReason, SplitReport,
+    credentials_in, format_bytes, is_extension_pattern, sensitive_name,
 };
 pub use range_diff::{BranchVersion, VersionChange, VersionCommit, parse_range_diff};
 pub use reach::{CommitReach, MergedIn};
