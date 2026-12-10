@@ -456,7 +456,7 @@ impl Repository {
 
     /// Works out what merging `head` into `base` would meet, with
     /// `git merge-tree` (Git 2.38 or later), which moves no branch and
-    /// touches no file; it only adds objects. In a partial clone it fetches
+    /// touches no file; its objects go to a scratch store. In a partial clone it fetches
     /// nothing, and fails instead where it would need to.
     ///
     /// # Errors
@@ -465,18 +465,23 @@ impl Repository {
     pub fn merge_preview(&self, base: &str, head: &str) -> Result<MergePreview> {
         let git = self.git();
         let (base, head) = (format!("{base}^{{commit}}"), format!("{head}^{{commit}}"));
+        // The trial merge's objects go to a scratch store, so they aren't
+        // left in the repository as lost files.
+        let scratch = ScratchObjects::new(self, git)?;
         let merge = git.run_unchecked(
-            &git.command([
-                "merge-tree",
-                "--write-tree",
-                "-z",
-                "--name-only",
-                "--no-messages",
-                &base,
-                &head,
-            ])
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .cwd(self.root()),
+            &scratch.apply(
+                git.command([
+                    "merge-tree",
+                    "--write-tree",
+                    "-z",
+                    "--name-only",
+                    "--no-messages",
+                    &base,
+                    &head,
+                ])
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .cwd(self.root()),
+            ),
         )?;
         // 0 is a clean merge and 1 one with conflicts, after the tree it
         // wrote; anything else, or a 1 without that, is a failure.

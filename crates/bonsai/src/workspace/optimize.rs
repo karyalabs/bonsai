@@ -701,7 +701,7 @@ impl OptimizeDialog {
             .gap(px(6.))
             .pt(px(2.))
             .child(div().text_xs().text_color(c.destructive).child(
-                "This deletes for good the commits you reset or rebased away, deleted branches and dropped stashes, in every worktree. Recover Lost Commits can't bring them back, and Undo starts over. Your branches, tags and stashes stay. Close other Git apps working on this repository first.",
+                "This deletes for good the commits you reset or rebased away, deleted branches, dropped stashes and lost files, in every worktree. Recover Lost Commits and Recover Lost Files can't bring them back, and Undo starts over. Your branches, tags and stashes stay. Close other Git apps working on this repository first.",
             ))
             .child(
                 div()

@@ -553,6 +553,7 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.clean-up-branches",
         "repository.remove-ignored",
         "repository.restore-deleted",
+        "repository.lost-files",
         "repository.branch-versions",
         "repository.optimize",
         "repository.check",
@@ -1351,6 +1352,56 @@ fn finds_a_deleted_file_and_restores_it(cx: &mut TestAppContext) {
         "first notes\n"
     );
     assert!(!root.join("plan.md").exists());
+}
+
+#[gpui_kit::test]
+fn finds_a_file_a_reset_lost_and_saves_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repository(dir.path(), "mill");
+    let git = Git::locate(None).unwrap();
+    std::fs::write(root.join("draft.md"), "never committed\n").unwrap();
+    for args in [
+        vec!["add", "draft.md"],
+        vec!["write-tree"],
+        vec!["reset", "-q", "--hard"],
+    ] {
+        git.run(&git.command(args).cwd(&root)).unwrap();
+    }
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_paths(std::slice::from_ref(&root), cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(commands::RecoverLostFiles);
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, _| {
+        workspace.lost_files_dialog().cloned().unwrap()
+    });
+    let file = dialog.read_with(cx, |dialog, cx| {
+        let files = dialog.files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name.as_deref(), Some("draft.md"));
+        assert_eq!(super::suggested_name(&files[0]), "draft.md");
+        assert!(super::matches_lost_filter(&files[0], "NEVER draft"));
+        assert!(!super::matches_lost_filter(&files[0], "missing"));
+        assert_eq!(dialog.visible(cx).len(), 1);
+        files[0].clone()
+    });
+    let saved = dir.path().join("saved.md");
+    dialog.update(cx, |dialog, cx| dialog.save_to(&file, saved.clone(), cx));
+    cx.run_until_parked();
+    dialog.read_with(cx, |dialog, _| {
+        assert_eq!(
+            dialog.saved(&file),
+            Some(&super::lost_files::Saved::To(saved.clone()))
+        );
+    });
+    assert!(workspace.read_with(cx, |workspace, _| workspace.lost_files_dialog().is_some()));
+    assert_eq!(
+        std::fs::read_to_string(&saved).unwrap(),
+        "never committed\n"
+    );
 }
 
 #[gpui_kit::test]

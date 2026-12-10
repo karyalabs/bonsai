@@ -145,7 +145,7 @@ pub fn is_commit_date(text: &str) -> bool {
 /// target (after any earlier ones for the same target) and becomes a Fixup
 /// or a Squash. A target is named by its summary or a hash prefix. Returns
 /// A name no other scratch file of this or another Bonsai has.
-fn scratch_name(prefix: &str) -> String {
+pub(crate) fn scratch_name(prefix: &str) -> String {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

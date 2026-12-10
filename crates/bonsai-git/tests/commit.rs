@@ -69,7 +69,17 @@ fn an_empty_index_or_failing_hook_is_an_error_with_its_output() {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let error = repository.commit("Blocked", false).unwrap_err();
+    // Another test's process can briefly hold the new hook open for
+    // writing as it forks, so exec fails with "Text file busy" for a
+    // moment.
+    let mut error = repository.commit("Blocked", false).unwrap_err();
+    for _ in 0..20 {
+        if !error.to_string().contains("Text file busy") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        error = repository.commit("Blocked", false).unwrap_err();
+    }
     assert!(error.to_string().contains("lint failed: a.txt"), "{error}");
     assert!(repository.head_is_unborn().unwrap());
 }
