@@ -72,7 +72,7 @@ impl Repository {
             .ok_or_else(|| Error::NotARepository(self.git_dir().to_path_buf()))
     }
 
-    fn run_with_paths(&self, args: &[&str], paths: &[PathBuf]) -> Result<()> {
+    pub(crate) fn run_with_paths(&self, args: &[&str], paths: &[PathBuf]) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
@@ -86,16 +86,19 @@ impl Repository {
 
     /// Stages these paths (relative to the work tree), including deletions
     /// and untracked files.
+    /// A repository inside this one is left out (see
+    /// [`Repository::nested_repositories`]).
+    ///
+    /// # Errors
+    /// When Git can't stage, or only such repositories were asked for.
     pub fn stage(&self, paths: &[PathBuf]) -> Result<()> {
-        self.run_with_paths(&["add", "--all"], paths)
+        self.stage_leaving_nested(paths)
     }
 
     /// Stages every change in the work tree.
+    /// Repositories inside this one are left out.
     pub fn stage_all(&self) -> Result<()> {
-        let root = self.work_tree()?;
-        self.git()
-            .run(&self.git().command(["add", "--all"]).cwd(root))?;
-        Ok(())
+        self.stage_all_leaving_nested()
     }
 
     /// Stages every change to a tracked file, leaving untracked files out

@@ -9,7 +9,7 @@ use std::{
 
 use bonsai_git::{
     Change, ChangeKind, DiffTarget, EntryStatus, IgnoreRule, InProgress, LineCount, LineCounts,
-    LineEndings, OperationAction, Side, Snapshot, sensitive_name,
+    LineEndings, NestedRepository, OperationAction, Side, Snapshot, sensitive_name,
 };
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -413,6 +413,10 @@ pub struct ChangesView {
     stopped_on_command: Option<bool>,
     /// A rebase that keeps merges stopped while making one again.
     stopped_at_merge: bool,
+    /// Repositories inside this one, which staging leaves out; read after
+    /// each snapshot.
+    nested: Rc<Vec<NestedRepository>>,
+    nested_task: Option<Task<()>>,
     _events: Subscription,
 }
 
@@ -429,6 +433,53 @@ enum RowAction {
     StageGroup(Group),
     UnstageAll,
     DiscardGroup(Group),
+}
+
+fn nested_at<'a>(nested: &'a [NestedRepository], path: &Path) -> Option<&'a NestedRepository> {
+    let text = path.as_os_str().to_string_lossy();
+    let path = Path::new(text.trim_end_matches('/'));
+    nested.iter().find(|nested| nested.path == path)
+}
+
+/// Whether a repository inside this one can be recorded as a submodule:
+/// one with a commit and a remote others can reach.
+fn can_be_submodule(nested: &NestedRepository) -> bool {
+    nested.present && !nested.unborn && nested.url.is_some()
+}
+
+/// What the Changes banner says about a repository inside this one, and
+/// how many more there are.
+fn nested_detail(nested: &NestedRepository, more: usize) -> String {
+    let path = nested.path.display();
+    let mut detail = if nested.staged {
+        format!(
+            "{path} is a repository of its own, staged as just its current commit: anyone who clones gets an empty folder."
+        )
+    } else {
+        format!("{path} is a repository of its own, so staging leaves it out.")
+    };
+    let next = if !nested.present {
+        " Its folder has no repository in it any more: unstage it.".to_owned()
+    } else if nested.unborn {
+        " It has no commits yet, so it can't be a submodule.".to_owned()
+    } else if let Some(url) = &nested.url {
+        let mut next = format!(" Add it as a submodule to record where it comes from: {url}.");
+        if nested.unpushed {
+            next.push_str(" Push its current commit first, or others can't fetch it.");
+        }
+        next
+    } else if nested.staged {
+        " It has no remote others can reach: unstage it, then add it to .gitignore, or push it somewhere and add it as a submodule.".to_owned()
+    } else {
+        " It has no remote others can reach: add it to .gitignore, or push it somewhere and add it as a submodule.".to_owned()
+    };
+    detail.push_str(&next);
+    match more {
+        0 => {}
+        1 => detail.push_str(" 1 more repository is inside this one."),
+        n => detail = format!("{detail} {n} more repositories are inside this one."),
+    }
+    detail
 }
 
 /// The line counts for a row's side of its change.
@@ -539,6 +590,7 @@ impl ChangesView {
         let events = cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
             if matches!(event, RepositoryEvent::SnapshotChanged) {
                 this.read_stopped_to_edit(cx);
+                this.load_nested(cx);
                 this.sync(cx);
             }
         });
@@ -564,9 +616,12 @@ impl ChangesView {
             has_plan: false,
             stopped_on_command: None,
             stopped_at_merge: false,
+            nested: Rc::default(),
+            nested_task: None,
             _events: events,
         };
         this.read_stopped_to_edit(cx);
+        this.load_nested(cx);
         this.sync(cx);
         this
     }
@@ -650,6 +705,138 @@ impl ChangesView {
             text.clone_into(&mut self.filter_text);
             self.sync(cx);
         }
+    }
+
+    /// Finds repositories inside this one among the untracked and newly
+    /// staged changes, in the background since it reads their settings.
+    fn load_nested(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let Some(snapshot) = model.snapshot() else {
+            return;
+        };
+        let candidates: Vec<Change> = snapshot
+            .changes
+            .iter()
+            .filter(|c| {
+                c.kind == ChangeKind::Untracked
+                    && c.path.as_os_str().to_string_lossy().ends_with('/')
+                    || c.submodule
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            // An earlier read still running mustn't bring them back.
+            self.nested_task = None;
+            if !self.nested.is_empty() {
+                self.nested = Rc::default();
+                self.rebuild_menu(cx);
+                cx.notify();
+            }
+            return;
+        }
+        let repository = model.repository().clone();
+        let task = cx.background_spawn(async move { repository.nested_repositories(&candidates) });
+        self.nested_task = Some(cx.spawn(async move |this, cx| {
+            let nested = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.nested = Rc::new(nested);
+                this.rebuild_menu(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The repository inside this one at `path`, if it is one.
+    #[must_use]
+    pub fn nested_at(&self, path: &Path) -> Option<&NestedRepository> {
+        nested_at(&self.nested, path)
+    }
+
+    /// Records a repository inside this one as a submodule, where it is.
+    pub fn add_nested_as_submodule(&mut self, nested: NestedRepository, cx: &mut Context<Self>) {
+        let Some(url) = nested.url.clone() else {
+            return;
+        };
+        let name = format!("Add {} as a submodule", nested.path.display());
+        self.model.update(cx, |model, cx| {
+            model.run(
+                name,
+                move |repository| repository.add_nested_as_submodule(&nested.path, &url),
+                cx,
+            );
+        });
+    }
+
+    fn render_nested(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let first = self.nested.first()?.clone();
+        let theme = UiTheme::read(cx).clone();
+        let c = &theme.colors;
+        let more = self.nested.len() - 1;
+        let detail = nested_detail(&first, more);
+        let mut buttons = div().flex().gap(px(4.)).flex_none();
+        if first.staged {
+            let unstage = first.path.clone();
+            buttons = buttons.child(
+                Button::new("changes.nested.unstage")
+                    .variant(ButtonVariant::Outline)
+                    .label("Unstage")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.unstage(vec![unstage.clone()], cx);
+                    })),
+            );
+        } else {
+            let ignore = first.path.clone();
+            buttons = buttons.child(
+                Button::new("changes.nested.ignore")
+                    .variant(ButtonVariant::Outline)
+                    .label("Add to .gitignore")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.ignore(IgnoreRule::Path(ignore.clone()), cx);
+                    })),
+            );
+        }
+        if can_be_submodule(&first) {
+            let nested = first.clone();
+            buttons = buttons.child(
+                Button::new("changes.nested.submodule")
+                    .label("Add as Submodule")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.add_nested_as_submodule(nested.clone(), cx);
+                    })),
+            );
+        }
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(8.))
+                .bg(c.muted)
+                .border_b_1()
+                .border_color(c.border)
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            lucide(LucideIcon::FolderGit2)
+                                .size(px(15.))
+                                .flex_shrink_0()
+                                .mt(px(2.))
+                                .text_color(if first.staged {
+                                    c.warning
+                                } else {
+                                    c.muted_foreground
+                                }),
+                        )
+                        .child(div().flex_1().min_w_0().text_sm().child(detail)),
+                )
+                .child(buttons),
+        )
     }
 
     fn load_counts(&mut self, cx: &mut Context<Self>) {
@@ -1477,6 +1664,28 @@ impl ChangesView {
             }
         };
         let mut items = Vec::new();
+        // A repository inside this one: keep it as a submodule.
+        if let Some(path) = targets.single()
+            && let Some(nested) = self
+                .nested_at(path)
+                .filter(|n| can_be_submodule(n))
+                .cloned()
+        {
+            items.push(
+                MenuItem::new("changes.nested.add-submodule", "Add as Submodule")
+                    .icon(LucideIcon::FolderGit2)
+                    .description("Keeps it in place, with a link to where it comes from")
+                    .on_click({
+                        let this = this.clone();
+                        move |_, _, cx| {
+                            let nested = nested.clone();
+                            let _ = this
+                                .update(cx, |view, cx| view.add_nested_as_submodule(nested, cx));
+                        }
+                    }),
+            );
+            items.push(MenuItem::separator());
+        }
         // A secrets file's first choice is to keep it out of Git. Only for an
         // untracked file: ignoring a tracked one doesn't stop tracking it.
         if let [path] = targets.untracked.as_slice()
@@ -1916,6 +2125,7 @@ impl ChangesView {
         show_folder: bool,
         selected: bool,
         count: Option<LineCount>,
+        nested: Option<bool>,
         view: &WeakEntity<Self>,
     ) -> gpui_kit::AnyElement {
         let c = &theme.colors;
@@ -2139,6 +2349,27 @@ impl ChangesView {
                             .text_color(c.warning),
                     )
                     .into_any_element()
+            } else if let Some(staged) = nested {
+                div()
+                    .id(SharedString::from(format!("changes.nested.{key}")))
+                    .flex_shrink_0()
+                    .tooltip(move |_, cx| {
+                        text_tooltip(
+                            if staged {
+                                "A repository of its own, staged as just its current commit: anyone who clones gets an empty folder."
+                            } else {
+                                "A repository of its own: staging leaves it out."
+                            }
+                            .into(),
+                            cx,
+                        )
+                    })
+                    .child(
+                        lucide(LucideIcon::FolderGit2)
+                            .size(px(15.))
+                            .text_color(if staged { c.warning } else { c.muted_foreground }),
+                    )
+                    .into_any_element()
             } else {
                 lucide(if change.submodule {
                     LucideIcon::Package
@@ -2208,6 +2439,7 @@ impl ChangesView {
         let view = cx.entity().downgrade();
         let row_view = view.clone();
         let counts = self.counts.clone();
+        let nested = self.nested.clone();
         let selected = self.selected_ids();
         Tree::new(
             "changes.tree",
@@ -2221,6 +2453,11 @@ impl ChangesView {
                         false,
                         selected.contains(&change.id),
                         row_count(&counts, change),
+                        change
+                            .change
+                            .as_ref()
+                            .and_then(|c| nested_at(&nested, &c.path))
+                            .map(|n| n.staged),
                         &row_view,
                     );
                 }
@@ -2401,6 +2638,7 @@ impl Render for ChangesView {
         let view = cx.entity().downgrade();
         let row_view = view.clone();
         let counts = self.counts.clone();
+        let nested = self.nested.clone();
         let selected = self.selected_ids();
         let list = VirtualList::new(
             "changes.list",
@@ -2416,6 +2654,10 @@ impl Render for ChangesView {
                             true,
                             selected.contains(&r.id),
                             row_count(&counts, r),
+                            r.change
+                                .as_ref()
+                                .and_then(|c| nested_at(&nested, &c.path))
+                                .map(|n| n.staged),
                             &row_view,
                         )
                     },
@@ -2459,11 +2701,13 @@ impl Render for ChangesView {
             .filter(|r| r.group == Group::Conflicted && r.change.is_some())
             .count();
         let banner = operation.map(|operation| self.render_operation(operation, conflicts, cx));
+        let nested = self.render_nested(cx);
         div()
             .size_full()
             .flex()
             .flex_col()
             .children(banner)
+            .children(nested)
             .when(total > 0, |this| {
                 this.child(
                     div()
@@ -2880,6 +3124,44 @@ fn clean_state(snapshot: &bonsai_git::Snapshot, theme: &UiTheme) -> impl IntoEle
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_what_to_do_with_a_repository_inside() {
+        let nested = NestedRepository {
+            path: PathBuf::from("vendor/lib"),
+            url: Some("https://example.com/lib.git".into()),
+            present: true,
+            ..NestedRepository::default()
+        };
+        assert_eq!(
+            nested_detail(&nested, 0),
+            "vendor/lib is a repository of its own, so staging leaves it out. Add it as a submodule to record where it comes from: https://example.com/lib.git."
+        );
+        assert!(can_be_submodule(&nested));
+        let staged = NestedRepository {
+            staged: true,
+            url: None,
+            ..nested.clone()
+        };
+        assert!(nested_detail(&staged, 2).contains("staged as just its current commit"));
+        assert!(nested_detail(&staged, 2).contains("unstage it, then add it to .gitignore"));
+        assert!(nested_detail(&staged, 2).ends_with("2 more repositories are inside this one."));
+        assert!(!can_be_submodule(&staged));
+        let unborn = NestedRepository {
+            unborn: true,
+            ..nested.clone()
+        };
+        assert!(
+            nested_detail(&unborn, 0)
+                .ends_with("It has no commits yet, so it can't be a submodule.")
+        );
+        assert!(!can_be_submodule(&unborn));
+        let unpushed = NestedRepository {
+            unpushed: true,
+            ..nested
+        };
+        assert!(nested_detail(&unpushed, 1).contains("Push its current commit first"));
+    }
 
     #[test]
     fn flags_unstaged_secrets_files_by_the_purge_scanners_names() {

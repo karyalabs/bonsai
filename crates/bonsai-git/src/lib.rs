@@ -45,6 +45,7 @@ mod merge_preview;
 mod merge_rules;
 mod mirror;
 mod moved;
+mod nested;
 mod notes_share;
 mod only_here;
 mod partial;
@@ -155,6 +156,7 @@ pub use merge_preview::{
 pub use merge_rules::{MergeRule, MergeSetting};
 pub use mirror::CopyPlan;
 pub use moved::{MovedLines, moved_lines};
+pub use nested::NestedRepository;
 pub use notes_share::NotesGot;
 pub use only_here::{OnlyHere, UnpushedBranch, Upstream, WorktreeWork, is_local_url};
 pub use partial::MissingFiles;
