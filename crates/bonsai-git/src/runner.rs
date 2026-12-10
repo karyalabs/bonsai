@@ -810,7 +810,11 @@ impl PipeReader {
     /// What's been read so far, leaving the thread to whatever still holds
     /// the pipe open.
     fn so_far(self) -> Vec<u8> {
-        self.shared.map_or_else(Vec::new, |buffer| take(&buffer))
+        match self.shared {
+            Some(buffer) => take(&buffer),
+            None if self.handle.is_finished() => self.handle.join().unwrap_or_default(),
+            None => Vec::new(),
+        }
     }
 }
 
