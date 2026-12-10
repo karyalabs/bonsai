@@ -4822,6 +4822,16 @@ impl Workspace {
         // A second press stops it.
         if let Some(cancel) = self.fetch_all.take() {
             cancel.cancel();
+            self.toasts.update(cx, |toasts, cx| {
+                toasts.dismiss(&SharedString::from("workspace.fetch-all"), cx);
+                toasts.push(
+                    "workspace.fetch-all",
+                    Notice::new("Stopped fetching")
+                        .description("Open tabs finish what they started.")
+                        .timeout(Duration::from_secs(5)),
+                    cx,
+                );
+            });
             cx.notify();
             return;
         }
@@ -4840,10 +4850,13 @@ impl Workspace {
                 .read(cx)
                 .snapshot()
                 .is_some_and(|snapshot| snapshot.remotes.is_empty());
-            if no_remotes || model.read(cx).is_pending(FETCH_ALL_REMOTES) {
+            if no_remotes {
                 continue;
             }
             open_count += 1;
+            if model.read(cx).is_pending(FETCH_ALL_REMOTES) {
+                continue;
+            }
             model.update(cx, |model, cx| {
                 model.run_network(
                     FETCH_ALL_REMOTES,

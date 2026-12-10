@@ -475,7 +475,8 @@ impl Repository {
 
     /// The remotes `git fetch --all` would fetch (not `skipFetchAll`),
     /// split into bundle remotes and the rest.
-    fn fetch_all_remotes_split(&self) -> (Vec<String>, Vec<String>) {
+    #[must_use]
+    pub fn fetch_all_remotes_split(&self) -> (Vec<String>, Vec<String>) {
         let git = self.git();
         let read = |args: &[&str]| {
             git.run_unchecked(&git.command(args.iter().copied()).cwd(self.root()))

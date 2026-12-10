@@ -35,22 +35,42 @@ pub enum FetchOutcome {
 }
 
 /// Git for fetches nobody is watching: a credential helper or SSH may not
-/// open a window to ask for a password. What's saved still answers.
+/// open a window or the terminal to ask for a password. What's saved
+/// still answers.
 #[must_use]
 pub fn unattended(git: &Git) -> Git {
-    let mut git = git
+    let git = git
         .clone()
         .with_env("GCM_INTERACTIVE", "never")
         .with_env("SSH_ASKPASS_REQUIRE", "never")
+        .with_env("GIT_TERMINAL_PROMPT", "0")
         .with_env("GH_PROMPT_DISABLED", "1");
-    // Only when the person's own environment sets no Git config this way.
-    if std::env::var_os("GIT_CONFIG_COUNT").is_none() {
-        git = git
-            .with_env("GIT_CONFIG_COUNT", "1")
-            .with_env("GIT_CONFIG_KEY_0", "credential.interactive")
-            .with_env("GIT_CONFIG_VALUE_0", "never");
+    // Added after any Git config the environment already sets this way.
+    let count = git
+        .env_var("GIT_CONFIG_COUNT")
+        .and_then(|count| count.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    git.with_env("GIT_CONFIG_COUNT", (count + 1).to_string())
+        .with_env(format!("GIT_CONFIG_KEY_{count}"), "credential.interactive")
+        .with_env(format!("GIT_CONFIG_VALUE_{count}"), "never")
+}
+
+/// `git` for this repository, with SSH told never to ask on the terminal
+/// (a host key or passphrase) unless the person chose their own SSH
+/// command, which would win over this.
+fn batch_ssh(git: &Git, root: &Path) -> Git {
+    let own = ["GIT_SSH_COMMAND", "GIT_SSH"]
+        .iter()
+        .any(|key| git.env_var(key).is_some())
+        || git
+            .run_unchecked(&git.command(["config", "core.sshCommand"]).cwd(root))
+            .is_ok_and(|output| !output.stdout_lossy().trim().is_empty());
+    if own {
+        git.clone()
+    } else {
+        git.clone()
+            .with_env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
     }
-    git
 }
 
 /// Fetches every remote of each repository at `paths`, [`AT_ONCE`] at a
@@ -68,13 +88,26 @@ pub fn fetch_repositories(
     let seen = Mutex::new(fetched);
     // Claim each repository's Git folder in order, so of two worktrees
     // the first listed is fetched.
-    let claims: Vec<Option<Repository>> = paths
+    let claims: Vec<Claim> = paths
         .iter()
         .map(|path| {
-            let repository = Repository::open(git, path).ok()?;
+            if !path.exists() {
+                return Claim::Skip;
+            }
+            let repository = match Repository::open(git, path) {
+                Ok(repository) => repository,
+                Err(error) => return Claim::Broken(reason(&error.to_string())),
+            };
             let common = repository.common_dir();
             let common = std::fs::canonicalize(&common).unwrap_or(common);
-            seen.lock().ok()?.insert(common).then_some(repository)
+            if !seen.lock().is_ok_and(|mut seen| seen.insert(common)) {
+                return Claim::Skip;
+            }
+            let git = batch_ssh(git, repository.root());
+            match Repository::open(&git, path) {
+                Ok(repository) => Claim::Fetch(repository),
+                Err(error) => Claim::Broken(reason(&error.to_string())),
+            }
         })
         .collect();
     let next = AtomicUsize::new(0);
@@ -85,20 +118,16 @@ pub fn fetch_repositories(
             scope.spawn(|| {
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(path) = paths.get(index) else {
+                    let Some(claim) = claims.get(index) else {
                         return;
                     };
                     let outcome = if cancel.is_cancelled() {
                         FetchOutcome::Skipped
                     } else {
-                        match &claims[index] {
-                            Some(repository) => fetch_one(repository, stall, cancel),
-                            None if path.exists() && !is_repository(git, path) => {
-                                FetchOutcome::Failed(
-                                    "This folder isn't a Git repository any more.".to_owned(),
-                                )
-                            }
-                            None => FetchOutcome::Skipped,
+                        match claim {
+                            Claim::Fetch(repository) => fetch_one(repository, stall, cancel),
+                            Claim::Broken(reason) => FetchOutcome::Failed(reason.clone()),
+                            Claim::Skip => FetchOutcome::Skipped,
                         }
                     };
                     if let Ok(mut slot) = results[index].lock() {
@@ -122,16 +151,21 @@ pub fn fetch_repositories(
         .collect()
 }
 
-fn is_repository(git: &Git, path: &Path) -> bool {
-    Repository::open(git, path).is_ok()
+/// What to do with one path, decided in order before any fetch starts.
+enum Claim {
+    Fetch(Repository),
+    /// Gone, or its Git folder is fetched with another.
+    Skip,
+    /// There, but Git won't open it: why.
+    Broken(String),
 }
 
 fn fetch_one(repository: &Repository, stall: Duration, cancel: &CancelToken) -> FetchOutcome {
-    let git = repository.git();
-    let remotes = git
-        .run(&git.command(["remote"]).cwd(repository.root()))
-        .map_or_default(|output| output.stdout_lossy());
-    if remotes.trim().is_empty() {
+    // Each remote on its own: Git shows no progress for `--all`, and the
+    // limit is on silence, not on how long a big fetch takes.
+    let (bundles, others) = repository.fetch_all_remotes_split();
+    let remotes: Vec<String> = others.into_iter().chain(bundles).collect();
+    if remotes.is_empty() {
         return FetchOutcome::NoRemote;
     }
     // Stops this fetch when it stalls, or when all are cancelled.
@@ -167,11 +201,23 @@ fn fetch_one(repository: &Repository, stall: Duration, cancel: &CancelToken) -> 
             }
         })
     };
-    let progress: bonsai_git::Progress = Arc::new(move |_| {
+    let heard = move || {
         let now = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         last.store(now, Ordering::Relaxed);
+    };
+    let progress: bonsai_git::Progress = Arc::new({
+        let heard = heard.clone();
+        move |_| heard()
     });
-    let result = repository.fetch(None, true, Some(progress), Some(own));
+    let result = remotes.iter().try_for_each(|remote| {
+        heard();
+        repository.fetch(
+            Some(remote),
+            true,
+            Some(progress.clone()),
+            Some(own.clone()),
+        )
+    });
     done.store(true, Ordering::Relaxed);
     let _ = watchdog.join();
     match result {
@@ -226,8 +272,7 @@ pub fn summary(results: &[(PathBuf, FetchOutcome)], open: usize) -> (String, Opt
         })
         .collect();
     let title = match (fetched, failed.len()) {
-        (0, 0) if open == 0 => "No other repositories to fetch".to_owned(),
-        (0, 0) => "Fetching the open tabs".to_owned(),
+        (0, 0) => "Nothing else to fetch".to_owned(),
         (1, 0) => "Fetched 1 repository".to_owned(),
         (n, 0) => format!("Fetched {n} repositories"),
         (n, f) => format!("Fetched {n} of {} repositories", n + f),
@@ -238,8 +283,8 @@ pub fn summary(results: &[(PathBuf, FetchOutcome)], open: usize) -> (String, Opt
     }
     if open > 0 {
         lines.push(match open {
-            1 => "1 open tab is fetching separately.".to_owned(),
-            n => format!("{n} open tabs are fetching separately."),
+            1 => "The open tab fetches on its own.".to_owned(),
+            _ => "Open tabs fetch on their own.".to_owned(),
         });
     }
     (
@@ -252,6 +297,24 @@ pub fn summary(results: &[(PathBuf, FetchOutcome)], open: usize) -> (String, Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adds_to_config_the_environment_already_sets() {
+        let git = Git::locate(None)
+            .unwrap()
+            .with_env("GIT_CONFIG_COUNT", "2")
+            .with_env("GIT_CONFIG_KEY_0", "a.b")
+            .with_env("GIT_CONFIG_VALUE_0", "1")
+            .with_env("GIT_CONFIG_KEY_1", "c.d")
+            .with_env("GIT_CONFIG_VALUE_1", "2");
+        let git = unattended(&git);
+        assert_eq!(git.env_var("GIT_CONFIG_COUNT").as_deref(), Some("3"));
+        assert_eq!(
+            git.env_var("GIT_CONFIG_KEY_2").as_deref(),
+            Some("credential.interactive")
+        );
+        assert_eq!(git.env_var("GIT_CONFIG_KEY_0").as_deref(), Some("a.b"));
+    }
 
     fn git(cwd: &Path, args: &[&str]) -> String {
         let git = Git::locate(None).unwrap();
@@ -345,7 +408,7 @@ mod tests {
         assert!(description.starts_with("broken: "), "{description}");
         assert!(!description.contains("fatal:"), "{description}");
         assert!(
-            description.ends_with("2 open tabs are fetching separately."),
+            description.ends_with("Open tabs fetch on their own."),
             "{description}"
         );
 
@@ -377,7 +440,7 @@ mod tests {
                 (base.join("gone"), FetchOutcome::Skipped),
             ]
         );
-        assert_eq!(summary(&results, 0).0, "No other repositories to fetch");
+        assert_eq!(summary(&results, 0).0, "Nothing else to fetch");
     }
 
     #[test]
