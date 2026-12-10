@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures::{StreamExt as _, TryStreamExt as _};
+use futures::StreamExt as _;
 
 use super::{AzureDevOps, VERSION};
 use crate::{HttpClient, Request, Result};
@@ -217,13 +217,18 @@ impl<C: HttpClient> AzureDevOps<C> {
     }
 
     /// The hunks of each of `files`, in their order: see [`hunks`]. The
-    /// first read that fails ends the others.
+    /// first read that isn't answered ends the others, so a server that
+    /// is down or limiting requests isn't asked for every blob: the
+    /// files before it keep their hunks, the ones from it on have none,
+    /// and why comes with them. A sign-in that's refused fails the read,
+    /// and so does a first file's that isn't answered: nothing was read
+    /// to show.
     pub(super) async fn file_hunks(
         &self,
         token: &str,
         full_name: &str,
         files: Vec<Sides>,
-    ) -> Result<Vec<Option<Hunks>>> {
+    ) -> Result<(Vec<Option<Hunks>>, Option<String>)> {
         let base = &self.instance.base;
         let reads = files.into_iter().map(|sides| async move {
             // The same blob on both sides: a rename alone.
@@ -251,10 +256,20 @@ impl<C: HttpClient> AzureDevOps<C> {
             remember(key, made.as_ref());
             Ok(made)
         });
-        futures::stream::iter(reads)
-            .buffered(AT_ONCE)
-            .try_collect()
-            .await
+        let count = reads.len();
+        let mut reads = std::pin::pin!(futures::stream::iter(reads).buffered(AT_ONCE));
+        let mut made = Vec::with_capacity(count);
+        while let Some(read) = reads.next().await {
+            match read {
+                Ok(hunks) => made.push(hunks),
+                Err(error) => {
+                    let why = crate::http::later_page_unread(error, !made.is_empty())?;
+                    made.resize(count, None);
+                    return Ok((made, Some(why)));
+                }
+            }
+        }
+        Ok((made, None))
     }
 }
 

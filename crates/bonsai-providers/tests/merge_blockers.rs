@@ -356,6 +356,15 @@ fn github_reports_conflicts_changes_requested_and_a_merge_queue() {
             "https://api.github.com/repos/ada/engine/rules/branches/release/2.0?per_page=100",
             json(404, r#"{"message":"Not Found"}"#),
         ),
+        // The queue's first entry, asked for by itself: it doesn't say.
+        (
+            Method::Post,
+            "https://api.github.com/graphql",
+            json(
+                200,
+                r#"{"data":{"repository":{"pullRequest":{"mergeQueueEntry":null}}}}"#,
+            ),
+        ),
     ]);
     let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
         .unwrap()
@@ -1087,6 +1096,18 @@ fn github_says_what_the_queue_is_doing_with_a_pull_request_and_when_it_merges() 
             json(404, r#"{"message":"Not Found"}"#),
         )
     };
+    // The queue's first entry, asked for by itself, and what answers it.
+    let first = |answer: bonsai_providers::Response| {
+        (Method::Post, "https://api.github.com/graphql", answer)
+    };
+    let first_at = |position: u32| {
+        json(
+            200,
+            &format!(
+                r#"{{"data":{{"repository":{{"pullRequest":{{"mergeQueueEntry":{{"mergeQueue":{{"entries":{{"nodes":[{{"position":{position}}}]}}}}}}}}}}}}}}"#
+            ),
+        )
+    };
     let client = Recorded::new(vec![
         (
             Method::Post,
@@ -1094,6 +1115,7 @@ fn github_says_what_the_queue_is_doing_with_a_pull_request_and_when_it_merges() 
             json(200, &answer),
         ),
         rules(),
+        first(first_at(1)),
     ]);
     let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
         .unwrap()
@@ -1109,13 +1131,95 @@ fn github_says_what_the_queue_is_doing_with_a_pull_request_and_when_it_merges() 
         })
     );
     assert_eq!(readiness.state, Some(ItemState::Open));
-    // The query asks for them.
-    let sent: serde_json::Value = serde_json::from_slice(&client.requests()[0].body).unwrap();
-    let query = sent["query"].as_str().unwrap();
+    assert!(client.finished());
+    // The query asks for them, and not for the queue's other entries:
+    // a server without that field, or that fails on it, still answers
+    // everything else about the merge.
+    let requests = client.requests();
+    let query = |n: usize| {
+        let sent: serde_json::Value = serde_json::from_slice(&requests[n].body).unwrap();
+        sent["query"].as_str().unwrap().to_owned()
+    };
     assert!(
-        query.contains("mergeQueueEntry { position state estimatedTimeToMerge }"),
-        "{query}"
+        query(0).contains("mergeQueueEntry { position state estimatedTimeToMerge }"),
+        "{}",
+        query(0)
     );
+    assert!(!query(0).contains("mergeQueue {"), "{}", query(0));
+    // The queue's first entry is asked for by itself, after.
+    assert!(
+        query(2).contains(
+            "mergeQueueEntry { mergeQueue { entries(first: 1) { nodes { position } } } }"
+        ),
+        "{}",
+        query(2)
+    );
+    // GitHub's schema doesn't say whether the queue's first entry is
+    // numbered 0 or 1: the first entry tells, and the place shown counts
+    // from 1 either way.
+    let place = |position: u32, first: Option<bonsai_providers::Response>| {
+        let answer = answer.replace(
+            r#"{"position":2,"state":"AWAITING_CHECKS","estimatedTimeToMerge":540}"#,
+            &format!(r#"{{"position":{position},"state":"QUEUED","estimatedTimeToMerge":null}}"#),
+        );
+        let mut script = vec![
+            (
+                Method::Post,
+                "https://api.github.com/graphql",
+                json(200, &answer),
+            ),
+            rules(),
+        ];
+        script.extend(first.map(|answer| (Method::Post, "https://api.github.com/graphql", answer)));
+        let client = Recorded::new(script);
+        let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
+            .expect("what the queue's first entry answers never fails the read")
+            .unwrap();
+        assert!(client.finished());
+        readiness.merge_queue.unwrap().position
+    };
+    // Counted from 0: the first entry is 0, so this one is the third.
+    assert_eq!(place(2, Some(first_at(0))), Some(3));
+    // The first of a queue counted from 0 is #1, not "#0 in line": its
+    // own place says so, and nothing more is asked.
+    assert_eq!(place(0, None), Some(1));
+    // Counted from 1: as GitHub gives it.
+    assert_eq!(place(2, Some(first_at(1))), Some(2));
+    // A queue that doesn't say what it holds, a server that hasn't the
+    // field or fails on it, one that can't be reached, a rate limit: the
+    // rest of the answer stands, with the place as GitHub gives it.
+    let entry = |queue: &str| {
+        json(
+            200,
+            &format!(
+                r#"{{"data":{{"repository":{{"pullRequest":{{"mergeQueueEntry":{queue}}}}}}}}}"#
+            ),
+        )
+    };
+    for answer in [
+        entry("null"),
+        entry(r#"{"mergeQueue":null}"#),
+        entry(r#"{"mergeQueue":{"entries":null}}"#),
+        entry(r#"{"mergeQueue":{"entries":{"nodes":[]}}}"#),
+        entry(r#"{"mergeQueue":{"entries":{"nodes":[null]}}}"#),
+        json(
+            200,
+            r#"{"errors":[{"message":"Field 'mergeQueue' doesn't exist on type 'MergeQueueEntry'"}]}"#,
+        ),
+        json(
+            200,
+            r#"{"data":null,"errors":[{"message":"Something went wrong while executing your query."}]}"#,
+        ),
+        json(500, ""),
+        json(502, "<html>Bad gateway</html>"),
+        json(403, r#"{"message":"API rate limit exceeded"}"#),
+        json(200, "not json"),
+        recorded::unreachable(),
+    ] {
+        let status = answer.status;
+        let body = String::from_utf8_lossy(&answer.body).into_owned();
+        assert_eq!(place(2, Some(answer)), Some(2), "{status}: {body}");
+    }
     // Merged by the queue since: out of it, and the answer says so. A
     // state GitHub adds later, or no estimate, is no trouble.
     let merged = answer
@@ -1142,6 +1246,7 @@ fn github_says_what_the_queue_is_doing_with_a_pull_request_and_when_it_merges() 
             json(200, &later),
         ),
         rules(),
+        first(first_at(1)),
     ]);
     let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))
         .unwrap()
@@ -1189,6 +1294,15 @@ fn github_takes_an_overdue_estimate_as_none_to_go() {
             Method::Get,
             "https://api.github.com/repos/ada/engine/rules/branches/main?per_page=100",
             json(404, r#"{"message":"Not Found"}"#),
+        ),
+        // The queue's first entry: this one.
+        (
+            Method::Post,
+            "https://api.github.com/graphql",
+            json(
+                200,
+                r#"{"data":{"repository":{"pullRequest":{"mergeQueueEntry":{"mergeQueue":{"entries":{"nodes":[{"position":1}]}}}}}}}"#,
+            ),
         ),
     ]);
     let readiness = block_on(GitHub::new(&client).merge_readiness("t", "ada/engine", 7))

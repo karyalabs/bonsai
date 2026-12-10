@@ -14,7 +14,7 @@ use gpui_kit::{
 
 use crate::{
     review_progress::{HostMark, ReviewProgress},
-    ui::{checkbox::Checkbox, theme::UiTheme},
+    ui::{CodeText as _, checkbox::Checkbox, theme::UiTheme},
 };
 
 use super::{
@@ -49,6 +49,50 @@ fn diff_line(id: SharedString) -> gpui_kit::Stateful<gpui_kit::Div> {
         .font_features(crate::ui::plain_features())
 }
 
+/// How the files shown of a pull request fall short of all it changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilesShort {
+    /// It changes more files than the ones shown.
+    pub more: bool,
+    /// Why the files after the ones shown weren't read, when that is
+    /// for a read that failed part-way.
+    pub unread: Option<SharedString>,
+    /// Why some of the files shown are without their lines, when those
+    /// couldn't be read.
+    pub lines_unread: Option<SharedString>,
+}
+
+impl FilesShort {
+    fn of(listed: &bonsai_providers::ChangedFiles) -> Option<Self> {
+        let short = Self {
+            more: listed.more,
+            unread: listed.unread.clone().map(Into::into),
+            lines_unread: listed.lines_unread.clone().map(Into::into),
+        };
+        (short != Self::default()).then_some(short)
+    }
+}
+
+/// What says that a pull request changes more files than the `shown`
+/// ones that were read: for `unread`, when reading the rest failed.
+fn more_files_note(shown: usize, unread: Option<&str>) -> String {
+    let files = if shown == 1 { "file" } else { "files" };
+    let shown = crate::ui::grouped(shown);
+    match unread {
+        Some(why) => format!(
+            "Not all files shown. The files after the first {shown} couldn't be read. {why} Reload to try again."
+        ),
+        None => format!(
+            "Not all files shown. This pull request changes more than the first {shown} {files}, which are here. Open in Browser to see the rest."
+        ),
+    }
+}
+
+/// What says that some files show without their lines, for `why`.
+fn lines_unread_note(why: &str) -> String {
+    format!("Not all lines shown. Some files' lines couldn't be read. {why} Reload to try again.")
+}
+
 fn file_icon(change: FileChange) -> LucideIcon {
     match change {
         FileChange::Added => LucideIcon::FilePlus,
@@ -65,6 +109,21 @@ impl HostedView {
         self.files.get(&number)
     }
 
+    /// Whether pull request `number` changes more files than the ones
+    /// read, which are all that show.
+    #[must_use]
+    pub fn has_more_files(&self, number: u64) -> bool {
+        self.files_short(number).is_some_and(|short| short.more)
+    }
+
+    /// How pull request `number`'s files shown fall short of all it
+    /// changes, when they do: more files than were read, or files
+    /// without their lines.
+    #[must_use]
+    pub fn files_short(&self, number: u64) -> Option<&FilesShort> {
+        self.files_short.get(&number)
+    }
+
     /// Reads the selected pull request's changed files when they show, or
     /// when its reviewer menu has opened and `CODEOWNERS` needs them to
     /// say who should review; and, while they show, its line comments,
@@ -78,6 +137,9 @@ impl HostedView {
         }
         let number = item.number;
         let stamp = self.stamp(item);
+        // The files themselves are read again only for a new head
+        // commit, another base branch or Reload.
+        let files_stamp = self.files_stamp(item);
         let head = item.pull.as_ref().and_then(|p| p.head_sha.clone());
         if self.code_owners_for != Some(self.code_owners_reads) {
             // Read once for the repository (and again on Reload), off the
@@ -106,9 +168,10 @@ impl HostedView {
         if !showing && !owned {
             return;
         }
-        if !(self.files.contains_key(&number) && self.is_fresh(number, fresh::Part::Files, &stamp))
+        if !(self.files.contains_key(&number)
+            && self.is_fresh(number, fresh::Part::Files, &files_stamp))
         {
-            self.read_files(number, stamp.clone(), head.clone(), cx);
+            self.read_files(number, files_stamp, head.clone(), cx);
         }
         if showing && !self.is_fresh(number, fresh::Part::Review, &stamp) {
             self.read_file_review(number, stamp, head, cx);
@@ -144,10 +207,10 @@ impl HostedView {
             let (result, facts) = cx
                 .background_spawn(async move {
                     let result = provider
-                        .changed_files(&api, &target.full_name, number)
+                        .changed_file_list(&api, &target.full_name, number)
                         .await;
-                    let facts = result.as_ref().map_or_default(|files| {
-                        files.iter().map(FileFacts::new).collect::<Vec<_>>()
+                    let facts = result.as_ref().map_or_default(|listed| {
+                        listed.files.iter().map(FileFacts::new).collect::<Vec<_>>()
                     });
                     (result, facts)
                 })
@@ -155,6 +218,13 @@ impl HostedView {
             let _ = this.update(cx, |this, cx| {
                 if !this.is_fresh(number, fresh::Part::Files, &stamp) {
                     return;
+                }
+                // Files that couldn't be read are tried again once the
+                // list is: they aren't read for every list any more.
+                if result.is_err() {
+                    this.files_failed.insert(number);
+                } else {
+                    this.files_failed.remove(&number);
                 }
                 if result.is_err() && matches!(this.files.get(&number), Some(Files::Loaded(_))) {
                     return;
@@ -164,7 +234,13 @@ impl HostedView {
                 }
                 this.file_facts.insert(number, facts);
                 let files = match result {
-                    Ok(files) => Files::Loaded(files),
+                    Ok(listed) => {
+                        match FilesShort::of(&listed) {
+                            Some(short) => this.files_short.insert(number, short),
+                            None => this.files_short.remove(&number),
+                        };
+                        Files::Loaded(listed.files)
+                    }
                     Err(error) => Files::Failed(error.to_string().into()),
                 };
                 this.files.insert(number, files);
@@ -553,6 +629,24 @@ impl HostedView {
             files.len(),
             cx,
         ));
+        // The files below aren't all the pull request changes, or
+        // haven't all their lines.
+        if let Some(short) = this.files_short(number) {
+            if short.more {
+                list = list.child(super::stale_note(
+                    "hosted.files.more",
+                    more_files_note(files.len(), short.unread.as_deref()),
+                    cx,
+                ));
+            }
+            if let Some(why) = &short.lines_unread {
+                list = list.child(super::stale_note(
+                    "hosted.files.lines-unread",
+                    lines_unread_note(why),
+                    cx,
+                ));
+            }
+        }
         list.into_any_element()
     }
 
@@ -762,10 +856,13 @@ impl HostedView {
                         .text_color(c.muted_foreground),
                 )
                 .child(
+                    // A path is drawn as it is written: with ligatures
+                    // Geist Mono draws `--` and `->` in a name as other
+                    // characters.
                     div()
                         .flex_1()
                         .min_w_0()
-                        .font_family(theme.fonts.mono.clone())
+                        .code_font(&theme.fonts.mono)
                         .child(shown_path),
                 )
                 .when_some(this.file_owners(&file.path), |header, owners| {

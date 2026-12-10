@@ -15,6 +15,7 @@ use gpui_kit::{
 use crate::{
     repository::{RepositoryEvent, RepositoryModel},
     ui::{
+        CodeText as _,
         button::{Button, ButtonSize, ButtonVariant},
         input::{Textarea, TextareaState},
         menu::{Menu, MenuItem, MenuState},
@@ -599,7 +600,7 @@ fn code_block(
         .border_color(edge)
         .bg(tint)
         .py(px(4.))
-        .font_family(theme.fonts.mono.clone())
+        .code_font(&theme.fonts.mono)
         .text_xs();
     if lines.is_empty() {
         block = block.child(
@@ -644,7 +645,7 @@ impl ConflictView {
                 .flex()
                 .flex_col()
                 .py(px(2.))
-                .font_family(theme.fonts.mono.clone())
+                .code_font(&theme.fonts.mono)
                 .text_xs()
                 .text_color(c.muted_foreground);
             for line in lines {
@@ -893,7 +894,7 @@ impl ConflictView {
                     // where indentation can be judged.
                     Textarea::new(&input)
                         .aria_label("Resolved text")
-                        .font_family(theme.fonts.mono.clone())
+                        .code_font(&theme.fonts.mono)
                         .text_xs(),
                 )
                 .when_some(self.edit_error.clone(), |this, error| {

@@ -45,6 +45,8 @@ pub(super) enum DetailRow {
     Top,
     /// That the conversation is loading, failed or empty.
     ConversationStatus,
+    /// That the comments below couldn't be read again, and why.
+    ConversationStale,
     /// The comment at this index of the conversation.
     Comment(usize),
     /// The event at this index of the item's events.
@@ -364,6 +366,12 @@ impl HostedView {
                     Some(Conversation::Loaded(comments))
                         if !(comments.is_empty() && self.events(number).is_empty()) =>
                     {
+                        if self.conversation_stale(number).is_some() {
+                            rows.push(
+                                Row::new(DetailRow::ConversationStale, "conversation stale")
+                                    .restless(),
+                            );
+                        }
                         let events = self.events(number);
                         let edited = self.comment_edit.as_ref().filter(|(n, ..)| *n == number);
                         let confirming = self.confirming_delete_comment();
@@ -459,6 +467,12 @@ impl HostedView {
                 Some(Conversation::Failed(error)) => status(error.clone(), true, cx),
                 Some(Conversation::Loaded(_)) => status("No comments yet.".into(), false, cx),
             },
+            DetailRow::ConversationStale => super::stale_note(
+                "hosted.conversation.stale",
+                format!("Not updated. {}", this.conversation_stale(number)?),
+                cx,
+            )
+            .into_any_element(),
             DetailRow::Comment(i) => {
                 let Some(Conversation::Loaded(comments)) = this.conversation(number) else {
                     return None;

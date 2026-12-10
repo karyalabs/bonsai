@@ -582,12 +582,17 @@ fn asks_in(cx: &mut VisualTestContext, fake: &Fake, kind: ProviderKind, seconds:
 fn merge_asks(cx: &mut VisualTestContext, fake: &Fake, kind: ProviderKind) -> usize {
     settle(cx);
     let seen = fake.host.take();
+    if kind == ProviderKind::GitHub {
+        // The one query about the merge, not the one after it about how
+        // the queue numbers its places.
+        return seen
+            .iter()
+            .filter(|seen| seen.url().ends_with("/graphql") && seen.sent("mergeStateStatus"))
+            .count();
+    }
     asked(&seen, api(kind))
         .iter()
-        .filter(|asked| match kind {
-            ProviderKind::GitHub => asked.ends_with("/graphql"),
-            _ => asked.trim_end_matches(" 304") == "GET /merge_requests/1",
-        })
+        .filter(|asked| asked.trim_end_matches(" 304") == "GET /merge_requests/1")
         .count()
 }
 

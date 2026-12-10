@@ -10,13 +10,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Account, BITBUCKET_CUSTOM, BoxFuture, Capabilities, ChangedFile, Check, CheckState, CiRun,
-    Comment, Error, EventKind, FileChange, HttpClient, InvolvedPull, Involvement, Issue, ItemEdit,
-    ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment, LineTarget, MergeMethod,
-    MergeOptions, NewIssue, NewPullRequest, NewRepository, Notification, NotificationPoll, Page,
-    Person, Provider, ProviderKind, PullCommit, PullRequest, RemoteRepository, RepositoryQuery,
-    Request, Response, Result, ReviewState, Reviewer, ReviewerStatus, RunInputs, StateFilter,
-    TimelineEvent, Verdict, Workflow, form_encode,
+    Account, BITBUCKET_CUSTOM, BoxFuture, Capabilities, ChangedFile, ChangedFiles, Check,
+    CheckState, CiRun, Comment, Error, EventKind, FileChange, HttpClient, InvolvedPull,
+    Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label, LineComment,
+    LineTarget, MergeMethod, MergeOptions, NewIssue, NewPullRequest, NewRepository, Notification,
+    NotificationPoll, Page, Person, Provider, ProviderKind, PullCommit, PullCommits, PullRequest,
+    RemoteRepository, RepositoryQuery, Request, Response, Result, ReviewState, Reviewer,
+    ReviewerStatus, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow, form_encode,
     oauth::Tokens,
     percent_encode,
     token::{Expiry, TokenInfo, TokenKind},
@@ -398,6 +398,61 @@ impl<C: HttpClient> Bitbucket<C> {
                 .filter(|next| is_api_url(next) && !read.contains(next));
         }
         Ok(comments)
+    }
+
+    /// A list from `first`, a page after another by each one's `next`
+    /// until there are `most` of them, whether the list goes on past
+    /// what was read, and why when that is for a page that wasn't
+    /// answered (see [`crate::http::later_page_unread`]).
+    ///
+    /// A `next` is followed on Bitbucket's API only, so the token never
+    /// goes to another host: one that names another address is asked for
+    /// here, as the page after this one. A page with nothing on it is
+    /// the last; so is one whose `next` is a page already read, or that
+    /// holds what an earlier page did.
+    async fn every_page<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        first: String,
+        most: usize,
+    ) -> Result<(Vec<T>, bool, Option<String>)> {
+        let mut items = Vec::new();
+        let mut read = crate::http::PagesRead::default();
+        let mut pages = 0;
+        let mut url = Some(first.clone());
+        while let Some(this) = url.take() {
+            if !read.asks(&this) {
+                return Ok((items, true, None));
+            }
+            let response = match self.send(Request::get(this), Some(token)).await {
+                Ok(response) => response,
+                // The pages before one that wasn't answered stay.
+                Err(error) => {
+                    let why = crate::http::later_page_unread(error, pages > 0)?;
+                    return Ok((items, true, Some(why)));
+                }
+            };
+            if !read.answers(&response.body) {
+                return Ok((items, true, None));
+            }
+            let page: Values<T> = parse(&response.body)?;
+            pages += 1;
+            if page.values.is_empty() {
+                break;
+            }
+            items.extend(page.values);
+            url = page.next.map(|next| {
+                if is_api_url(&next) {
+                    next
+                } else {
+                    crate::http::numbered_page(&first, pages + 1)
+                }
+            });
+            if items.len() >= most {
+                break;
+            }
+        }
+        Ok((items, url.is_some(), None))
     }
 
     /// The members of the repository's workspace, from at most `pages`
@@ -1228,33 +1283,43 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         })
     }
 
-    fn changed_files<'a>(
+    fn changed_file_list<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<ChangedFile>>> {
+    ) -> BoxFuture<'a, Result<ChangedFiles>> {
         Box::pin(async move {
             let url = format!(
                 "{}/pullrequests/{number}/diffstat?pagelen=100",
                 repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let page: Values<DiffStat> = parse(&response.body)?;
+            // 100 a page, every page up to the most that are read.
+            let (mut stats, more, unread) = self
+                .every_page::<DiffStat>(token, url, crate::MOST_CHANGED_FILES)
+                .await?;
+            let more = more || stats.len() > crate::MOST_CHANGED_FILES;
+            stats.truncate(crate::MOST_CHANGED_FILES);
             // The hunks come from the unified diff, which redirects to the
             // spec's diff. Without it the list still shows: Bitbucket
             // answers 555 for a diff too large to make. A host that
             // couldn't be reached fails the read, rather than every file
             // showing as one with no changes to read.
             let diff_url = format!("{}/pullrequests/{number}/diff", repo_url(full_name)?);
+            let mut lines_unread = None;
             let mut hunks_by_path = match self.send(Request::get(diff_url), Some(token)).await {
                 Ok(diff) => split_diff(&String::from_utf8_lossy(&diff.body)),
                 Err(Error::Status { status: 555, .. }) => Vec::new(),
-                Err(error) if error.is_no_answer() => return Err(error),
+                // A list already cut short by a page that wasn't
+                // answered shows what was read of it, and says why its
+                // files have no lines.
+                Err(error) if error.is_no_answer() => {
+                    lines_unread = Some(crate::http::later_page_unread(error, unread.is_some())?);
+                    Vec::new()
+                }
                 Err(_) => Vec::new(),
             };
-            Ok(page
-                .values
+            let files = stats
                 .into_iter()
                 .filter_map(|stat| {
                     let old = stat.old.map(|p| p.path);
@@ -1279,7 +1344,13 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                         patch: hunks,
                     })
                 })
-                .collect())
+                .collect();
+            Ok(ChangedFiles {
+                files,
+                more,
+                unread,
+                lines_unread,
+            })
         })
     }
 
@@ -1545,22 +1616,25 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
         })
     }
 
-    fn pull_commits<'a>(
+    fn pull_commit_list<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<PullCommit>>> {
+    ) -> BoxFuture<'a, Result<PullCommits>> {
         Box::pin(async move {
             let url = format!(
                 "{}/pullrequests/{number}/commits?pagelen=100",
                 repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let page: Values<PullRequestCommit> = parse(&response.body)?;
-            // Bitbucket lists the newest first.
-            Ok(page
-                .values
+            // Bitbucket lists the newest first, so a pull request with
+            // more commits than are read keeps its latest.
+            let (mut commits, more, _) = self
+                .every_page::<PullRequestCommit>(token, url, MOST_COMMITS)
+                .await?;
+            let more = more || commits.len() > MOST_COMMITS;
+            commits.truncate(MOST_COMMITS);
+            let commits = commits
                 .into_iter()
                 .rev()
                 .map(|commit| PullCommit {
@@ -1576,7 +1650,8 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                         .map(|link| link.href),
                     sha: commit.hash,
                 })
-                .collect())
+                .collect();
+            Ok(PullCommits { commits, more })
         })
     }
 
@@ -2289,6 +2364,9 @@ fn page_url(first: String, cursor: Option<&String>) -> Result<String> {
 
 /// How many pages of 100 comments are read for one pull request or issue.
 const COMMENT_PAGES: usize = 10;
+/// How many of a pull request's commits are read at most, 100 a page, as
+/// on the other hosts.
+const MOST_COMMITS: usize = 1000;
 
 /// How many pages of 50 of a pull request's activity are read.
 const ACTIVITY_PAGES: usize = 4;

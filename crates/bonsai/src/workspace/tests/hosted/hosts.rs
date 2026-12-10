@@ -1438,6 +1438,11 @@ impl World {
         if query.contains("mergeStateStatus") {
             return self.readiness();
         }
+        // How the queue numbers its places: its first entry is 1.
+        if query.contains("mergeQueue { entries(first: 1)") {
+            return r#"{"data":{"repository":{"pullRequest":{"mergeQueueEntry":{"mergeQueue":{"entries":{"nodes":[{"position":1}]}}}}}}}"#
+                .to_owned();
+        }
         // A review thread is resolved, or reopened, by its node id.
         // (`unresolveReviewThread` has the other's name in it.)
         for (mutation, resolved) in [

@@ -24,6 +24,14 @@ const MORE_THREAD_PAGES: usize = 50;
 
 const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { viewerPermission pullRequest(number: $number) { state isDraft viewerCanMergeAsAdmin isCrossRepository maintainerCanModify headRepository { url sshUrl owner { login } } mergeable mergeStateStatus reviewDecision isMergeQueueEnabled isInMergeQueue mergeQueueEntry { position state estimatedTimeToMerge } baseRefName baseRef { refUpdateRule { requiredApprovingReviewCount requiredStatusCheckContexts requiresConversationResolution } } reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug } } } } latestOpinionatedReviews(first: 50) { nodes { state author { login } } } reviewThreads(first: 100) { pageInfo { hasNextPage endCursor } nodes { isResolved } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) } ... on StatusContext { context state isRequired(pullRequestNumber: $number) } } } } } } } } } }";
 
+/// The first entry of the queue a queued pull request is in, which
+/// tells how the queue numbers its places. Asked for by itself, and only
+/// of a pull request that has a place: a GitHub Enterprise Server that
+/// hasn't the field, or fails on it, then can't fail the read of
+/// everything else about the merge, as it could while this was part of
+/// [`QUERY`].
+const QUEUE_FIRST: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { mergeQueueEntry { mergeQueue { entries(first: 1) { nodes { position } } } } } } }";
+
 impl<C: HttpClient> GitHub<C> {
     pub(super) async fn readiness(
         &self,
@@ -65,7 +73,32 @@ impl<C: HttpClient> GitHub<C> {
             self.more_threads(token, owner, name, number, &mut pull)
                 .await?;
         }
+        // A place of 0 already says the queue counts from 0.
+        if let Some(entry) = pull.merge_queue_entry.as_mut()
+            && entry.position > 0
+        {
+            entry.first = self.queue_first(token, owner, name, number).await;
+        }
         Ok(Some(readiness(pull, &rules, can_write)))
+    }
+
+    /// The place GitHub gives the first entry of the queue pull request
+    /// `number` is in: see [`QUEUE_FIRST`]. `None` whenever it isn't to
+    /// be had, whatever the reason: the place then shows as GitHub
+    /// numbers it.
+    async fn queue_first(&self, token: &str, owner: &str, name: &str, number: u64) -> Option<u32> {
+        let found: serde_json::Value = self
+            .graphql(
+                token,
+                QUEUE_FIRST,
+                json!({ "owner": owner, "name": name, "number": number }),
+            )
+            .await
+            .ok()?;
+        found["repository"]["pullRequest"]["mergeQueueEntry"]["mergeQueue"]["entries"]["nodes"][0]
+            ["position"]
+            .as_u64()
+            .and_then(|position| u32::try_from(position).ok())
     }
 
     /// Reads the review threads after the ones `pull` came with into it,
@@ -360,7 +393,7 @@ fn readiness(pull: Pull, rules: &[Rule], can_write: bool) -> MergeReadiness {
     let entry = pull.merge_queue_entry;
     let merge_queue = pull.is_merge_queue_enabled.then(|| MergeQueue {
         queued,
-        position: entry.as_ref().map(|e| e.position),
+        position: entry.as_ref().map(QueueEntry::place),
         entry: entry.as_ref().and_then(|e| match e.state.as_deref()? {
             "QUEUED" => Some(QueueEntryState::Waiting),
             "AWAITING_CHECKS" => Some(QueueEntryState::AwaitingChecks),
@@ -528,6 +561,28 @@ struct QueueEntry {
     /// Seconds until it merges, as GitHub reckons: an `Int`, which an
     /// overdue one may put below zero.
     estimated_time_to_merge: Option<i64>,
+    /// The place of the first entry of the queue it is in, when that
+    /// was asked for and answered: see [`QUEUE_FIRST`].
+    #[serde(skip)]
+    first: Option<u32>,
+}
+
+impl QueueEntry {
+    /// The entry's place in the queue, the first being 1.
+    ///
+    /// GitHub's schema says of `position` only "The position of this
+    /// entry in the queue", not whether the first is 0 or 1, so the
+    /// queue's first entry is asked for and tells: numbered 0 (as this
+    /// one is, when it is the first), the places are counted from 0 and
+    /// one is added; otherwise, or when the first entry isn't known,
+    /// they are as GitHub gives them, and never less than 1.
+    fn place(&self) -> u32 {
+        if self.position == 0 || self.first == Some(0) {
+            self.position.saturating_add(1)
+        } else {
+            self.position
+        }
+    }
 }
 
 #[derive(Deserialize)]

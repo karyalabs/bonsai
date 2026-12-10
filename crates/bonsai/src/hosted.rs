@@ -64,15 +64,16 @@ pub use conversation::{Conversation, count_reaction};
 pub(crate) use conversation::{EntryAt, timeline_order};
 pub use detail::DetailSection;
 pub use display::{due_text, parse_time, pull_state_color, pull_state_icon, pull_state_label};
-pub(crate) use display::{label_color, not_updated};
+pub(crate) use display::{label_color, not_updated, stale_note};
 pub use edit::{Editing, RepoLabels};
-pub use files::Files;
+pub use files::{Files, FilesShort};
 pub use lines::{SuggestedChange, line_numbers, line_text, range_target};
 pub use links::{closing_issues, link_references, link_work_items, reference_in};
 pub use list::{Involves, matches_query};
 pub use menus::{Candidates, Milestones};
 pub use merge::MergeKey;
 pub use merge_options::{MergeMessage, MergedHere};
+pub use reviewers::ReviewerStates;
 pub use search::SearchStatus;
 
 use actions::ForkState;
@@ -552,6 +553,12 @@ pub struct HostedView {
     review_watch: std::collections::HashMap<u64, watch::Watch>,
     /// Reads them again once that wait is over, by number.
     review_retry: std::collections::HashMap<u64, Task<()>>,
+    /// The conversations that couldn't be read, and when each is read
+    /// again.
+    conversation_retries: fresh::Retries,
+    /// The pull requests whose reviews couldn't be read, and when each
+    /// is read again.
+    reviewer_retries: fresh::Retries,
     /// The list's error is a sign-in that expired or was revoked.
     sign_in_expired: bool,
     /// Why the rows listed couldn't be read again, when they couldn't:
@@ -736,6 +743,18 @@ pub struct HostedView {
     /// line comment held back is written on that commit's lines, which may
     /// be older than the list's while newer files are still being read.
     files_head: std::collections::HashMap<u64, Option<String>>,
+    /// The pull requests whose files shown aren't all it changes, or
+    /// haven't all their lines, and why: see [`files::FilesShort`].
+    files_short: std::collections::HashMap<u64, files::FilesShort>,
+    /// The pull requests with more commits than the ones shown, which
+    /// are as many as are read.
+    commits_more: std::collections::HashSet<u64>,
+    /// The pull requests whose files couldn't be read at the last try:
+    /// read again as they next show after the list is.
+    files_failed: std::collections::HashSet<u64>,
+    /// Counts Reload, which reads a pull request's files again whatever
+    /// its head commit: see [`fresh::Stamp`].
+    reloads: u64,
     /// Counts the changes made from here to a conversation or to line
     /// comments, so an answer asked for before one doesn't undo it.
     edits: u64,
@@ -949,6 +968,8 @@ impl HostedView {
             review_stale: std::collections::HashMap::new(),
             review_watch: std::collections::HashMap::new(),
             review_retry: std::collections::HashMap::new(),
+            conversation_retries: fresh::Retries::default(),
+            reviewer_retries: fresh::Retries::default(),
             readiness: std::collections::HashMap::new(),
             readiness_refresh: None,
             readiness_retried: None,
@@ -1023,6 +1044,10 @@ impl HostedView {
             read_for: std::collections::HashMap::new(),
             listed_at: None,
             files_head: std::collections::HashMap::new(),
+            files_short: std::collections::HashMap::new(),
+            files_failed: std::collections::HashSet::new(),
+            commits_more: std::collections::HashSet::new(),
+            reloads: 0,
             edits: 0,
             kept_shown: None,
             editing: None,
@@ -1173,9 +1198,14 @@ impl HostedView {
             self.repository_setting = None;
             self.read_for.clear();
             self.conversations.clear();
+            self.conversation_retries.clear();
+            self.reviewer_retries.clear();
             self.events.clear();
             self.files.clear();
             self.files_head.clear();
+            self.files_short.clear();
+            self.files_failed.clear();
+            self.commits_more.clear();
             self.line_comments.clear();
             self.file_facts.clear();
             // Another repository has its own, and another account may

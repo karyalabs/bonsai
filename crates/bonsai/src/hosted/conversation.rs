@@ -93,7 +93,17 @@ impl HostedView {
         self.conversations.get(&number)
     }
 
-    /// Loads the selected item's comments the first time it is shown.
+    /// Why item `number`'s conversation is as it was last read, when
+    /// reading it again failed.
+    #[must_use]
+    pub fn conversation_stale(&self, number: u64) -> Option<&str> {
+        self.conversation_retries
+            .stale(number)
+            .filter(|_| matches!(self.conversation(number), Some(Conversation::Loaded(_))))
+    }
+
+    /// Loads the selected item's comments the first time it is shown, and
+    /// again by itself after a read that failed.
     pub fn load_conversation(&mut self, cx: &mut Context<Self>) {
         self.complete_selected(cx);
         self.load_merge_preview(cx);
@@ -111,6 +121,12 @@ impl HostedView {
             return;
         };
         let stamp = self.stamp(item);
+        // The wait after a read that failed ended while another item
+        // showed: read now.
+        let now = cx.background_executor().now();
+        if self.conversation_retries.take_due(number, now) {
+            self.invalidate(number, fresh::Part::Conversation);
+        }
         if self.conversations.contains_key(&number)
             && self.is_fresh(number, fresh::Part::Conversation, &stamp)
         {
@@ -149,21 +165,39 @@ impl HostedView {
                     cx.notify();
                     return;
                 }
-                if result.is_err()
-                    && matches!(
-                        this.conversations.get(&number),
-                        Some(Conversation::Loaded(_))
-                    )
-                {
-                    return;
-                }
-                this.conversations.insert(
-                    number,
-                    match result {
-                        Ok(comments) => Conversation::Loaded(comments),
-                        Err(error) => Conversation::Failed(error.to_string().into()),
-                    },
-                );
+                let comments = match result {
+                    Ok(comments) => comments,
+                    Err(error) => {
+                        // Read again by itself when that may work, as
+                        // the list, the checks and the line comments
+                        // are. Before, a conversation that failed to
+                        // load stayed failed until Reload.
+                        this.part_failed(
+                            |this| &mut this.conversation_retries,
+                            number,
+                            &error,
+                            |this, number, cx| {
+                                this.invalidate(number, fresh::Part::Conversation);
+                                this.load_conversation(cx);
+                            },
+                            cx,
+                        );
+                        // The comments shown stay, under a line saying
+                        // they weren't updated and why.
+                        if !matches!(
+                            this.conversations.get(&number),
+                            Some(Conversation::Loaded(_))
+                        ) {
+                            this.conversations
+                                .insert(number, Conversation::Failed(error.to_string().into()));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                };
+                this.conversation_retries.succeeded(number);
+                this.conversations
+                    .insert(number, Conversation::Loaded(comments));
                 cx.notify();
             });
         }));

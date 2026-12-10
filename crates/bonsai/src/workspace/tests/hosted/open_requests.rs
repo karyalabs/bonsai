@@ -30,6 +30,8 @@ pub(super) struct Seen {
     /// Whether it was asked for on the main thread, where the host was
     /// told how to tell ([`Host::tell_main_thread`]).
     on_main: bool,
+    /// What it sent.
+    body: Vec<u8>,
 }
 
 impl Seen {
@@ -39,6 +41,11 @@ impl Seen {
 
     pub(super) fn on_main(&self) -> bool {
         self.on_main
+    }
+
+    /// Whether what it sent holds `text`.
+    pub(super) fn sent(&self, text: &str) -> bool {
+        String::from_utf8_lossy(&self.body).contains(text)
     }
 }
 
@@ -85,6 +92,9 @@ struct Failing {
     writes_only: bool,
     /// Whether only GETs get it.
     reads_only: bool,
+    /// What the request's address must hold besides, such as a page of
+    /// its query.
+    holding: Option<&'static str>,
 }
 
 impl Host {
@@ -117,6 +127,12 @@ impl Host {
             Some(route) => route.1 = body,
             None => routes.push((key, body)),
         }
+    }
+
+    /// Answers `key` with `body` from now on, ahead of every route there
+    /// is: one whose key the same URL also matches no longer answers it.
+    pub(super) fn set_first(&self, key: &'static str, body: String) {
+        self.routes.lock().unwrap().insert(0, (key, body));
     }
 
     /// Answers each request that isn't a GET and whose path ends with
@@ -167,7 +183,23 @@ impl Host {
             body: None,
             writes_only: false,
             reads_only: false,
+            holding: None,
         });
+    }
+
+    /// [`Self::fail`] for the requests whose address also holds
+    /// `holding`, such as one page of a list.
+    pub(super) fn fail_holding(
+        &self,
+        path: &'static str,
+        holding: &'static str,
+        times: usize,
+        status: u16,
+    ) {
+        self.fail(path, times, status, &[]);
+        if let Some(failing) = self.failing.lock().unwrap().last_mut() {
+            failing.holding = Some(holding);
+        }
     }
 
     /// Answers every GET whose path ends with `path` with 404 from
@@ -184,6 +216,7 @@ impl Host {
                 body: Some(r#"{"message":"404 Not Found"}"#.to_owned()),
                 writes_only: false,
                 reads_only: true,
+                holding: None,
             });
         }
     }
@@ -199,6 +232,7 @@ impl Host {
             body: Some(body.to_owned()),
             writes_only: true,
             reads_only: false,
+            holding: None,
         });
     }
 
@@ -234,6 +268,7 @@ impl HttpClient for Host {
             let mut failing = self.failing.lock().unwrap();
             let found = failing.iter().position(|f| {
                 path.ends_with(f.path)
+                    && f.holding.is_none_or(|part| request.url.contains(part))
                     && !(f.writes_only && request.method == Method::Get)
                     && !(f.reads_only && request.method != Method::Get)
             });
@@ -309,6 +344,7 @@ impl HttpClient for Host {
             url: request.url.clone(),
             not_modified,
             on_main: self.on_main.lock().unwrap().as_ref().is_some_and(|on| on()),
+            body: request.body.clone(),
         });
         let response = if let Some((status, headers, body)) = failed {
             if status == 0 {

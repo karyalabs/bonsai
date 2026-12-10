@@ -6,15 +6,15 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
-    CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient,
-    InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
-    LineComment, LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest,
+    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, ChangedFiles, Check,
+    CheckState, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange,
+    HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
+    Label, LineComment, LineTarget, MergeMethod, MergeOptions, Milestone, NewIssue, NewPullRequest,
     NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject, Page, Person,
-    Provider, ProviderKind, PullCommit, PullRequest, Release, ReleaseAsset, ReleaseEdit,
-    RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result, ReviewState,
-    Reviewer, ReviewerStatus, RunInputs, StateFilter, TimelineEvent, Verdict, Workflow,
-    attachment_markdown, count_lines, draft_title,
+    Provider, ProviderKind, PullCommit, PullCommits, PullRequest, Release, ReleaseAsset,
+    ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request, Response, Result,
+    ReviewState, Reviewer, ReviewerStatus, RunInputs, StateFilter, TimelineEvent, Verdict,
+    Workflow, attachment_markdown, count_lines, draft_title,
     github::next_link,
     path_on_host, percent_encode,
     types::{image_bytes, image_request},
@@ -143,8 +143,18 @@ impl<C: HttpClient> Gitea<C> {
         token: &str,
         first: String,
     ) -> Result<Vec<T>> {
+        Ok(self.newest_pages_and_more(token, first).await?.0)
+    }
+
+    /// [`Self::newest_pages`], and whether the list holds more than was
+    /// read of it.
+    async fn newest_pages_and_more<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        first: String,
+    ) -> Result<(Vec<T>, bool)> {
         let prefix = format!("{}/", self.api);
-        let pages = crate::http::newest_pages(first, &prefix, MAX_PAGES, |url| {
+        let (pages, more) = crate::http::newest_pages_and_more(first, &prefix, MAX_PAGES, |url| {
             self.send(Request::get(url), Some(token))
         })
         .await?;
@@ -156,7 +166,7 @@ impl<C: HttpClient> Gitea<C> {
                     .unwrap_or_default(),
             );
         }
-        Ok(items)
+        Ok((items, more))
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, token: &str, url: String) -> Result<T> {
@@ -1123,22 +1133,74 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
-    fn changed_files<'a>(
+    fn changed_file_list<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<ChangedFile>>> {
+    ) -> BoxFuture<'a, Result<ChangedFiles>> {
         Box::pin(async move {
-            let files: Vec<PullFile> = self
-                .get(
-                    token,
-                    format!(
-                        "{}/pulls/{number}/files?limit=100",
-                        self.repo_url(full_name)?
-                    ),
-                )
-                .await?;
+            let first = format!(
+                "{}/pulls/{number}/files?limit=100",
+                self.repo_url(full_name)?
+            );
+            // A page holds as many as the server allows, 50 unless it
+            // is set up otherwise, whatever is asked for: every page is
+            // read, up to the most files that are.
+            let mut files: Vec<PullFile> = Vec::new();
+            let mut url = Some(first.clone());
+            let mut read = crate::http::PagesRead::default();
+            let mut pages = 0;
+            let mut unread = None;
+            // The host said there was a next page, which wasn't read.
+            let mut cut = false;
+            while let Some(this) = url.take() {
+                // A page already read isn't again.
+                if !read.asks(&this) {
+                    cut = true;
+                    break;
+                }
+                let response = match self.send(Request::get(this), Some(token)).await {
+                    Ok(response) => response,
+                    // The pages before one that wasn't answered stay.
+                    Err(error) => {
+                        unread = Some(crate::http::later_page_unread(error, pages > 0)?);
+                        break;
+                    }
+                };
+                // Nor is one that answers what an earlier page did: a
+                // server that takes no notice of the page asked for.
+                if !read.answers(&response.body) {
+                    cut = true;
+                    break;
+                }
+                // Gitea answers `null` for an empty list.
+                let listed = self
+                    .parse::<Option<Vec<PullFile>>>(&response.body)?
+                    .unwrap_or_default();
+                pages += 1;
+                // The next page is the `Link` header's, on this
+                // account's API only, so the token never goes to another
+                // host; or the one after this when that names another
+                // address than the one signed in to, or the server says
+                // only that there is one.
+                let has_more = response
+                    .header("x-hasmore")
+                    .is_some_and(|more| more.eq_ignore_ascii_case("true"));
+                url = match response.header("link").and_then(next_link) {
+                    Some(next) if next.starts_with(&format!("{}/", self.api)) => Some(next),
+                    Some(_) => Some(crate::http::numbered_page(&first, pages + 1)),
+                    None => has_more.then(|| crate::http::numbered_page(&first, pages + 1)),
+                }
+                .filter(|_| !listed.is_empty());
+                files.extend(listed);
+                if files.len() >= crate::MOST_CHANGED_FILES {
+                    break;
+                }
+            }
+            let more =
+                cut || unread.is_some() || url.is_some() || files.len() > crate::MOST_CHANGED_FILES;
+            files.truncate(crate::MOST_CHANGED_FILES);
             // The files list has no hunks; the pull request's diff does.
             // A diff that wasn't answered (the network, a rate limit, a
             // sign-in refused, a gateway or a server that's down for now)
@@ -1146,6 +1208,7 @@ impl<C: HttpClient> Provider for Gitea<C> {
             // lines, as if that were the answer. Any other refusal, such
             // as a 500 from a diff too large for Gitea to make, is its
             // answer: the files show without their lines.
+            let mut lines_unread = None;
             let diff = match self
                 .send(
                     Request::get(format!("{}/pulls/{number}.diff", self.repo_url(full_name)?)),
@@ -1161,11 +1224,17 @@ impl<C: HttpClient> Provider for Gitea<C> {
                     | Error::Status {
                         status: 502..=504, ..
                     }),
-                ) => return Err(error),
+                ) => {
+                    // A list already cut short by a page that wasn't
+                    // answered shows what was read of it, and says why
+                    // its files have no lines.
+                    lines_unread = Some(crate::http::later_page_unread(error, unread.is_some())?);
+                    String::new()
+                }
                 Err(_) => String::new(),
             };
             let hunks = split_diff(&diff);
-            Ok(files
+            let files = files
                 .into_iter()
                 .map(|file| {
                     let patch = hunks
@@ -1191,7 +1260,13 @@ impl<C: HttpClient> Provider for Gitea<C> {
                         patch,
                     }
                 })
-                .collect())
+                .collect();
+            Ok(ChangedFiles {
+                files,
+                more,
+                unread,
+                lines_unread,
+            })
         })
     }
 
@@ -1244,19 +1319,23 @@ impl<C: HttpClient> Provider for Gitea<C> {
         })
     }
 
-    fn pull_commits<'a>(
+    fn pull_commit_list<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<PullCommit>>> {
+    ) -> BoxFuture<'a, Result<PullCommits>> {
         Box::pin(async move {
             let url = format!(
                 "{}/pulls/{number}/commits?limit={PER_PAGE}",
                 self.repo_url(full_name)?
             );
-            let commits: Vec<HostCommit> = self.newest_pages(token, url).await?;
-            Ok(commits.into_iter().map(HostCommit::into_commit).collect())
+            let (commits, more): (Vec<HostCommit>, bool) =
+                self.newest_pages_and_more(token, url).await?;
+            Ok(PullCommits {
+                commits: commits.into_iter().map(HostCommit::into_commit).collect(),
+                more,
+            })
         })
     }
 

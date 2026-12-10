@@ -234,6 +234,7 @@ impl HostedView {
     /// listed stay should it fail, under a line that says why, as when
     /// the list is read again by itself.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.reloads += 1;
         self.forget_code_owners();
         self.refresh(true, cx);
     }

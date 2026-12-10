@@ -2241,8 +2241,8 @@ fn a_new_line_thread_names_its_diff_when_the_files_change_is_known() {
         })
     );
 
-    // A file the list of changes doesn't have (it holds the first
-    // hundred), or has without a number to follow it by.
+    // A file the list of changes doesn't have, or has without a number
+    // to follow it by.
     let other = LineTarget {
         path: "src/z.rs".into(),
         old_path: None,

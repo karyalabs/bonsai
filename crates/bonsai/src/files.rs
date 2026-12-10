@@ -25,6 +25,7 @@ use crate::{
     file_icon::file_icon,
     repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
+        CodeText as _,
         button::{Button, ButtonSize, ButtonVariant},
         context_menu::context_menu,
         input::{Input, InputEvent, InputState},
@@ -1622,7 +1623,7 @@ impl FilesView {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_xs()
-                                    .font_family(mono.clone())
+                                    .code_font(&mono)
                                     .child(StyledText::new(text).with_highlights(highlights)),
                             )
                             .on_click(move |_, _, cx| {
@@ -2076,7 +2077,7 @@ impl FilesView {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_xs()
-                                .font_family(mono.clone())
+                                .code_font(&mono)
                                 .child(text),
                         )
                 })

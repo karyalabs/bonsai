@@ -1626,10 +1626,12 @@ mod hosted {
     };
 
     mod detail_rows;
+    mod failed_reads;
     mod flows;
     mod forks_and_queues;
     mod hosts;
     mod list_keys;
+    mod long_files;
     mod open_requests;
     mod open_screens;
     mod parity;

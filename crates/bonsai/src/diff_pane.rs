@@ -48,6 +48,7 @@ use crate::{
     },
     repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
+        CodeText as _,
         button::{Button, ButtonSize, ButtonVariant, style_button},
         dialog::{DialogHandle, dialog},
         diff::{DiffAction, DiffHunkSeparator, DiffHunks, DiffIntent, DiffView},
@@ -4639,7 +4640,7 @@ impl DiffPane {
             .flex()
             .flex_col()
             .py(px(8.))
-            .font_family(theme.fonts.mono.clone())
+            .code_font(&theme.fonts.mono)
             .text_sm();
         'files: for file in files {
             if several {

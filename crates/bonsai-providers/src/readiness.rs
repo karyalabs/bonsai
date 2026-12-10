@@ -65,9 +65,9 @@ pub struct ForkHead {
 pub struct MergeQueue {
     /// Whether the pull request is in the queue.
     pub queued: bool,
-    /// Where it is in the queue, as the host numbers it, when the host
-    /// says: GitHub can say a pull request is queued a moment before it
-    /// has a place.
+    /// Where it is in the queue, the first being 1, when the host says:
+    /// GitHub can say a pull request is queued a moment before it has a
+    /// place.
     pub position: Option<u32>,
     /// What the queue is doing with it, when the host says.
     pub entry: Option<QueueEntryState>,

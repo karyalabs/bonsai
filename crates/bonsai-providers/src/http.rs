@@ -309,6 +309,60 @@ pub(crate) fn link_rel(link: &str, rel: &str) -> Option<String> {
     })
 }
 
+/// The pages of one list read so far: where each was asked for, and
+/// what each answered. A server that names a page already read as the
+/// next, or that answers a page with what an earlier one held (one that
+/// takes no notice of which page is asked for), isn't followed round and
+/// round.
+#[derive(Default)]
+pub(crate) struct PagesRead {
+    urls: std::collections::HashSet<String>,
+    bodies: std::collections::HashSet<u64>,
+}
+
+impl PagesRead {
+    /// Whether `url` hasn't been asked for yet: it has, from now on.
+    pub(crate) fn asks(&mut self, url: &str) -> bool {
+        self.urls.insert(url.to_owned())
+    }
+
+    /// Whether no page has answered `body` yet: one has, from now on.
+    pub(crate) fn answers(&mut self, body: &[u8]) -> bool {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        body.hash(&mut hasher);
+        self.bodies.insert(hasher.finish())
+    }
+}
+
+/// A page after a list's first wasn't read, for `error`: why, to say
+/// beside the pages that were, when asking later may answer (the
+/// network's trouble, the host's, a rate limit). The pages read are
+/// still the list's first ones. A sign-in that's refused, and anything
+/// that is the host's answer, fails the whole read as it did; so does
+/// any error before a first page is in (`read` false).
+pub(crate) fn later_page_unread(error: crate::Error, read: bool) -> crate::Result<String> {
+    if keeps_pages(&error, read) {
+        Ok(error.to_string())
+    } else {
+        Err(error)
+    }
+}
+
+/// Whether the pages of a list read before `error` are kept: see
+/// [`later_page_unread`].
+pub(crate) fn keeps_pages(error: &crate::Error, read: bool) -> bool {
+    read && error.is_no_answer() && !matches!(error, crate::Error::Unauthorized(_))
+}
+
+/// A list's page `page`, on the address its first page was asked for at:
+/// where a next page is asked for when the server's own link to it names
+/// another address than the one signed in to, where the token doesn't
+/// go.
+pub(crate) fn numbered_page(first: &str, page: usize) -> String {
+    format!("{first}&page={page}")
+}
+
 /// The `page` a list URL asks for.
 fn page_number(url: &str) -> Option<usize> {
     let (_, query) = url.split_once('?')?;
@@ -345,8 +399,23 @@ pub(crate) async fn newest_pages<F, Fut, E>(
     first: String,
     prefix: &str,
     max: usize,
-    mut get: F,
+    get: F,
 ) -> Result<Vec<Response>, E>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<Response, E>>,
+{
+    Ok(newest_pages_and_more(first, prefix, max, get).await?.0)
+}
+
+/// [`newest_pages`], and whether the list holds more than the pages
+/// read: it runs past `max` of them.
+pub(crate) async fn newest_pages_and_more<F, Fut, E>(
+    first: String,
+    prefix: &str,
+    max: usize,
+    mut get: F,
+) -> Result<(Vec<Response>, bool), E>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<Response, E>>,
@@ -366,7 +435,7 @@ where
         for page in (count + 2 - max.max(2))..=count {
             pages.push(get(with_page(&last, page)).await?);
         }
-        return Ok(pages);
+        return Ok((pages, true));
     }
     let mut next = link
         .as_deref()
@@ -374,7 +443,7 @@ where
         .filter(on_host);
     while let Some(url) = next.take() {
         if pages.len() >= max {
-            break;
+            return Ok((pages, true));
         }
         let response = get(url).await?;
         next = response
@@ -383,7 +452,7 @@ where
             .filter(on_host);
         pages.push(response);
     }
-    Ok(pages)
+    Ok((pages, false))
 }
 
 /// Percent-encodes a URL query value or path segment.

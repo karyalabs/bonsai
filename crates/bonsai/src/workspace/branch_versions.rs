@@ -19,6 +19,7 @@ use crate::{
     repository::RepositoryModel,
     sync_bar::main_base,
     ui::{
+        CodeText as _,
         button::{Button, ButtonSize, ButtonVariant, style_button},
         dialog::{dialog_description, dialog_footer, dialog_title},
         menu::{Menu, MenuItem, MenuState},
@@ -332,7 +333,7 @@ fn interdiff(text: &str, theme: &UiTheme) -> impl IntoElement + use<> {
         .overflow_y_scroll()
         .rounded(px(6.))
         .bg(c.muted)
-        .font_family(theme.fonts.mono.clone())
+        .code_font(&theme.fonts.mono)
         .text_xs()
         .children(
             lines

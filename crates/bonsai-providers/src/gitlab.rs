@@ -8,15 +8,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, Check, CheckState,
-    CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange, HttpClient,
-    InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse, Label,
-    LineComment, LineTarget, MergeMethod, MergeOptions, Method, Milestone, NewIssue,
+    Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, ChangedFiles, Check,
+    CheckState, CiArtifact, CiRun, Comment, DraftComment, Error, EventKind, FileBody, FileChange,
+    HttpClient, InvolvedPull, Involvement, Issue, ItemEdit, ItemKind, ItemQuery, ItemState, KeyUse,
+    Label, LineComment, LineTarget, MergeMethod, MergeOptions, Method, Milestone, NewIssue,
     NewPullRequest, NewRelease, NewRepository, Notification, NotificationPoll, NotificationSubject,
-    Page, PendingApproval, Person, Provider, ProviderKind, PullCommit, PullRequest, Release,
-    ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope, Request,
-    Response, Result, ReviewState, Reviewer, ReviewerStatus, RunInputs, StateFilter, TimelineEvent,
-    Verdict, Workflow, draft_title, form_encode,
+    Page, PendingApproval, Person, Provider, ProviderKind, PullCommit, PullCommits, PullRequest,
+    Release, ReleaseAsset, ReleaseEdit, RemoteRepository, RepositoryQuery, RepositoryScope,
+    Request, Response, Result, ReviewState, Reviewer, ReviewerStatus, RunInputs, StateFilter,
+    TimelineEvent, Verdict, Workflow, draft_title, form_encode,
     github::next_link,
     oauth::Tokens,
     path_on_host, percent_encode,
@@ -279,6 +279,12 @@ impl<C: HttpClient> GitLab<C> {
     /// up to [`MAX_PAGES`] pages, and only while it stays on this account's
     /// API, so the token never goes to another host.
     async fn pages(&self, token: &str, first: String) -> Result<Vec<Response>> {
+        Ok(self.pages_and_more(token, first).await?.0)
+    }
+
+    /// [`Self::pages`], and whether the list goes on past the pages
+    /// read.
+    async fn pages_and_more(&self, token: &str, first: String) -> Result<(Vec<Response>, bool)> {
         let mut pages = Vec::new();
         let mut url = Some(first);
         while let Some(next) = url.take() {
@@ -292,7 +298,7 @@ impl<C: HttpClient> GitLab<C> {
                 break;
             }
         }
-        Ok(pages)
+        Ok((pages, url.is_some()))
     }
 
     /// An oldest-first list from `first`, read a page at a time: see
@@ -1525,20 +1531,72 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
-    fn changed_files<'a>(
+    fn changed_file_list<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<ChangedFile>>> {
+    ) -> BoxFuture<'a, Result<ChangedFiles>> {
         Box::pin(async move {
-            let url = format!(
+            let first = format!(
                 "{}/merge_requests/{number}/diffs?per_page=100",
                 self.project_url(full_name)
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let diffs: Vec<MergeRequestDiff> = self.parse(&response.body)?;
-            Ok(diffs
+            let mut url = Some(first.clone());
+            // 100 a page, every page up to the most that are read.
+            let mut diffs: Vec<MergeRequestDiff> = Vec::new();
+            let mut read = crate::http::PagesRead::default();
+            let mut pages = 0;
+            let mut unread = None;
+            // The host said there was a next page, which wasn't read.
+            let mut cut = false;
+            while let Some(this) = url.take() {
+                // A page already read isn't again.
+                if !read.asks(&this) {
+                    cut = true;
+                    break;
+                }
+                let response = match self.send(Request::get(this), Some(token)).await {
+                    Ok(response) => response,
+                    // The pages before one that wasn't answered stay.
+                    Err(error) => {
+                        unread = Some(crate::http::later_page_unread(error, pages > 0)?);
+                        break;
+                    }
+                };
+                // Nor is one that answers what an earlier page did.
+                if !read.answers(&response.body) {
+                    cut = true;
+                    break;
+                }
+                let page: Vec<MergeRequestDiff> = self.parse(&response.body)?;
+                pages += 1;
+                // The next page is the `Link` header's, on this
+                // account's API only, so the token never goes to another
+                // host; or, when that names another address than the one
+                // signed in to, the one `X-Next-Page` numbers, or the
+                // one after this.
+                let numbered = response
+                    .header("x-next-page")
+                    .and_then(|page| page.trim().parse::<usize>().ok());
+                url = match response.header("link").and_then(next_link) {
+                    Some(next) if next.starts_with(&format!("{}/", self.api)) => Some(next),
+                    Some(_) => Some(crate::http::numbered_page(
+                        &first,
+                        numbered.unwrap_or(pages + 1),
+                    )),
+                    None => numbered.map(|page| crate::http::numbered_page(&first, page)),
+                }
+                .filter(|_| !page.is_empty());
+                diffs.extend(page);
+                if diffs.len() >= crate::MOST_CHANGED_FILES {
+                    break;
+                }
+            }
+            let more =
+                cut || unread.is_some() || url.is_some() || diffs.len() > crate::MOST_CHANGED_FILES;
+            diffs.truncate(crate::MOST_CHANGED_FILES);
+            let files = diffs
                 .into_iter()
                 .map(|diff| {
                     let (additions, deletions) = crate::count_lines(&diff.diff);
@@ -1559,7 +1617,13 @@ impl<C: HttpClient> Provider for GitLab<C> {
                         patch: (!diff.diff.is_empty()).then_some(diff.diff),
                     }
                 })
-                .collect())
+                .collect();
+            Ok(ChangedFiles {
+                files,
+                more,
+                unread,
+                lines_unread: None,
+            })
         })
     }
 
@@ -1637,12 +1701,12 @@ impl<C: HttpClient> Provider for GitLab<C> {
         })
     }
 
-    fn pull_commits<'a>(
+    fn pull_commit_list<'a>(
         &'a self,
         token: &'a str,
         full_name: &'a str,
         number: u64,
-    ) -> BoxFuture<'a, Result<Vec<PullCommit>>> {
+    ) -> BoxFuture<'a, Result<PullCommits>> {
         Box::pin(async move {
             let url = format!(
                 "{}/merge_requests/{number}/commits?per_page=100",
@@ -1651,10 +1715,11 @@ impl<C: HttpClient> Provider for GitLab<C> {
             // GitLab lists the newest first, so the pages read from the
             // start are the newest.
             let mut commits: Vec<MergeRequestCommit> = Vec::new();
-            for page in self.pages(token, url).await? {
+            let (pages, more) = self.pages_and_more(token, url).await?;
+            for page in pages {
                 commits.extend(self.parse::<Vec<MergeRequestCommit>>(&page.body)?);
             }
-            Ok(commits
+            let commits = commits
                 .into_iter()
                 .rev()
                 .map(|commit| PullCommit {
@@ -1668,7 +1733,8 @@ impl<C: HttpClient> Provider for GitLab<C> {
                     web_url: commit.web_url,
                     sha: commit.id,
                 })
-                .collect())
+                .collect();
+            Ok(PullCommits { commits, more })
         })
     }
 
