@@ -25,6 +25,8 @@ use crate::{
 
 pub enum RepoSettingsEvent {
     Dismissed,
+    /// Opens Git Settings, with every setting.
+    ShowAll,
 }
 
 /// Files locked on the LFS server, read when the sheet opens.
@@ -1174,6 +1176,12 @@ impl RepoSettingsSheet {
                     .text_xs()
                     .text_color(theme.colors.muted_foreground)
                     .child("Saved to this repository's .git/config."),
+            )
+            .child(
+                Button::new("repo-settings.all")
+                    .label("All Git Settings…")
+                    .variant(ButtonVariant::Ghost)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(RepoSettingsEvent::ShowAll))),
             )
             .child(
                 Button::new("repo-settings.cancel")

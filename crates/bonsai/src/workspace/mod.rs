@@ -58,6 +58,7 @@ use crate::{
     create_pull_sheet::{CreatePullEvent, CreatePullSheet},
     diff_pane::{DiffPane, DiffPaneEvent},
     files::{FilesEvent, FilesView, Revision},
+    git_settings_sheet::{GitSettingsEvent, GitSettingsSheet},
     global_inbox_view::{GlobalInboxEvent, GlobalInboxView},
     history::{EditCommits, HistoryEvent, HistoryView},
     hosted::{HostedEnv, HostedEvent, HostedKind, HostedView},
@@ -232,6 +233,7 @@ pub struct Workspace {
     settings_handle: DialogHandle,
     settings: Option<(Entity<SettingsSheet>, Subscription)>,
     repo_settings_handle: DialogHandle,
+    git_settings_handle: DialogHandle,
     clean_up_handle: DialogHandle,
     clean_up: Option<(Entity<CleanUpDialog>, Subscription)>,
     remove_ignored_handle: DialogHandle,
@@ -247,6 +249,7 @@ pub struct Workspace {
     git_flow_handle: DialogHandle,
     git_flow: Option<(Entity<GitFlowDialog>, Subscription)>,
     repo_settings: Option<(Entity<RepoSettingsSheet>, Subscription)>,
+    git_settings: Option<(Entity<GitSettingsSheet>, Subscription)>,
     /// Fetches open repositories every few minutes, as Settings says.
     auto_fetch: Option<Task<()>>,
     publish_handle: DialogHandle,
@@ -374,6 +377,7 @@ impl Workspace {
             accounts_events: None,
             settings_handle: DialogHandle::new(false),
             repo_settings_handle: DialogHandle::new(false),
+            git_settings_handle: DialogHandle::new(false),
             clean_up_handle: DialogHandle::new(false),
             clean_up: None,
             remove_ignored_handle: DialogHandle::new(false),
@@ -389,6 +393,7 @@ impl Workspace {
             git_flow_handle: DialogHandle::new(false),
             git_flow: None,
             repo_settings: None,
+            git_settings: None,
             settings: None,
             auto_fetch: None,
             publish_handle: DialogHandle::new(false),
@@ -1683,6 +1688,29 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Opens Git Settings: every setting Git reads for the active
+    /// repository.
+    pub fn show_git_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
+            return;
+        };
+        let sheet = cx.new(|cx| GitSettingsSheet::new(model, window, cx));
+        let events = cx.subscribe_in(
+            &sheet,
+            window,
+            |this, _, event: &GitSettingsEvent, window, cx| match event {
+                GitSettingsEvent::Dismissed => {
+                    this.git_settings_handle.close(window, cx);
+                    this.git_settings = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.git_settings = Some((sheet, events));
+        self.git_settings_handle.open(window, cx);
+        cx.notify();
+    }
+
     /// Opens Repository Settings for the active repository.
     pub fn show_repo_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(model) = self.active_model().filter(|_| !self.welcome).cloned() else {
@@ -1697,6 +1725,11 @@ impl Workspace {
                     this.repo_settings_handle.close(window, cx);
                     this.repo_settings = None;
                     cx.notify();
+                }
+                RepoSettingsEvent::ShowAll => {
+                    this.repo_settings_handle.close(window, cx);
+                    this.repo_settings = None;
+                    this.show_git_settings(window, cx);
                 }
             },
         );
@@ -2453,6 +2486,43 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.show_repo_settings(window, cx);
+    }
+
+    fn on_git_settings(
+        &mut self,
+        _: &commands::GitSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_git_settings(window, cx);
+    }
+
+    fn render_git_settings(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popup = dialog_popup("workspace.git-settings.popup", "Git Settings", cx)
+            .max_w(px(640.))
+            .when_some(
+                self.git_settings.as_ref().map(|(sheet, _)| sheet.clone()),
+                gpui_kit::ParentElement::child,
+            );
+        let this = cx.entity().downgrade();
+        dialog(
+            "workspace.git-settings",
+            &self.git_settings_handle,
+            popup,
+            window,
+            cx,
+        )
+        .on_cancel(move |_, _, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.git_settings = None;
+                cx.notify();
+            });
+            true
+        })
     }
 
     fn render_repo_settings(
@@ -5998,6 +6068,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_repo_settings))
+            .on_action(cx.listener(Self::on_git_settings))
             .on_action(cx.listener(Self::on_clean_up))
             .on_action(cx.listener(Self::on_remove_ignored))
             .on_action(cx.listener(Self::on_restore_deleted))
@@ -6075,6 +6146,7 @@ impl Render for Workspace {
             .child(self.render_accounts(window, cx))
             .child(self.render_settings(window, cx))
             .child(self.render_repo_settings(window, cx))
+            .child(self.render_git_settings(window, cx))
             .child(self.render_clean_up(window, cx))
             .child(self.render_remove_ignored(window, cx))
             .child(self.render_restore_deleted(window, cx))
