@@ -56,6 +56,7 @@ mod pick_onto;
 mod purge;
 mod range_diff;
 mod reach;
+mod readable_diffs;
 mod rebase;
 mod rebase_plan;
 mod recovery;
@@ -175,6 +176,9 @@ pub use purge::{
 };
 pub use range_diff::{BranchVersion, VersionChange, VersionCommit, parse_range_diff};
 pub use reach::{CommitReach, MergedIn};
+pub use readable_diffs::{
+    READABLE_KINDS, ReadableKind, ReadableState, readable_kind_for, tool_available,
+};
 pub use rebase::{
     RebaseAction, RebaseStep, amended_message, autosquash, is_commit_date, rebase_todo,
     rebase_todo_running,

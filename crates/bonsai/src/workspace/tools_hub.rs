@@ -87,6 +87,12 @@ pub const GROUPS: &[(&str, &str, &[Tool])] = &[
                 "Every Git command Bonsai ran, with its full output.",
                 LucideIcon::ScrollText,
             ),
+            tool(
+                "repository.readable-diffs",
+                "Readable Diffs",
+                "Show binary plists, .strings files, documents and databases as text in diffs.",
+                LucideIcon::FileText,
+            ),
         ],
     ),
     (

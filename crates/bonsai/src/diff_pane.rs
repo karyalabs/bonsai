@@ -64,6 +64,10 @@ use crate::{
 /// the commit again when it finishes.
 pub const NOTE_OPERATION: &str = "Note on ";
 
+/// Names of the operations that turn readable diffs on or off, which
+/// change how every diff shows.
+pub const READABLE_OPERATION: &str = "Readable diffs: ";
+
 /// Long word diffs stop here, with a note, rather than lay out every line.
 const MAX_WORD_LINES: usize = 5000;
 
@@ -409,6 +413,15 @@ pub struct DiffPane {
     converted: Vec<(PathBuf, String)>,
     /// Shows converted files as stored instead.
     show_raw: bool,
+    /// A binary file Bonsai could show as text with a tool from macOS,
+    /// with the kind it is.
+    readable: Option<(SharedString, &'static bonsai_git::ReadableKind)>,
+    /// Why showing it as text failed.
+    readable_error: Option<SharedString>,
+    /// Takes the keyboard from a button that goes away when clicked.
+    focus: gpui_kit::FocusHandle,
+    /// A diff driver failed, so the diff shows files as stored.
+    converter_failed: bool,
     /// Shows the words that changed, in flowing lines, instead of the
     /// line diff: for prose, whose re-wrapped paragraphs otherwise show
     /// every line removed and added again.
@@ -568,8 +581,19 @@ impl DiffPane {
                 RepositoryEvent::OperationFinished {
                     name, error: None, ..
                 } => {
-                    (crate::history::fetched_history(name) || name.starts_with(NOTE_OPERATION))
+                    (crate::history::fetched_history(name)
+                        || name.starts_with(NOTE_OPERATION)
+                        || name.starts_with(READABLE_OPERATION))
                         && this.target.is_some()
+                }
+                RepositoryEvent::OperationFinished {
+                    name,
+                    error: Some(error),
+                    ..
+                } if name.starts_with(READABLE_OPERATION) => {
+                    this.readable_error = Some(error.clone());
+                    cx.notify();
+                    false
                 }
                 RepositoryEvent::OperationFinished { .. } => false,
             };
@@ -619,6 +643,10 @@ impl DiffPane {
             show_ending_lines: false,
             converted: Vec::new(),
             show_raw: false,
+            readable: None,
+            readable_error: None,
+            focus: cx.focus_handle(),
+            converter_failed: false,
             show_words: false,
             words: None,
             submodule: None,
@@ -1253,9 +1281,33 @@ impl DiffPane {
         self.moved_generation += 1;
         let skipped_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let renames_skipped = skipped_flag.clone();
+        let raw_options = DiffOptions {
+            no_textconv: true,
+            ..options.clone()
+        };
+        let try_raw = !options.no_textconv;
+        let work_tree_side = matches!(
+            target,
+            DiffTarget::Unstaged(_) | DiffTarget::Untracked(_) | DiffTarget::WorkTreeSince { .. }
+        );
+        let converter_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failed_flag = converter_failed.clone();
         let task = cx.background_spawn(async move {
             repository
                 .diff_noting(&target, options)
+                // A diff driver that fails stops the whole diff: show
+                // files as stored instead, and say so.
+                .or_else(|error| {
+                    if try_raw && driver_failed(&error) {
+                        let raw = repository.diff_noting(&target, raw_options);
+                        if raw.is_ok() {
+                            failed_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        raw
+                    } else {
+                        Err(error)
+                    }
+                })
                 .map_err(|e| e.to_string())
                 .map(|(output, skipped)| {
                     renames_skipped.store(skipped, std::sync::atomic::Ordering::Relaxed);
@@ -1307,10 +1359,44 @@ impl DiffPane {
                                         .map(|path| (path.clone(), "an unknown driver".to_owned()))
                                         .collect()
                                 });
+                        // Bonsai's own converters pass text through as is,
+                        // so those diffs can still be staged.
+                        let mut converted = converted;
+                        converted.retain(|(path, driver)| {
+                            !(driver.starts_with("bonsai-")
+                                && index_line(&patch, path).is_some_and(|index| {
+                                    index.is_empty()
+                                        || preview_repository.text_as_stored(
+                                            path,
+                                            &index,
+                                            work_tree_side,
+                                        )
+                                }))
+                        });
+                        // A binary Mac file, when none is converted yet.
+                        let readable = if converted.is_empty() {
+                            files.iter().find_map(|file| {
+                                let path = PathBuf::from(file.path().as_ref());
+                                let kind = bonsai_git::readable_kind_for(&path)?;
+                                (file.is_binary()
+                                    && !preview_repository.readable_diff_on(kind.id)
+                                    && preview_repository.can_show_as_text(&path, kind)
+                                    && bonsai_git::tool_available(kind.tool))
+                                .then(|| {
+                                    let name = path.file_name().map_or_else(
+                                        || path.display().to_string(),
+                                        |name| name.to_string_lossy().into_owned(),
+                                    );
+                                    (SharedString::from(name), kind)
+                                })
+                            })
+                        } else {
+                            None
+                        };
                         (
                             files,
                             patch,
-                            (preview, submodule, lfs, hunks, moved, converted),
+                            (preview, submodule, lfs, hunks, moved, (converted, readable)),
                         )
                     })
                 })
@@ -1335,14 +1421,27 @@ impl DiffPane {
                 this.mode_change = None;
                 this.endings_only = None;
                 this.converted = Vec::new();
+                this.readable = None;
+                this.readable_error = None;
+                this.converter_failed = converter_failed.load(std::sync::atomic::Ordering::Relaxed);
                 this.status = match result {
                     Ok(Ok((files, _, _))) if files.is_empty() => {
                         this.state
                             .update(cx, |state, cx| state.set_files(Vec::new(), cx));
                         PaneStatus::Empty
                     }
-                    Ok(Ok((files, patch, (preview, submodule, lfs, hunks, moved, converted)))) => {
-                        this.converted = converted;
+                    Ok(Ok((
+                        files,
+                        patch,
+                        (preview, submodule, lfs, hunks, moved, (converted, readable)),
+                    ))) => {
+                        // Shown as stored after all.
+                        this.converted = if this.converter_failed {
+                            Vec::new()
+                        } else {
+                            converted
+                        };
+                        this.readable = readable;
                         this.hunks = hunks;
                         this.moved = Arc::new(moved);
                         this.patch = Some(patch);
@@ -1397,7 +1496,18 @@ impl DiffPane {
     ) {
         let repository = repository.clone();
         let task = cx.background_spawn(async move {
-            match repository.diff(&target, options) {
+            let raw = DiffOptions {
+                no_textconv: true,
+                ..options.clone()
+            };
+            let words = repository.diff(&target, options).or_else(|error| {
+                if driver_failed(&error) {
+                    repository.diff(&target, raw)
+                } else {
+                    Err(error)
+                }
+            });
+            match words {
                 Ok(DiffOutput::Patch(text)) => Ok(bonsai_git::parse_word_diff(&text)),
                 Ok(DiffOutput::TooLarge { .. }) => Err(SharedString::from(
                     "This diff is too large to show as words.",
@@ -2004,9 +2114,35 @@ impl DiffPane {
         cx.notify();
     }
 
+    /// Shows files of `kind` as text from now on, in this clone. Every
+    /// diff reloads once it's done.
+    pub fn show_readable(
+        &mut self,
+        kind: &'static bonsai_git::ReadableKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.readable_error = None;
+        self.model.update(cx, |model, cx| {
+            model.run_read_only(
+                format!(
+                    "{READABLE_OPERATION}show {} as text",
+                    kind.name.to_lowercase()
+                ),
+                move |repository| repository.set_readable_diff(kind.id, true),
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
     /// The strip about a text converter: what it does to the diff.
     fn converted_text(&self) -> Option<String> {
         let ((path, driver), more) = self.converted.split_first()?;
+        let driver = if driver.starts_with("bonsai-") {
+            "Readable Diffs"
+        } else {
+            driver.as_str()
+        };
         let name = path.file_name().map_or_else(
             || path.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
@@ -4598,6 +4734,7 @@ impl Render for DiffPane {
         }
         let toolbar = self.render_toolbar(&theme, cx);
         div()
+            .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
@@ -4679,6 +4816,62 @@ impl Render for DiffPane {
                                     .label(if self.find_copies && self.copies_apply() { "Find All" } else { "Find Renames" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.find_all_renames(cx);
+                                    })),
+                            ),
+                    )
+                },
+            )
+            .when(
+                self.converter_failed && matches!(self.status, PaneStatus::Ready),
+                |this| {
+                    this.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .text_sm()
+                            .text_color(c.muted_foreground)
+                            .child("A diff driver couldn't convert a file here, so files are shown as stored."),
+                    )
+                },
+            )
+            .when_some(
+                self.readable
+                    .clone()
+                    .filter(|_| matches!(self.status, PaneStatus::Ready)),
+                |this, (name, kind)| {
+                    let error = self.readable_error.clone();
+                    this.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_sm()
+                            .text_color(c.muted_foreground)
+                            .child(
+                                lucide(LucideIcon::FileText)
+                                    .size(px(14.))
+                                    .flex_none()
+                                    .text_color(c.muted_foreground),
+                            )
+                            .child(div().flex_1().min_w_0().child(match error {
+                                Some(error) => format!("Couldn't show {name} as text: {error}"),
+                                None => format!(
+                                    "{name} is binary. Show {} as text in this copy of the repository? You can change it in Readable Diffs.",
+                                    kind.name.to_lowercase()
+                                ),
+                            }))
+                            .child(
+                                Button::new("diff.readable")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .label("Show as Text")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        // The button goes, and with it the
+                                        // keyboard unless the pane takes it.
+                                        window.focus(&this.focus, cx);
+                                        this.show_readable(kind, cx);
                                     })),
                             ),
                     )
@@ -4936,6 +5129,41 @@ fn ends_in_two_sections(patch: &str, range: &DiffLineRange, mode: ApplyMode) -> 
     [from, to]
         .into_iter()
         .all(|end| partial_patch(patch, range.path(), end, end, mode).is_some())
+}
+
+/// The `index <old>..<new>` of `file`'s part of the patch `text` (as
+/// the new or the old name): empty for a part with no content change,
+/// such as a pure rename.
+/// Whether a diff failed because a diff driver couldn't convert a file.
+fn driver_failed(error: &bonsai_git::Error) -> bool {
+    let text = error.to_string();
+    text.contains("unable to read files to diff") || text.contains("textconv")
+}
+
+fn index_line(text: &str, file: &std::path::Path) -> Option<String> {
+    let name = file.to_string_lossy();
+    let (old, new) = (format!("a/{name} "), format!(" b/{name}"));
+    let mut inside = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if inside {
+                // A rename or mode change with no content.
+                return Some(String::new());
+            }
+            inside = rest.starts_with(old.as_str()) || rest.ends_with(new.as_str());
+            continue;
+        }
+        if inside {
+            if let Some(index) = line.strip_prefix("index ") {
+                return Some(index.split(' ').next().unwrap_or(index).to_owned());
+            }
+            if line.starts_with("@@") || line.starts_with("--- ") || line.starts_with("GIT binary")
+            {
+                return Some(String::new());
+            }
+        }
+    }
+    inside.then(String::new)
 }
 
 #[cfg(test)]
@@ -5277,6 +5505,71 @@ index 0000000..2222222
         pane.update(cx, |pane, cx| pane.set_show_words(false, cx));
         cx.run_until_parked();
         pane.read_with(cx, |pane, _| assert!(pane.words.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn readable_diffs_keep_text_files_stageable_and_survive_a_failing_driver(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+            full.extend_from_slice(args);
+            git.run(&git.command(full).cwd(dir.path())).unwrap();
+        };
+        std::fs::write(
+            dir.path().join("Info.plist"),
+            "<plist>\n<key>a</key>\n</plist>\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("f.bin"), b"A\0\x01one\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "Start"]);
+        repository.set_readable_diff("plist", true).unwrap();
+        std::fs::write(
+            dir.path().join("Info.plist"),
+            "<plist>\n<key>b</key>\n</plist>\n",
+        )
+        .unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["Info.plist".into()])),
+                "Info.plist".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert!(pane.converted.is_empty(), "{:?}", pane.converted);
+            assert_ne!(pane.line_actions().len(), 0);
+        });
+
+        // A driver that fails: the diff shows as stored, and says why.
+        std::fs::write(
+            dir.path().join(".git/info/attributes"),
+            "*.bin diff=broken\n",
+        )
+        .unwrap();
+        run(&["config", "diff.broken.textconv", "false"]);
+        std::fs::write(dir.path().join("f.bin"), b"A\0\x01two\n").unwrap();
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["f.bin".into()])),
+                "f.bin".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert!(matches!(pane.status, PaneStatus::Ready));
+            assert!(pane.converter_failed);
+            assert!(pane.patch.as_deref().unwrap().contains("GIT binary patch"));
+        });
     }
 
     #[gpui_kit::test]
