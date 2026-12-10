@@ -544,6 +544,14 @@ pub struct HostedView {
     /// Why the checks shown for a pull request couldn't be read again,
     /// by number, when they couldn't: they stay, as last read.
     checks_stale: std::collections::HashMap<u64, SharedString>,
+    /// Why a pull request's line comments couldn't be read again, by
+    /// number, when they couldn't: the ones shown stay, as last read.
+    review_stale: std::collections::HashMap<u64, SharedString>,
+    /// When they are read again after a read that failed, by number: a
+    /// read of one pull request's that works leaves another's waits.
+    review_watch: std::collections::HashMap<u64, watch::Watch>,
+    /// Reads them again once that wait is over, by number.
+    review_retry: std::collections::HashMap<u64, Task<()>>,
     /// The list's error is a sign-in that expired or was revoked.
     sign_in_expired: bool,
     /// Why the rows listed couldn't be read again, when they couldn't:
@@ -938,6 +946,9 @@ impl HostedView {
             opening_commit: 0,
             checks: std::collections::HashMap::new(),
             checks_stale: std::collections::HashMap::new(),
+            review_stale: std::collections::HashMap::new(),
+            review_watch: std::collections::HashMap::new(),
+            review_retry: std::collections::HashMap::new(),
             readiness: std::collections::HashMap::new(),
             readiness_refresh: None,
             readiness_retried: None,

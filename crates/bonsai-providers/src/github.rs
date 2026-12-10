@@ -468,6 +468,20 @@ impl<C: HttpClient> GitHub<C> {
         query: &str,
         variables: serde_json::Value,
     ) -> Result<T> {
+        self.graphql_answer(token, query, variables)
+            .await?
+            .map_err(GraphQlError::into_error)
+    }
+
+    /// What GraphQL answered `query` with: its data, or the first error
+    /// it gave. Errors before any answer (the network, HTTP) are the
+    /// outer ones.
+    async fn graphql_answer<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> Result<std::result::Result<T, GraphQlError>> {
         let response = self
             .send(
                 Request::post(
@@ -480,42 +494,78 @@ impl<C: HttpClient> GitHub<C> {
             .await?;
         let body: GraphQlResponse<T> = self.parse(&response.body)?;
         if let Some(error) = body.errors.and_then(|e| e.into_iter().next()) {
-            return Err(Error::Rejected(error.message));
+            return Ok(Err(error));
         }
-        body.data.ok_or_else(|| Error::Parse {
+        body.data.map(Ok).ok_or_else(|| Error::Parse {
             host: self.host.clone(),
             message: "GraphQL answered without data".to_owned(),
         })
     }
 
     /// A pull request's review threads: node id, whether resolved, and the
-    /// REST id of the first comment.
+    /// REST id of the first comment. The inner error is GitHub refusing
+    /// to say, on any page: the pull request or repository isn't there
+    /// for this token (404, `NOT_FOUND`), or the token may not read
+    /// threads (403, a missing scope or permission, `FORBIDDEN`). The
+    /// outer one is anything else, such as the network's trouble, the
+    /// host's, a rate limit, a sign-in that's refused or an answer that
+    /// can't be read: nothing was said about the threads.
     async fn review_threads(
         &self,
         token: &str,
         full_name: &str,
         number: u64,
-    ) -> Result<Vec<ThreadInfo>> {
+    ) -> Result<Result<Vec<ThreadInfo>>> {
         let (owner, name) = full_name.split_once('/').ok_or(Error::NotFound)?;
-        let query = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100) { nodes { id isResolved comments(first: 1) { nodes { databaseId } } } } } } }";
-        let data: ThreadsData = self
-            .graphql(
-                token,
-                query,
-                json!({ "owner": owner, "name": name, "number": number }),
-            )
-            .await?;
-        Ok(data
-            .repository
-            .and_then(|r| r.pull_request)
-            .map_or_default(|p| p.review_threads.nodes)
-            .into_iter()
-            .map(|t| ThreadInfo {
+        // A hundred at a time, as far as GitHub lists them: a thread past
+        // the first page is as resolved, and as resolvable, as any.
+        let query = "query($owner: String!, $name: String!, $number: Int!, $after: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id isResolved comments(first: 1) { nodes { databaseId } } } } } } }";
+        let mut threads = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let answer = self
+                .graphql_answer::<ThreadsData>(
+                    token,
+                    query,
+                    json!({ "owner": owner, "name": name, "number": number, "after": after }),
+                )
+                .await;
+            let data = match answer {
+                Ok(Ok(data)) => data,
+                Ok(Err(error)) if error.withheld() => return Ok(Err(error.into_error())),
+                Ok(Err(error)) => return Err(error.into_error()),
+                Err(
+                    error @ (Error::NotFound
+                    | Error::MissingScope { .. }
+                    | Error::MissingPermission { .. }
+                    | Error::SsoRequired { .. }
+                    | Error::Status { status: 403, .. }
+                    // The REST answer to a 403 that says why.
+                    | Error::Rejected(_)),
+                ) => return Ok(Err(error)),
+                Err(error) => return Err(error),
+            };
+            let Some(page) = data
+                .repository
+                .and_then(|r| r.pull_request)
+                .map(|p| p.review_threads)
+            else {
+                break;
+            };
+            threads.extend(page.nodes.into_iter().map(|t| ThreadInfo {
                 first_comment: t.comments.nodes.first().and_then(|c| c.database_id),
                 id: t.id,
                 resolved: t.is_resolved,
-            })
-            .collect())
+            }));
+            after = page
+                .page_info
+                .filter(|info| info.has_next_page)
+                .and_then(|info| info.end_cursor);
+            if after.is_none() {
+                break;
+            }
+        }
+        Ok(Ok(threads))
     }
 
     /// Where a release's files go: its `upload_url` without the
@@ -1563,13 +1613,17 @@ impl<C: HttpClient> Provider for GitHub<C> {
                 self.repo_url(full_name)?
             );
             let comments: Vec<ReviewComment> = self.newest_pages(token, url).await?;
-            // Only GraphQL says which threads are resolved; without it they
-            // show as open.
+            // Only GraphQL says which threads are resolved; a host
+            // without it shows them as open. One that couldn't be
+            // reached fails the read: resolved threads mustn't come
+            // back as open ones.
             let resolved: std::collections::HashSet<u64> = if comments.is_empty() {
                 std::collections::HashSet::new()
             } else {
+                // Only GitHub refusing to say shows them as open:
+                // anything else, a later page's too, fails the read.
                 self.review_threads(token, full_name, number)
-                    .await
+                    .await?
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|t| t.resolved)
@@ -1661,7 +1715,7 @@ impl<C: HttpClient> Provider for GitHub<C> {
         Box::pin(async move {
             // Threads are GraphQL-only: find the one whose first comment
             // is `thread`, then resolve it by its node id.
-            let threads = self.review_threads(token, full_name, number).await?;
+            let threads = self.review_threads(token, full_name, number).await??;
             let node = threads
                 .into_iter()
                 .find(|t| t.first_comment == Some(thread.parse().unwrap_or(0)))
@@ -1813,8 +1867,10 @@ impl<C: HttpClient> Provider for GitHub<C> {
             // Commit statuses, the older API that many CI services still
             // use, are checks too: the combined status keeps each
             // context's newest. One a check run already names isn't
-            // listed twice. They're extra, so a failure to read them
-            // leaves the check runs. Both are asked at once.
+            // listed twice. They're extra, so a host that won't list
+            // them (404, 403) leaves the check runs; one that couldn't
+            // be reached fails the read, rather than a failed status
+            // going unshown. Both are asked at once.
             let (runs, statuses) = futures::join!(
                 self.send(
                     Request::get(format!("{repo}/commits/{sha}/check-runs?per_page=100")),
@@ -1836,7 +1892,12 @@ impl<C: HttpClient> Provider for GitHub<C> {
                     url: run.html_url,
                 })
                 .collect();
-            if let Ok(response) = statuses
+            let statuses = match statuses {
+                Ok(response) => Some(response),
+                Err(error) if error.is_no_answer() => return Err(error),
+                Err(_) => None,
+            };
+            if let Some(response) = statuses
                 && let Ok(combined) = self.parse::<CombinedStatus>(&response.body)
             {
                 for status in combined.statuses {
@@ -3641,6 +3702,30 @@ struct GraphQlResponse<T> {
 #[derive(Deserialize)]
 struct GraphQlError {
     message: String,
+    /// What kind of error, such as `RATE_LIMITED`, `NOT_FOUND` or
+    /// `FORBIDDEN`, where GitHub says.
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+impl GraphQlError {
+    /// Whether GitHub refused to say: not there for this token, or not
+    /// for it to read.
+    fn withheld(&self) -> bool {
+        matches!(
+            self.kind.as_deref(),
+            Some("NOT_FOUND" | "FORBIDDEN" | "INSUFFICIENT_SCOPES")
+        )
+    }
+
+    fn into_error(self) -> Error {
+        match self.kind.as_deref() {
+            // A limit GraphQL answers with 200: read again later, like
+            // REST's.
+            Some("RATE_LIMITED") => Error::RateLimited("GitHub".to_owned(), None),
+            _ => Error::Rejected(self.message),
+        }
+    }
 }
 
 struct ThreadInfo {
@@ -3669,6 +3754,9 @@ struct ThreadsPull {
 #[derive(Deserialize)]
 struct Nodes<T> {
     nodes: Vec<T>,
+    /// Where the list goes on, when it was asked for.
+    #[serde(rename = "pageInfo")]
+    page_info: Option<PageInfo>,
 }
 
 #[derive(Deserialize)]

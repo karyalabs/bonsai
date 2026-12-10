@@ -167,6 +167,114 @@ fn the_send_key_sends_a_line_comment_and_escape_closes_an_empty_box(cx: &mut Tes
     assert_eq!(view.read_with(cx, |view, _| view.line_comments(1).len()), 1);
 }
 
+#[gpui_kit::test]
+fn a_failed_read_again_keeps_the_line_comments_shown(cx: &mut TestAppContext) {
+    let host = host();
+    host.set(
+        "/pulls/1/comments",
+        r#"[{"id":9,"path":"src/short.rs","line":1,"side":"RIGHT","user":{"login":"grace"},"body":"Why b?","created_at":"2026-11-12T10:00:00Z"}]"#
+            .to_owned(),
+    );
+    let (_workspace, view, cx, _dir) = open(cx, &host);
+    view.update(cx, |view, cx| view.show_section(DetailSection::Files, cx));
+    settle(cx);
+    let shown = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            (
+                view.line_comments(1).len(),
+                view.line_comments_stale(1).map(str::to_owned),
+            )
+        })
+    };
+    assert_eq!(shown(cx), (1, None));
+    // The host is down as they're read again: the thread stays on its
+    // line, under why it wasn't updated. Before, it left the diff, as
+    // if nobody had commented.
+    host.fail("/pulls/1/comments", 1, 502, &[]);
+    host.take();
+    view.update(cx, HostedView::reload);
+    let sent = seen(cx, &host);
+    assert!(
+        sent.contains(&"GET /pulls/1/comments".to_owned()),
+        "{sent:?}"
+    );
+    assert_eq!(
+        shown(cx),
+        (1, Some("github.com answered with HTTP 502.".to_owned()))
+    );
+    // Read again by itself after a while, and the line goes.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(41));
+    let sent = seen(cx, &host);
+    assert!(
+        sent.contains(&"GET /pulls/1/comments".to_owned()),
+        "{sent:?}"
+    );
+    assert_eq!(shown(cx), (1, None));
+    // A host that won't have it (the pull request is gone) isn't asked
+    // over and over.
+    host.fail("/pulls/1/comments", 1, 404, &[]);
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    host.take();
+    assert_eq!(shown(cx).0, 1);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(120));
+    let sent = seen(cx, &host);
+    assert!(
+        !sent.contains(&"GET /pulls/1/comments".to_owned()),
+        "{sent:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_failed_read_is_read_again_after_another_pull_request_was_read(cx: &mut TestAppContext) {
+    let host = host();
+    host.set(
+        "/pulls/1/comments",
+        r#"[{"id":9,"path":"src/short.rs","line":1,"side":"RIGHT","user":{"login":"grace"},"body":"Why b?","created_at":"2026-11-12T10:00:00Z"}]"#
+            .to_owned(),
+    );
+    let (_workspace, view, cx, _dir) = open(cx, &host);
+    view.update(cx, |view, cx| view.show_section(DetailSection::Files, cx));
+    settle(cx);
+    let stale = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.line_comments_stale(1).map(str::to_owned))
+    };
+    // Pull request 1's line comments fail as they're read again.
+    host.fail("/pulls/1/comments", 1, 502, &[]);
+    view.update(cx, HostedView::reload);
+    settle(cx);
+    assert!(stale(cx).is_some());
+    // Pull request 2's read works, and the wait for 1's runs out while 2
+    // shows. Before, 2's read called off 1's read again, and a wait that
+    // ran out with 1 not showing did nothing: the line stayed for good.
+    view.update(cx, |view, cx| view.select(2, cx));
+    settle(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.selected_number()),
+        Some(2)
+    );
+    assert_eq!(
+        view.read_with(cx, |view, _| view.line_comments_stale(2).map(str::to_owned)),
+        None
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(41));
+    settle(cx);
+    host.take();
+    // Back on 1, they're read again, and the line goes.
+    view.update(cx, |view, cx| view.select(1, cx));
+    settle(cx);
+    let sent = seen(cx, &host);
+    assert!(
+        sent.contains(&"GET /pulls/1/comments".to_owned()),
+        "{sent:?}"
+    );
+    assert_eq!(stale(cx), None);
+    assert_eq!(view.read_with(cx, |view, _| view.line_comments(1).len()), 1);
+}
+
 /// A repository on the branch `feature/new`, pushed to a remote that
 /// stands in for [`REMOTE`], with `host` answering as the app sends
 /// requests; Pull Requests shows.

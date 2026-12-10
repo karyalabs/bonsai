@@ -15,6 +15,41 @@ use crate::{
     hosted::HostedView,
 };
 
+/// Runs `$flow` against a fake of each host, as a test of its own.
+macro_rules! on_each_host {
+    ($flow:ident) => {
+        mod $flow {
+            use super::*;
+
+            #[gpui_kit::test]
+            fn github(cx: &mut TestAppContext) {
+                super::$flow(cx, ProviderKind::GitHub);
+            }
+
+            #[gpui_kit::test]
+            fn gitlab(cx: &mut TestAppContext) {
+                super::$flow(cx, ProviderKind::GitLab);
+            }
+
+            #[gpui_kit::test]
+            fn bitbucket(cx: &mut TestAppContext) {
+                super::$flow(cx, ProviderKind::Bitbucket);
+            }
+
+            #[gpui_kit::test]
+            fn gitea(cx: &mut TestAppContext) {
+                super::$flow(cx, ProviderKind::Gitea);
+            }
+
+            #[gpui_kit::test]
+            fn azure_devops(cx: &mut TestAppContext) {
+                super::$flow(cx, ProviderKind::AzureDevOps);
+            }
+        }
+    };
+}
+pub(super) use on_each_host;
+
 /// The remote a repository on `kind` is cloned from.
 pub(super) fn remote(kind: ProviderKind) -> &'static str {
     match kind {
@@ -150,7 +185,7 @@ pub(super) fn pull(kind: ProviderKind, state: &str) -> String {
         ProviderKind::GitLab => {
             let state = if state == "open" { "opened" } else { state };
             format!(
-                r#"{{"iid":1,"title":"Pull 1","description":"About **feature**.","author":{{"username":"grace","name":"Grace","avatar_url":null}},"state":"{state}","draft":false,"source_branch":"feature","target_branch":"main","source_project_id":1,"target_project_id":1,"sha":"abc1","detailed_merge_status":"mergeable","labels":[],"user_notes_count":1,"created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","web_url":"https://gitlab.com/ada/engine/-/merge_requests/1"}}"#
+                r#"{{"iid":1,"title":"Pull 1","description":"About **feature**.","author":{{"username":"grace","name":"Grace","avatar_url":null}},"state":"{state}","draft":false,"source_branch":"feature","target_branch":"main","source_project_id":1,"target_project_id":1,"sha":"abc1","diff_refs":{{"base_sha":"base0","head_sha":"abc1","start_sha":"base0"}},"detailed_merge_status":"mergeable","labels":[],"user_notes_count":1,"created_at":"2026-11-10T09:00:00Z","updated_at":"2026-11-12T09:00:00Z","web_url":"https://gitlab.com/ada/engine/-/merge_requests/1"}}"#
             )
         }
         ProviderKind::Bitbucket => {
@@ -201,6 +236,20 @@ fn label_id(name: &str) -> u64 {
     if name == "bug" { 7 } else { 8 }
 }
 
+/// How many review threads GitHub's fake answers with at once, as
+/// GitHub does at most.
+const THREADS_A_PAGE: usize = 100;
+
+/// The name of the GitLab discussion that thread `id` is.
+fn discussion(id: u64) -> String {
+    format!("6a9c1750b37d513a43987b574953fceb{id:08x}")
+}
+
+/// The id of the Gitea review that holds thread `id`'s comments.
+fn review_of(id: u64) -> u64 {
+    id + 1000
+}
+
 /// The id of `who` (`ada` or `grace`), on the hosts that assign by id.
 fn user_id(who: &str) -> u64 {
     if who == "ada" { 1 } else { 2 }
@@ -218,6 +267,60 @@ pub(super) enum Queue {
     /// Not in it yet: set to join once its checks pass (GitLab: to
     /// board the merge train when its pipeline succeeds).
     Boarding,
+}
+
+/// The file pull request 1 changes, and its diff: line 2 of three goes
+/// from `two` to `2`. Its rows, counted from the `@@`, are an unchanged
+/// line (1), the removed line (2), the added line (3) and another
+/// unchanged one (4).
+pub(super) const FILE: &str = "src/a.rs";
+const PATCH: &str = "@@ -1,3 +1,3 @@\n one\n-two\n+2\n three";
+/// The row of [`FILE`]'s diff that is the line added, line 2 of the new
+/// file.
+pub(super) const ADDED_ROW: usize = 3;
+/// The row that is the line removed, line 2 of the old file.
+pub(super) const REMOVED_ROW: usize = 2;
+
+/// A thread of comments on one line of pull request 1's diff, as every
+/// host has them in its own shape: GitHub's review thread, GitLab's
+/// discussion, Bitbucket's inline comment and its replies, the comments
+/// of one Gitea review on one line, Azure DevOps's thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LineThread {
+    /// Its first comment's id, which Azure DevOps's thread goes by too.
+    pub(super) id: u64,
+    pub(super) path: String,
+    /// The line in the new file, for an added or unchanged line.
+    pub(super) new_line: Option<u32>,
+    /// The line in the old file, for a removed line.
+    pub(super) old_line: Option<u32>,
+    pub(super) resolved: bool,
+    /// Each comment's id, author (`grace` or `ada`) and words, oldest
+    /// first.
+    pub(super) comments: Vec<(u64, &'static str, String)>,
+}
+
+impl LineThread {
+    /// Who said what, oldest first.
+    pub(super) fn said(&self) -> Vec<(&'static str, &str)> {
+        self.comments
+            .iter()
+            .map(|(_, who, body)| (*who, body.as_str()))
+            .collect()
+    }
+}
+
+/// A route's key kept for as long as the tests run: a host's routes are
+/// named by `&'static str`, and a thread's are made as it is.
+fn key(route: String) -> &'static str {
+    static KEYS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut keys = KEYS.lock().unwrap();
+    if let Some(known) = keys.iter().find(|known| **known == route) {
+        return known;
+    }
+    let kept: &'static str = Box::leak(route.into_boxed_str());
+    keys.push(kept);
+    kept
 }
 
 /// What a fake host holds: pull request 1, its conversation, who
@@ -284,6 +387,10 @@ pub(super) struct World {
     pub(super) deletes_merged_branches: bool,
     /// Its description.
     pub(super) description: String,
+    /// The threads on lines of its diff, oldest first.
+    pub(super) threads: Vec<LineThread>,
+    /// The id the next line comment gets.
+    next_id: u64,
 }
 
 /// What a write to a fake host asks for.
@@ -303,6 +410,26 @@ enum Write {
     Merge,
     Close,
     Reopen,
+    /// On a line of a file's diff: in the new file, the old one, or
+    /// (an unchanged line) both.
+    LineComment {
+        path: String,
+        new_line: Option<u32>,
+        old_line: Option<u32>,
+        body: String,
+    },
+    /// In the thread that line comment `to` is in.
+    Reply {
+        to: u64,
+        body: String,
+    },
+    /// Thread `thread` resolved, or reopened.
+    Resolve {
+        thread: u64,
+        resolved: bool,
+    },
+    /// Something the host won't do, with what it answers.
+    Refused(u16, String),
     /// On issue 2.
     IssueComment(String),
     IssueClose,
@@ -339,7 +466,354 @@ impl World {
             mutations: Vec::new(),
             deletes_merged_branches: false,
             description: "About **feature**.".to_owned(),
+            threads: Vec::new(),
+            next_id: 101,
         }
+    }
+
+    /// `who` comments on a line of [`FILE`]: line `new_line` of the new
+    /// file, or the removed line `old_line` of the old one. Returns the
+    /// new thread's id.
+    pub(super) fn start_thread(
+        &mut self,
+        who: &'static str,
+        new_line: Option<u32>,
+        old_line: Option<u32>,
+        body: &str,
+    ) -> u64 {
+        self.start_thread_in(FILE, who, new_line, old_line, body)
+    }
+
+    /// [`Self::start_thread`] on a line of the file at `path`.
+    fn start_thread_in(
+        &mut self,
+        path: &str,
+        who: &'static str,
+        new_line: Option<u32>,
+        old_line: Option<u32>,
+        body: &str,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.threads.push(LineThread {
+            id,
+            path: path.to_owned(),
+            new_line,
+            old_line,
+            resolved: false,
+            comments: vec![(id, who, body.to_owned())],
+        });
+        id
+    }
+
+    /// `who` replies in thread `thread`. Returns the reply's id.
+    pub(super) fn reply(&mut self, thread: u64, who: &'static str, body: &str) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.thread_mut(thread)
+            .expect("the thread is there")
+            .comments
+            .push((id, who, body.to_owned()));
+        id
+    }
+
+    /// Resolves thread `thread`, or reopens it.
+    pub(super) fn resolve(&mut self, thread: u64, resolved: bool) {
+        self.thread_mut(thread)
+            .expect("the thread is there")
+            .resolved = resolved;
+    }
+
+    fn thread_mut(&mut self, id: u64) -> Option<&mut LineThread> {
+        self.threads.iter_mut().find(|thread| thread.id == id)
+    }
+
+    /// The thread of pull request 1 that comment `id` is in.
+    fn thread_of(&self, id: u64) -> Option<&LineThread> {
+        self.threads
+            .iter()
+            .find(|thread| thread.comments.iter().any(|(comment, ..)| *comment == id))
+    }
+
+    /// What Bonsai knows thread `id` by on this host: GitHub's and
+    /// Bitbucket's first comment, GitLab's discussion, Gitea's first
+    /// comment of the review's on that line, Azure DevOps's thread.
+    pub(super) fn thread_name(&self, id: u64) -> String {
+        match self.kind {
+            ProviderKind::GitLab => discussion(id),
+            _ => id.to_string(),
+        }
+    }
+
+    /// When line comment `id` was written: after the conversation's
+    /// comments, in the order of the ids.
+    fn written_at(id: u64) -> String {
+        format!("2026-11-13T10:{:02}:00Z", (id - 100).min(59))
+    }
+
+    /// Line comment `id` of `thread` as the host writes it.
+    fn line_comment(&self, thread: &LineThread, id: u64) -> String {
+        let (_, who, body) = thread
+            .comments
+            .iter()
+            .find(|(comment, ..)| *comment == id)
+            .expect("the comment is in the thread");
+        let (username, display) = self.person(who);
+        let at = Self::written_at(id);
+        let body = serde_json::Value::String(body.clone());
+        let path = &thread.path;
+        let root = thread.id;
+        let line = |line: Option<u32>| line.map_or("null".to_owned(), |n| n.to_string());
+        match self.kind {
+            ProviderKind::GitHub => {
+                let (number, side) = match (thread.new_line, thread.old_line) {
+                    (Some(new), _) => (new, "RIGHT"),
+                    (None, old) => (old.unwrap_or_default(), "LEFT"),
+                };
+                // A reply names the thread's first comment, whichever
+                // comment was replied to.
+                let reply = if id == root {
+                    String::new()
+                } else {
+                    format!(r#""in_reply_to_id":{root},"#)
+                };
+                format!(
+                    r#"{{"id":{id},"pull_request_review_id":{},{reply}"path":"{path}","line":{number},"side":"{side}","commit_id":"abc1","user":{{"login":"{username}","type":"User"}},"body":{body},"created_at":"{at}"}}"#,
+                    id + 1000
+                )
+            }
+            // A note of a discussion, with where on the diff it is.
+            ProviderKind::GitLab => format!(
+                r#"{{"id":{id},"type":"DiffNote","body":{body},"system":false,"author":{{"username":"{username}","name":"{display}"}},"created_at":"{at}","resolvable":true,"resolved":{},"position":{{"base_sha":"base0","start_sha":"base0","head_sha":"abc1","position_type":"text","old_path":"{path}","new_path":"{path}","old_line":{},"new_line":{}}}}}"#,
+                thread.resolved,
+                line(thread.old_line),
+                line(thread.new_line),
+            ),
+            // Only a thread's first comment says where it is and whether
+            // it is resolved; a reply names what it answers.
+            ProviderKind::Bitbucket => {
+                let inline = format!(
+                    r#""inline":{{"path":"{path}","from":{},"to":{}}}"#,
+                    line(thread.old_line.filter(|_| thread.new_line.is_none())),
+                    line(thread.new_line)
+                );
+                let rest = if id == root {
+                    format!(
+                        r#""resolution":{}"#,
+                        if thread.resolved {
+                            r#"{"type":"comment_resolution","user":{"display_name":"Ada","nickname":"ada"},"created_on":"2026-11-13T12:00:00Z"}"#
+                        } else {
+                            "null"
+                        }
+                    )
+                } else {
+                    format!(r#""parent":{{"id":{root}}}"#)
+                };
+                format!(
+                    r#"{{"id":{id},"user":{{"display_name":"{display}","nickname":"{username}"}},"content":{{"raw":{body}}},"deleted":false,"created_on":"{at}",{inline},{rest}}}"#
+                )
+            }
+            // A comment of a review: `position` is the new file's line
+            // and `original_position` the old one's, 0 when it isn't on
+            // that side. Who resolved its conversation, once someone has.
+            ProviderKind::Gitea => format!(
+                r#"{{"id":{id},"body":{body},"user":{{"id":{},"login":"{username}","full_name":"{display}"}},"resolver":{},"path":"{path}","commit_id":"abc1","original_commit_id":"abc1","position":{},"original_position":{},"pull_request_review_id":{},"created_at":"{at}","updated_at":"{at}"}}"#,
+                user_id(who),
+                if thread.resolved {
+                    r#"{"id":2,"login":"grace","full_name":"Grace"}"#
+                } else {
+                    "null"
+                },
+                thread.new_line.unwrap_or(0),
+                thread
+                    .old_line
+                    .filter(|_| thread.new_line.is_none())
+                    .unwrap_or(0),
+                review_of(root),
+            ),
+            // A comment of a thread, numbered from 1 in it.
+            ProviderKind::AzureDevOps => {
+                let number = thread
+                    .comments
+                    .iter()
+                    .position(|(comment, ..)| *comment == id)
+                    .map_or(1, |at| at + 1);
+                format!(
+                    r#"{{"id":{number},"parentCommentId":{},"author":{{"displayName":"{display}","uniqueName":"{username}"}},"content":{body},"publishedDate":"{at}","commentType":"text"}}"#,
+                    usize::from(number > 1)
+                )
+            }
+        }
+    }
+
+    /// Thread `thread` whole, as the hosts that have such a thing write
+    /// one: GitLab's discussion and Azure DevOps's thread.
+    fn thread(&self, thread: &LineThread) -> String {
+        let comments: Vec<String> = thread
+            .comments
+            .iter()
+            .map(|(id, ..)| self.line_comment(thread, *id))
+            .collect();
+        let comments = comments.join(",");
+        match self.kind {
+            ProviderKind::GitLab => format!(
+                r#"{{"id":"{}","individual_note":false,"notes":[{comments}]}}"#,
+                discussion(thread.id)
+            ),
+            ProviderKind::AzureDevOps => {
+                let position = |line: u32| format!(r#"{{"line":{line},"offset":1}}"#);
+                let place = match (thread.new_line, thread.old_line) {
+                    (Some(new), _) => format!(
+                        r#""rightFileStart":{},"rightFileEnd":{}"#,
+                        position(new),
+                        position(new)
+                    ),
+                    (None, old) => format!(
+                        r#""leftFileStart":{},"leftFileEnd":{}"#,
+                        position(old.unwrap_or_default()),
+                        position(old.unwrap_or_default())
+                    ),
+                };
+                format!(
+                    r#"{{"id":{},"publishedDate":"{}","comments":[{comments}],"status":"{}","threadContext":{{"filePath":"/{}",{place}}},"isDeleted":false}}"#,
+                    thread.id,
+                    Self::written_at(thread.id),
+                    if thread.resolved { "fixed" } else { "active" },
+                    thread.path,
+                )
+            }
+            _ => unreachable!("{:?} has no thread of its own", self.kind),
+        }
+    }
+
+    /// Has `host` answer about the changed file and the threads on its
+    /// lines, and the conversation with them where the host lists both
+    /// together.
+    fn publish_threads(&self, host: &Host) {
+        let kind = self.kind;
+        let each = || {
+            self.threads.iter().flat_map(|thread| {
+                thread
+                    .comments
+                    .iter()
+                    .map(move |(id, ..)| self.line_comment(thread, *id))
+            })
+        };
+        let general: Vec<String> = (0..self.comments.len()).map(|i| self.comment(i)).collect();
+        let unified =
+            format!("diff --git a/{FILE} b/{FILE}\n--- a/{FILE}\n+++ b/{FILE}\n{PATCH}\n");
+        let patch = serde_json::Value::String(PATCH.to_owned());
+        match kind {
+            ProviderKind::GitHub => {
+                host.set(
+                    "/pulls/1/files",
+                    format!(
+                        r#"[{{"filename":"{FILE}","status":"modified","additions":1,"deletions":1,"patch":{patch}}}]"#
+                    ),
+                );
+                let comments: Vec<String> = each().collect();
+                host.set("/pulls/1/comments", list(kind, &comments));
+            }
+            ProviderKind::GitLab => {
+                host.set(
+                    "/merge_requests/1/diffs",
+                    format!(
+                        r#"[{{"old_path":"{FILE}","new_path":"{FILE}","new_file":false,"renamed_file":false,"deleted_file":false,"diff":{patch}}}]"#
+                    ),
+                );
+                // The conversation's comments are discussions of one
+                // note, with no place on the diff.
+                let mut discussions: Vec<String> = general
+                    .iter()
+                    .enumerate()
+                    .map(|(i, note)| {
+                        format!(r#"{{"id":"general{i}","individual_note":true,"notes":[{note}]}}"#)
+                    })
+                    .collect();
+                discussions.extend(self.threads.iter().map(|thread| self.thread(thread)));
+                host.set("/merge_requests/1/discussions", list(kind, &discussions));
+                // And the notes list has the diff's notes too, newest
+                // first.
+                let mut notes: Vec<String> = each().collect();
+                notes.reverse();
+                notes.extend(general.iter().rev().cloned());
+                host.set("/merge_requests/1/notes", list(kind, &notes));
+            }
+            ProviderKind::Bitbucket => {
+                host.set(
+                    "/pullrequests/1/diffstat",
+                    format!(
+                        r#"{{"values":[{{"status":"modified","lines_added":1,"lines_removed":1,"old":{{"path":"{FILE}"}},"new":{{"path":"{FILE}"}}}}]}}"#
+                    ),
+                );
+                host.set("/pullrequests/1/diff", unified);
+                // One list holds the conversation and the line comments.
+                let mut comments = general;
+                comments.extend(each());
+                host.set("/pullrequests/1/comments", list(kind, &comments));
+            }
+            ProviderKind::Gitea => {
+                host.set(
+                    "/pulls/1/files",
+                    format!(
+                        r#"[{{"filename":"{FILE}","status":"changed","additions":1,"deletions":1}}]"#
+                    ),
+                );
+                host.set("/pulls/1.diff", unified);
+                // Each thread is the comments of one review on one line.
+                for thread in &self.threads {
+                    let comments: Vec<String> = thread
+                        .comments
+                        .iter()
+                        .map(|(id, ..)| self.line_comment(thread, *id))
+                        .collect();
+                    host.set(
+                        key(format!(
+                            "/pulls/1/reviews/{}/comments",
+                            review_of(thread.id)
+                        )),
+                        list(kind, &comments),
+                    );
+                }
+            }
+            ProviderKind::AzureDevOps => {
+                host.set(
+                    "/pullRequests/1/iterations",
+                    r#"{"value":[{"id":1,"sourceRefCommit":{"commitId":"abc1"}}],"count":1}"#
+                        .to_owned(),
+                );
+                host.set(
+                    "/pullRequests/1/iterations/1/changes",
+                    format!(
+                        r#"{{"changeEntries":[{{"changeTrackingId":1,"changeId":1,"item":{{"objectId":"e21e56d1","path":"/{FILE}"}},"changeType":"edit"}}]}}"#
+                    ),
+                );
+                // One list holds the conversation's threads and the
+                // diff's.
+                let mut threads = general;
+                threads.extend(self.threads.iter().map(|thread| self.thread(thread)));
+                host.set("/pullRequests/1/threads", list(kind, &threads));
+            }
+        }
+    }
+
+    /// The reviews of Gitea's that hold the threads' comments, one a
+    /// thread, as its reviews list has them.
+    fn comment_reviews(&self) -> Vec<String> {
+        self.threads
+            .iter()
+            .map(|thread| {
+                let (_, who, _) = &thread.comments[0];
+                let (username, display) = self.person(who);
+                format!(
+                    r#"{{"id":{},"user":{{"id":{},"login":"{username}","full_name":"{display}"}},"body":"","state":"COMMENT","official":false,"dismissed":false,"comments_count":{},"commit_id":"abc1","submitted_at":"{}"}}"#,
+                    review_of(thread.id),
+                    user_id(who),
+                    thread.comments.len(),
+                    Self::written_at(thread.id)
+                )
+            })
+            .collect()
     }
 
     /// Who `who` is to this host: their name in the API and their name
@@ -703,6 +1177,19 @@ impl World {
                     "users?username=ada",
                     r#"[{"id":1,"username":"ada","name":"Ada"}]"#.to_owned(),
                 );
+                // Grace's fork, which the merge request names by its id,
+                // while there is one.
+                host.set(
+                    "/api/v4/projects/2",
+                    r#"{"id":2,"path":"engine","path_with_namespace":"grace/engine","namespace":{"id":5,"full_path":"grace"},"http_url_to_repo":"https://gitlab.com/grace/engine.git","ssh_url_to_repo":"git@gitlab.com:grace/engine.git","web_url":"https://gitlab.com/grace/engine"}"#
+                        .to_owned(),
+                );
+                host.set_missing("/api/v4/projects/2", self.fork.is_none() || self.fork_gone);
+                // Whose token it is: GitLab's 401s are told apart by it.
+                host.set(
+                    "/api/v4/user",
+                    r#"{"id":1,"username":"ada","name":"Ada","avatar_url":null}"#.to_owned(),
+                );
                 host.set("/merge_requests?state=opened", list(kind, &open));
                 host.set("/merge_requests?", list(kind, &any));
                 host.set("/merge_requests/1", self.pull());
@@ -774,21 +1261,22 @@ impl World {
                 host.set("/issues/1/comments", comments(&all));
                 let message =
                     serde_json::Value::String(self.review_message.clone().unwrap_or_default());
-                host.set(
-                    "/pulls/1/reviews",
-                    if self.approved || self.changes_requested {
+                // Her verdict, then the reviews the line comments are in.
+                let mut reviews: Vec<String> = (self.approved || self.changes_requested)
+                    .then(|| {
                         format!(
-                            r#"[{{"id":5,"user":{{"id":1,"login":"ada","full_name":"Ada"}},"body":{message},"state":"{}","official":true,"dismissed":false,"comments_count":0,"submitted_at":"2026-11-12T15:00:00Z"}}]"#,
+                            r#"{{"id":5,"user":{{"id":1,"login":"ada","full_name":"Ada"}},"body":{message},"state":"{}","official":true,"dismissed":false,"comments_count":0,"submitted_at":"2026-11-12T15:00:00Z"}}"#,
                             if self.approved {
                                 "APPROVED"
                             } else {
                                 "REQUEST_CHANGES"
                             }
                         )
-                    } else {
-                        "[]".to_owned()
-                    },
-                );
+                    })
+                    .into_iter()
+                    .collect();
+                reviews.extend(self.comment_reviews());
+                host.set("/pulls/1/reviews", list(kind, &reviews));
                 host.set(
                     "/commits/abc1/status",
                     format!(
@@ -849,6 +1337,8 @@ impl World {
                 );
             }
         }
+        // After the conversation, which some hosts list them with.
+        self.publish_threads(host);
     }
 
     /// What GitHub's GraphQL API answers `request` with, changed by it
@@ -879,6 +1369,52 @@ impl World {
         }
         if query.contains("mergeStateStatus") {
             return self.readiness();
+        }
+        // A review thread is resolved, or reopened, by its node id.
+        // (`unresolveReviewThread` has the other's name in it.)
+        for (mutation, resolved) in [
+            ("unresolveReviewThread", false),
+            ("resolveReviewThread", true),
+        ] {
+            if query.contains(mutation) {
+                self.mutations.push(mutation);
+                let node = sent["variables"]["id"].as_str().unwrap_or_default();
+                let found = node
+                    .strip_prefix("PRRT_")
+                    .and_then(|id| id.parse().ok())
+                    .and_then(|id| self.thread_mut(id));
+                let Some(thread) = found else {
+                    return format!(
+                        r#"{{"data":{{"{mutation}":null}},"errors":[{{"type":"NOT_FOUND","message":"Could not resolve to a node with the global id of '{node}'."}}]}}"#
+                    );
+                };
+                thread.resolved = resolved;
+                return format!(r#"{{"data":{{"{mutation}":{{"thread":{{"id":"{node}"}}}}}}}}"#);
+            }
+        }
+        // The review threads, a page of [`THREADS_A_PAGE`] at a time,
+        // each with whether it is resolved and its first comment.
+        if query.contains("reviewThreads(") {
+            let from = sent["variables"]["after"]
+                .as_str()
+                .and_then(|cursor| cursor.parse::<usize>().ok())
+                .unwrap_or(0);
+            let end = (from + THREADS_A_PAGE).min(self.threads.len());
+            let nodes: Vec<String> = self.threads[from.min(end)..end]
+                .iter()
+                .map(|thread| {
+                    format!(
+                        r#"{{"id":"PRRT_{id}","isResolved":{},"comments":{{"nodes":[{{"databaseId":{id}}}]}}}}"#,
+                        thread.resolved,
+                        id = thread.id
+                    )
+                })
+                .collect();
+            return format!(
+                r#"{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"pageInfo":{{"hasNextPage":{},"endCursor":"{end}"}},"nodes":[{}]}}}}}}}}}}"#,
+                end < self.threads.len(),
+                nodes.join(",")
+            );
         }
         if query.contains("pullRequest(number: $number) { id }") {
             return r#"{"data":{"repository":{"pullRequest":{"id":"PR_1"}}}}"#.to_owned();
@@ -925,9 +1461,249 @@ impl World {
             (false, "null".to_owned())
         };
         let state = self.state.to_uppercase();
+        let threads: Vec<String> = self
+            .threads
+            .iter()
+            .map(|thread| format!(r#"{{"isResolved":{}}}"#, thread.resolved))
+            .collect();
+        let threads = threads.join(",");
         format!(
-            r#"{{"data":{{"repository":{{"viewerPermission":"ADMIN","pullRequest":{{"state":"{state}","isDraft":false,"viewerCanMergeAsAdmin":false,"isCrossRepository":{cross},"maintainerCanModify":{can_modify},"headRepository":{head},"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"isMergeQueueEnabled":{enabled},"isInMergeQueue":{queued},"mergeQueueEntry":{entry},"baseRefName":"main","baseRef":{{"refUpdateRule":null}},"reviewRequests":{{"nodes":[]}},"latestOpinionatedReviews":{{"nodes":[]}},"reviewThreads":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"statusCheckRollup":null}}}}]}}}}}}}}}}"#
+            r#"{{"data":{{"repository":{{"viewerPermission":"ADMIN","pullRequest":{{"state":"{state}","isDraft":false,"viewerCanMergeAsAdmin":false,"isCrossRepository":{cross},"maintainerCanModify":{can_modify},"headRepository":{head},"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"isMergeQueueEnabled":{enabled},"isInMergeQueue":{queued},"mergeQueueEntry":{entry},"baseRefName":"main","baseRef":{{"refUpdateRule":null}},"reviewRequests":{{"nodes":[]}},"latestOpinionatedReviews":{{"nodes":[]}},"reviewThreads":{{"nodes":[{threads}]}},"commits":{{"nodes":[{{"commit":{{"statusCheckRollup":null}}}}]}}}}}}}}}}"#
         )
+    }
+
+    /// What `request` asks about the threads on the diff's lines, when
+    /// it is about them: each host in its own words.
+    fn thread_write(
+        &self,
+        request: &Request,
+        path: &str,
+        sent: &serde_json::Value,
+    ) -> Option<Write> {
+        use bonsai_providers::Method;
+        let post = request.method == Method::Post;
+        let text = |pointer: &str| {
+            sent.pointer(pointer)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let line = |pointer: &str| {
+            sent.pointer(pointer)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+        };
+        // The id between `before` and `after` in the path.
+        let between = |before: &str, after: &str| -> Option<&str> {
+            let rest = path.split_once(before)?.1;
+            let id = rest.strip_suffix(after)?;
+            (!id.is_empty() && !id.contains('/')).then_some(id)
+        };
+        let number = |before: &str, after: &str| -> Option<u64> {
+            between(before, after).and_then(|id| id.parse().ok())
+        };
+        let unprocessable =
+            |why: &str| Write::Refused(422, format!(r#"{{"message":"{why}","status":"422"}}"#));
+        match self.kind {
+            ProviderKind::GitHub => {
+                if post && path.ends_with("/pulls/1/comments") {
+                    // A comment is on the commit it was written at.
+                    if text("/commit_id") != "abc1" {
+                        return Some(unprocessable("commit_id is not part of the pull request"));
+                    }
+                    let (new_line, old_line) = match text("/side").as_str() {
+                        "LEFT" => (None, line("/line")),
+                        _ => (line("/line"), None),
+                    };
+                    Some(Write::LineComment {
+                        path: text("/path"),
+                        new_line,
+                        old_line,
+                        body: text("/body"),
+                    })
+                } else if post && let Some(to) = number("/pulls/1/comments/", "/replies") {
+                    // Only a thread's first comment takes replies.
+                    Some(if self.threads.iter().any(|thread| thread.id == to) {
+                        Write::Reply {
+                            to,
+                            body: text("/body"),
+                        }
+                    } else if self.thread_of(to).is_some() {
+                        unprocessable("Replies to replies are not supported")
+                    } else {
+                        Write::Refused(404, r#"{"message":"Not Found","status":"404"}"#.to_owned())
+                    })
+                } else {
+                    None
+                }
+            }
+            ProviderKind::GitLab => {
+                let put = request.method == Method::Put;
+                if post && path.ends_with("/merge_requests/1/discussions") {
+                    // A note on the diff says which versions it is of.
+                    let placed = text("/position/position_type") == "text"
+                        && text("/position/base_sha") == "base0"
+                        && text("/position/start_sha") == "base0"
+                        && text("/position/head_sha") == "abc1"
+                        && (line("/position/new_line").is_some()
+                            || line("/position/old_line").is_some());
+                    Some(if placed {
+                        Write::LineComment {
+                            path: text("/position/new_path"),
+                            new_line: line("/position/new_line"),
+                            old_line: line("/position/old_line"),
+                            body: text("/body"),
+                        }
+                    } else {
+                        Write::Refused(
+                            400,
+                            r#"{"message":"400 Bad request - Note {:line_code=>[\"can't be blank\", \"must be a valid line code\"]}"}"#
+                                .to_owned(),
+                        )
+                    })
+                } else if let Some(name) =
+                    between("/merge_requests/1/discussions/", "/notes").filter(|_| post)
+                {
+                    Some(
+                        match self.threads.iter().find(|t| discussion(t.id) == name) {
+                            Some(thread) => Write::Reply {
+                                to: thread.id,
+                                body: text("/body"),
+                            },
+                            None => Write::Refused(
+                                404,
+                                r#"{"message":"404 Discussion Not Found"}"#.to_owned(),
+                            ),
+                        },
+                    )
+                } else if let Some(name) =
+                    between("/merge_requests/1/discussions/", "").filter(|_| put)
+                {
+                    let resolved = request.url.contains("resolved=true");
+                    Some(
+                        match self.threads.iter().find(|t| discussion(t.id) == name) {
+                            Some(thread) => Write::Resolve {
+                                thread: thread.id,
+                                resolved,
+                            },
+                            None => Write::Refused(
+                                404,
+                                r#"{"message":"404 Discussion Not Found"}"#.to_owned(),
+                            ),
+                        },
+                    )
+                } else {
+                    None
+                }
+            }
+            ProviderKind::Bitbucket => {
+                let error = |status: u16, why: &str| {
+                    Write::Refused(
+                        status,
+                        format!(r#"{{"type":"error","error":{{"message":"{why}"}}}}"#),
+                    )
+                };
+                if post && path.ends_with("/pullrequests/1/comments") {
+                    if sent.get("inline").is_some_and(|inline| !inline.is_null()) {
+                        Some(Write::LineComment {
+                            path: text("/inline/path"),
+                            new_line: line("/inline/to"),
+                            old_line: line("/inline/from"),
+                            body: text("/content/raw"),
+                        })
+                    } else {
+                        // A reply names the comment it answers; one that
+                        // names none is the conversation's.
+                        let to = sent.pointer("/parent/id")?.as_u64()?;
+                        Some(if self.thread_of(to).is_some() {
+                            Write::Reply {
+                                to,
+                                body: text("/content/raw"),
+                            }
+                        } else {
+                            error(404, "No such comment.")
+                        })
+                    }
+                } else if let Some(id) = number("/pullrequests/1/comments/", "/resolve") {
+                    let resolved = post;
+                    let thread = self.threads.iter().find(|thread| thread.id == id);
+                    Some(match thread {
+                        // Only a thread's first comment is resolved.
+                        None if self.thread_of(id).is_some() => {
+                            error(403, "Only a top-level comment can be resolved.")
+                        }
+                        None => error(404, "No such comment."),
+                        Some(thread) if resolved && thread.resolved => {
+                            error(409, "This comment is already resolved.")
+                        }
+                        Some(thread) if !resolved && !thread.resolved => {
+                            error(404, "This comment isn't resolved.")
+                        }
+                        Some(_) => Write::Resolve {
+                            thread: id,
+                            resolved,
+                        },
+                    })
+                } else {
+                    None
+                }
+            }
+            ProviderKind::Gitea => {
+                // A line comment is a review with one comment in it.
+                // Gitea's API takes no reply to one, and resolves none.
+                let commented = post
+                    && path.ends_with("/pulls/1/reviews")
+                    && text("/event") == "COMMENT"
+                    && sent.pointer("/comments/0").is_some();
+                commented.then(|| {
+                    if text("/commit_id") == "abc1" {
+                        Write::LineComment {
+                            path: text("/comments/0/path"),
+                            new_line: line("/comments/0/new_position"),
+                            old_line: line("/comments/0/old_position"),
+                            body: text("/comments/0/body"),
+                        }
+                    } else {
+                        unprocessable("commit_id is not the pull request's head")
+                    }
+                })
+            }
+            ProviderKind::AzureDevOps => {
+                let patched = request.method == Method::Patch;
+                let context = sent
+                    .get("threadContext")
+                    .filter(|context| !context.is_null());
+                if post && path.ends_with("/pullRequests/1/threads") && context.is_some() {
+                    Some(Write::LineComment {
+                        path: text("/threadContext/filePath")
+                            .trim_start_matches('/')
+                            .to_owned(),
+                        new_line: line("/threadContext/rightFileEnd/line"),
+                        old_line: line("/threadContext/leftFileEnd/line"),
+                        body: text("/comments/0/content"),
+                    })
+                } else if post && let Some(to) = number("/pullRequests/1/threads/", "/comments") {
+                    Some(Write::Reply {
+                        to,
+                        body: text("/content"),
+                    })
+                } else if patched && let Some(thread) = number("/pullRequests/1/threads/", "") {
+                    // A status alone: the thread's other fields stay.
+                    let status = sent.get("status")?;
+                    let resolved = match status.as_str() {
+                        Some(status) => {
+                            matches!(status, "fixed" | "wontFix" | "closed" | "byDesign")
+                        }
+                        // By number: 1 is active, 2 fixed.
+                        None => status.as_u64().is_some_and(|status| status >= 2),
+                    };
+                    Some(Write::Resolve { thread, resolved })
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     /// What `request`, which isn't a GET, asks this host for.
@@ -992,6 +1768,9 @@ impl World {
         };
         if issue.is_some() {
             return issue;
+        }
+        if let Some(thread) = self.thread_write(request, path, &sent) {
+            return Some(thread);
         }
         match self.kind {
             ProviderKind::GitHub => {
@@ -1211,6 +1990,64 @@ impl Fake {
                     world.mutations.push("leave");
                     world.queue = Queue::Empty;
                     Some(world.pull())
+                }
+                Write::Refused(code, why) => {
+                    status = code;
+                    Some(why)
+                }
+                Write::LineComment {
+                    path,
+                    new_line,
+                    old_line,
+                    body,
+                } => {
+                    let id = world.start_thread_in(&path, "ada", new_line, old_line, &body);
+                    let thread = world.threads.last().expect("just added").clone();
+                    Some(match world.kind {
+                        ProviderKind::GitLab | ProviderKind::AzureDevOps => world.thread(&thread),
+                        // The review made for it; its comments are read
+                        // from there.
+                        ProviderKind::Gitea => format!(
+                            r#"{{"id":{},"user":{{"id":1,"login":"ada","full_name":"Ada"}},"body":"","state":"COMMENT","official":false,"dismissed":false,"comments_count":1,"commit_id":"abc1"}}"#,
+                            review_of(id)
+                        ),
+                        _ => {
+                            status = 201;
+                            world.line_comment(&thread, id)
+                        }
+                    })
+                }
+                Write::Reply { to, body } => {
+                    if let Some(thread) = world.thread_of(to).map(|thread| thread.id) {
+                        let id = world.reply(thread, "ada", &body);
+                        let thread = world.thread_of(id).expect("just added").clone();
+                        Some(world.line_comment(&thread, id))
+                    } else {
+                        status = 404;
+                        Some(r#"{"message":"Not Found"}"#.to_owned())
+                    }
+                }
+                Write::Resolve { thread, resolved } => {
+                    if let Some(found) = world.thread_mut(thread) {
+                        found.resolved = resolved;
+                        let found = found.clone();
+                        Some(match world.kind {
+                            ProviderKind::GitLab | ProviderKind::AzureDevOps => {
+                                world.thread(&found)
+                            }
+                            ProviderKind::Bitbucket if resolved => {
+                                r#"{"type":"comment_resolution","user":{"display_name":"Ada","nickname":"ada"},"created_on":"2026-11-13T12:00:00Z"}"#.to_owned()
+                            }
+                            // Reopened: 204, with nothing in it.
+                            _ => {
+                                status = 204;
+                                String::new()
+                            }
+                        })
+                    } else {
+                        status = 404;
+                        Some(r#"{"message":"Not Found"}"#.to_owned())
+                    }
                 }
                 Write::Comment(body) => {
                     world.comments.push(("ada", body));

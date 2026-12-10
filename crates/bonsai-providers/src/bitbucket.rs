@@ -371,6 +371,35 @@ fn error(response: &Response) -> Error {
 }
 
 impl<C: HttpClient> Bitbucket<C> {
+    /// Every comment on a pull request or issue, oldest first, from
+    /// `url` and the pages after it: up to [`COMMENT_PAGES`] of them, and
+    /// only while they stay on Bitbucket's API, since the token goes
+    /// along. One list holds the conversation's comments and the diff's,
+    /// so the first page alone can miss all of either. A page with
+    /// nothing on it, or one whose `next` is a page already read, is the
+    /// last: a host that sends the same page over isn't read again.
+    async fn every_comment(&self, token: &str, url: String) -> Result<Vec<CommentBody>> {
+        let mut comments = Vec::new();
+        let mut read = std::collections::HashSet::new();
+        let mut url = Some(url);
+        while let Some(this) = url.take() {
+            if read.len() == COMMENT_PAGES {
+                break;
+            }
+            let response = self.send(Request::get(this.clone()), Some(token)).await?;
+            read.insert(this);
+            let page: Values<CommentBody> = parse(&response.body)?;
+            if page.values.is_empty() {
+                break;
+            }
+            comments.extend(page.values);
+            url = page
+                .next
+                .filter(|next| is_api_url(next) && !read.contains(next));
+        }
+        Ok(comments)
+    }
+
     /// The members of the repository's workspace, from at most `pages`
     /// pages of 100.
     async fn members(
@@ -869,10 +898,9 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 repo_url(full_name)?,
                 item_path(kind)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let page: Values<CommentBody> = parse(&response.body)?;
-            Ok(page
-                .values
+            Ok(self
+                .every_comment(token, url)
+                .await?
                 .into_iter()
                 // Line comments show in Files.
                 .filter(|c| !c.deleted && c.inline.is_none())
@@ -1039,8 +1067,10 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
                 "{}/pullrequests/{number}/comments?pagelen=100&sort=created_on",
                 repo_url(full_name)?
             );
-            let response = self.send(Request::get(url), Some(token)).await?;
-            let page: Values<CommentBody> = parse(&response.body)?;
+            let page = Values {
+                values: self.every_comment(token, url).await?,
+                next: None,
+            };
             // A reply names its parent; its thread is the first comment's.
             let parents: std::collections::HashMap<u64, Option<u64>> = page
                 .values
@@ -1201,10 +1231,15 @@ impl<C: HttpClient> Provider for Bitbucket<C> {
             let response = self.send(Request::get(url), Some(token)).await?;
             let page: Values<DiffStat> = parse(&response.body)?;
             // The hunks come from the unified diff, which redirects to the
-            // spec's diff. Without it the list still shows.
+            // spec's diff. Without it the list still shows: Bitbucket
+            // answers 555 for a diff too large to make. A host that
+            // couldn't be reached fails the read, rather than every file
+            // showing as one with no changes to read.
             let diff_url = format!("{}/pullrequests/{number}/diff", repo_url(full_name)?);
             let mut hunks_by_path = match self.send(Request::get(diff_url), Some(token)).await {
                 Ok(diff) => split_diff(&String::from_utf8_lossy(&diff.body)),
+                Err(Error::Status { status: 555, .. }) => Vec::new(),
+                Err(error) if error.is_no_answer() => return Err(error),
                 Err(_) => Vec::new(),
             };
             Ok(page
@@ -2236,6 +2271,9 @@ fn page_url(first: String, cursor: Option<&String>) -> Result<String> {
         None => Ok(first),
     }
 }
+
+/// How many pages of 100 comments are read for one pull request or issue.
+const COMMENT_PAGES: usize = 10;
 
 /// How many pages of 50 of a pull request's activity are read.
 const ACTIVITY_PAGES: usize = 4;

@@ -1542,6 +1542,8 @@ mod hosted {
     mod open_screens;
     mod parity;
     mod polls;
+    mod refusals;
+    mod threads;
 
     /// Answers each request with the first body whose key the URL contains.
     struct Canned(Vec<(&'static str, String)>);
@@ -1704,6 +1706,8 @@ mod hosted {
                         line(32, "linus", "Agreed")
                     ),
                 ),
+                // Which threads are resolved: none.
+                (Method::Post, "/graphql", r#"{"data":{}}"#.into()),
                 (Method::Patch, "/pulls/comments/31", "{}".into()),
                 (Method::Delete, "/pulls/comments/31", String::new()),
             ],
@@ -6075,6 +6079,12 @@ mod hosted {
                     "/commits/abc7/check-runs",
                     r#"{"check_runs":[{"name":"core","status":"completed","conclusion":"success","html_url":null},{"name":"macos","status":"in_progress","conclusion":null,"html_url":null}]}"#.into(),
                 ),
+                // The commit's statuses, which are checks too: none.
+                (
+                    Method::Get,
+                    "/status?",
+                    r#"{"state":"success","statuses":[]}"#.into(),
+                ),
             ],
             sent: std::sync::Mutex::new(Vec::new()),
         });
@@ -6665,6 +6675,12 @@ mod hosted {
                     "/commits/abc7/check-runs",
                     r#"{"check_runs":[{"name":"core","status":"in_progress","conclusion":null,"html_url":null}]}"#.into(),
                 ),
+                // The commit's statuses, which are checks too: none.
+                (
+                    Method::Get,
+                    "/status?",
+                    r#"{"state":"success","statuses":[]}"#.into(),
+                ),
             ],
             sent: std::sync::Mutex::new(Vec::new()),
         });
@@ -6733,6 +6749,12 @@ mod hosted {
                     Method::Get,
                     route,
                     r#"{"check_runs":[{"name":"core","status":"completed","conclusion":"success","html_url":"https://github.com/ada/engine/runs/1"},{"name":"macos","status":"completed","conclusion":"failure","html_url":"https://github.com/ada/engine/actions/runs/77/job/5"}]}"#.into(),
+                ),
+                // The commit's statuses, which are checks too: none.
+                (
+                    Method::Get,
+                    "/status?",
+                    r#"{"state":"success","statuses":[]}"#.into(),
                 ),
                 (
                     Method::Post,

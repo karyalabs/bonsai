@@ -45,6 +45,10 @@ impl HttpClient for &Recorded {
                 (request.method, request.url.as_str()),
                 (method, url.as_str())
             );
+            // See [`unreachable`].
+            if response.status == 0 {
+                return Err("connection refused".to_owned());
+            }
             Ok(response)
         })
     }
@@ -55,6 +59,16 @@ pub fn json(status: u16, body: &str) -> Response {
         status,
         headers: vec![("Content-Type".into(), "application/json".into())],
         body: body.as_bytes().to_vec(),
+    }
+}
+
+/// No answer at all, as when the host can't be reached: the request
+/// fails at the transport level.
+pub fn unreachable() -> Response {
+    Response {
+        status: 0,
+        headers: Vec::new(),
+        body: Vec::new(),
     }
 }
 
