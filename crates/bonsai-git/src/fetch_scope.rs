@@ -284,7 +284,7 @@ impl Repository {
             .collect())
     }
 
-    fn remote_names(&self) -> Result<Vec<String>> {
+    pub(crate) fn remote_names(&self) -> Result<Vec<String>> {
         let git = self.git();
         let output = git.run(&git.command(["remote"]).cwd(self.root()))?;
         Ok(output.stdout_lossy().lines().map(str::to_owned).collect())

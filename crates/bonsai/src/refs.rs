@@ -3975,8 +3975,8 @@ impl RefsPanel {
                         view.model.update(cx, |model, cx| {
                             model.run_network(
                                 format!("Update {name}'s default branch"),
-                                move |repository, _, _| {
-                                    repository.update_remote_head(&name).map(drop)
+                                move |repository, _, cancel| {
+                                    repository.update_remote_head(&name, Some(cancel)).map(drop)
                                 },
                                 cx,
                             );
@@ -6670,13 +6670,22 @@ impl Render for RefsPanel {
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let moved = moved.clone();
-                                        this.run(
-                                            action.clone(),
-                                            move |repository| {
-                                                repository.follow_default_branch(&moved)
-                                            },
-                                            cx,
-                                        );
+                                        let action = action.clone();
+                                        // Undo would rename it back but keep
+                                        // the new upstream: record none.
+                                        this.model.update(cx, |model, cx| {
+                                            model.run_with(
+                                                action,
+                                                UndoHints {
+                                                    irreversible: true,
+                                                    ..UndoHints::default()
+                                                },
+                                                move |repository| {
+                                                    repository.follow_default_branch(&moved)
+                                                },
+                                                cx,
+                                            );
+                                        });
                                     })),
                             ),
                         ),
@@ -7310,6 +7319,7 @@ mod tests {
                 fetch_url: None,
                 push_url: None,
                 more_push_urls: 0,
+                renamed_default_from: None,
             })
             .to_vec();
         // `origin/team` is a remote only its branch names.

@@ -1706,6 +1706,7 @@ mod tests {
                     fetch_url: None,
                     push_url: None,
                     more_push_urls: 0,
+                    renamed_default_from: None,
                 })
                 .collect(),
             stashes: Vec::new(),

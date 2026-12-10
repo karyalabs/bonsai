@@ -249,6 +249,9 @@ pub struct Remote {
     /// How many push URLs past [`Remote::push_url`] it has; Git pushes
     /// to every one.
     pub more_push_urls: usize,
+    /// The default branch this remote had before Bonsai saw it renamed,
+    /// such as `master` (`remote.<name>.bonsaiRenamedFrom`).
+    pub renamed_default_from: Option<String>,
 }
 
 impl Remote {
@@ -416,7 +419,7 @@ impl Repository {
                             "config",
                             "-z",
                             "--get-regexp",
-                            r"^(remote\..*\.(url|pushurl)|remote\.pushdefault|branch\..*\.description|bonsai\.hide)$",
+                            r"^(remote\..*\.(url|pushurl|bonsairenamedfrom)|remote\.pushdefault|branch\..*\.description|bonsai\.hide)$",
                         ])
                         .cwd(root),
                     )
@@ -622,6 +625,13 @@ fn parse_remotes(bytes: &[u8]) -> Vec<Remote> {
         let Some((name, field)) = rest.rsplit_once('.') else {
             continue;
         };
+        if field == "bonsairenamedfrom" {
+            // Only for a remote that is there; never makes one up.
+            if let Some(remote) = remotes.iter_mut().find(|r| r.name == name) {
+                remote.renamed_default_from = Some(value.to_owned());
+            }
+            continue;
+        }
         let index = remotes
             .iter()
             .position(|r| r.name == name)
@@ -631,6 +641,7 @@ fn parse_remotes(bytes: &[u8]) -> Vec<Remote> {
                     fetch_url: None,
                     push_url: None,
                     more_push_urls: 0,
+                    renamed_default_from: None,
                 });
                 remotes.len() - 1
             });

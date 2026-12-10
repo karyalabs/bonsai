@@ -113,5 +113,55 @@ fn a_remote_added_by_hand_gets_its_default_branch_on_fetch() {
         git(&other, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
         "refs/remotes/origin/master"
     );
-    assert_eq!(repository.update_remote_head("origin").unwrap(), "master");
+    assert_eq!(
+        repository.update_remote_head("origin", None).unwrap(),
+        "master"
+    );
+}
+
+#[test]
+fn a_merged_and_deleted_branch_is_no_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, repository) = server_and_clone(dir.path());
+    let work = dir.path().join("work");
+    git(&work, &["switch", "-qc", "fix"]);
+    git(&work, &["push", "-qu", "origin", "fix"]);
+    git(&server, &["branch", "-D", "fix"]);
+    repository.fetch(None, true, None, None).unwrap();
+    let snapshot = repository.snapshot().unwrap();
+    assert!(
+        snapshot
+            .branches
+            .iter()
+            .any(|b| b.name == "fix" && b.upstream.as_ref().is_some_and(|u| u.gone))
+    );
+    assert_eq!(defaults_moved(&snapshot), Vec::new());
+}
+
+#[test]
+fn a_remote_without_a_default_is_asked_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, repository) = server_and_clone(dir.path());
+    let work = dir.path().join("work");
+    // The server's HEAD names a branch it doesn't have.
+    git(&server, &["symbolic-ref", "HEAD", "refs/heads/nowhere"]);
+    git(&work, &["remote", "set-head", "origin", "-d"]);
+    repository.fetch(None, true, None, None).unwrap();
+    assert_eq!(
+        git(&work, &["config", "remote.origin.bonsaiHeadAsked"]),
+        "(none)"
+    );
+    // Taken away on purpose after that: left alone.
+    git(&server, &["symbolic-ref", "HEAD", "refs/heads/master"]);
+    repository.fetch(None, true, None, None).unwrap();
+    let git_bin = Git::locate(None).unwrap();
+    assert!(
+        git_bin
+            .run(
+                &git_bin
+                    .command(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+                    .cwd(&work)
+            )
+            .is_err()
+    );
 }
