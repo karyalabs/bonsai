@@ -10,8 +10,8 @@ use std::{
 };
 
 use bonsai_git::{
-    BisectGoal, BisectVerdict, CherryPick, CommitInfo, Head, LineRange, LogFilter, LogReader,
-    LogScope, Oid, RebaseAction, ResetMode, Snapshot,
+    BisectGoal, BisectVerdict, CherryPick, CommitInfo, FunctionAt, FunctionLines, Head, LineRange,
+    LogFilter, LogReader, LogScope, Oid, RebaseAction, ResetMode, Snapshot,
 };
 use bonsai_graph::{Commit, Layout, Row};
 use bonsai_providers::CheckState;
@@ -167,7 +167,8 @@ pub struct Search {
 /// Reads the search field. `code:` finds commits that add or remove the
 /// rest of the text, `changed:` those whose changed lines match the rest
 /// as a regular expression, and `lines:path:10-20` (or `lines:path:10-20@revision`)
-/// follows those lines. Otherwise these narrow the search and combine:
+/// follows those lines, `function:path:42` the function around line 42 and
+/// `function:path:name` the function called `name`. Otherwise these narrow the search and combine:
 /// `author:`, `committer:`, `path:`, `object:` (a file version's ID, as
 /// Find Commits with This Version fills in), `since:` (or `after:`) and
 /// `until:` (or `before:`),
@@ -191,6 +192,10 @@ pub fn parse_search(text: &str) -> Search {
     }
     if let Some(lines) = text.strip_prefix("lines:") {
         search.filter.lines = parse_lines(lines.trim());
+        return search;
+    }
+    if let Some(function) = text.strip_prefix("function:") {
+        search.filter.function = parse_function(function.trim());
         return search;
     }
     if text.len() >= 7 && text.len() <= 40 && text.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -406,6 +411,52 @@ fn parse_lines(text: &str) -> Option<LineRange> {
         end,
         revision,
     })
+}
+
+/// `path:42`, the function around line 42, or `path:name`, the first
+/// function whose first line has `name`; either with `@revision`.
+fn parse_function(text: &str) -> Option<FunctionLines> {
+    // `@` after the name, not starting it (`a.java:@Override`).
+    let (text, revision) = match text.rsplit_once('@') {
+        Some((text, revision))
+            if !revision.is_empty()
+                && !text.ends_with(':')
+                && !revision.starts_with('-')
+                && !revision.contains([':', ' ']) =>
+        {
+            (text, Some(revision.to_owned()))
+        }
+        _ => (text, None),
+    };
+    let at = match text.rsplit_once(':') {
+        Some((path, line)) if !path.is_empty() && line.parse::<u32>().is_ok_and(|n| n > 0) => {
+            return Some(FunctionLines {
+                path: PathBuf::from(path),
+                at: FunctionAt::Line(line.parse().ok()?),
+                revision,
+            });
+        }
+        // A name may hold `::`, so the path ends at the first colon.
+        _ => text.split_once(':')?,
+    };
+    let (path, name) = (at.0.trim(), at.1.trim());
+    (!path.is_empty() && !name.is_empty()).then(|| FunctionLines {
+        path: PathBuf::from(path),
+        at: FunctionAt::Name(name.to_owned()),
+        revision,
+    })
+}
+
+/// The `function:` search that follows the function around `range`'s
+/// first line, for [`parse_search`].
+#[must_use]
+pub fn function_search(range: &LineRange) -> String {
+    let mut text = format!("function:{}:{}", range.path.to_string_lossy(), range.start);
+    if let Some(revision) = &range.revision {
+        text.push('@');
+        text.push_str(revision);
+    }
+    text
 }
 
 /// The `lines:` search that follows `range`, for [`parse_search`].
@@ -1457,7 +1508,9 @@ impl HistoryView {
                 }),
         );
         let decorated_only = self.decorated_only;
-        let follows_path = self.search.filter.path.is_some() || self.search.filter.lines.is_some();
+        let follows_path = self.search.filter.path.is_some()
+            || self.search.filter.lines.is_some()
+            || self.search.filter.function.is_some();
         items.push(
             MenuItem::new("history.decorated-only", "Only Branch Tips and Tags")
                 .description(if follows_path {
@@ -3866,7 +3919,7 @@ mod tests {
         };
         assert_eq!(
             parse_search(&lines_search(&range)).filter.lines,
-            Some(range)
+            Some(range.clone())
         );
         assert_eq!(
             parse_search("lines:src/a.rs:7")
@@ -3876,6 +3929,42 @@ mod tests {
             Some((7, 7, None))
         );
         assert_eq!(parse_search("lines:src/a.rs").filter.lines, None);
+        assert_eq!(
+            parse_search(&function_search(&range)).filter.function,
+            Some(FunctionLines {
+                path: "src/a b.rs".into(),
+                at: FunctionAt::Line(10),
+                revision: Some("8e07f0d".into()),
+            })
+        );
+        assert_eq!(
+            parse_search("function:src/a.rs:Ledger::post")
+                .filter
+                .function,
+            Some(FunctionLines {
+                path: "src/a.rs".into(),
+                at: FunctionAt::Name("Ledger::post".into()),
+                revision: None,
+            })
+        );
+        assert_eq!(parse_search("function:src/a.rs").filter.function, None);
+        assert_eq!(
+            parse_search("function:A.java:@Override@origin/main")
+                .filter
+                .function,
+            Some(FunctionLines {
+                path: "A.java".into(),
+                at: FunctionAt::Name("@Override".into()),
+                revision: Some("origin/main".into()),
+            })
+        );
+        assert_eq!(
+            parse_search("function:A.java:@Override")
+                .filter
+                .function
+                .map(|f| (f.at, f.revision)),
+            Some((FunctionAt::Name("@Override".into()), None))
+        );
         assert_eq!(parse_search("lines:src/a.rs:9-3").filter.lines, None);
         let combined =
             parse_search(r#"author:"Grace Hopper" since:2w fix crash before:2026-01-31"#);

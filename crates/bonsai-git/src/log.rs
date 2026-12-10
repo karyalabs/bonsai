@@ -40,6 +40,9 @@ pub struct LogFilter {
     /// Commits that changed these lines of a file, following them back
     /// through edits and moves (`git log -L`).
     pub lines: Option<LineRange>,
+    /// Commits that changed a function of a file, the way `git log
+    /// -L:<funcname>:<file>` follows it.
+    pub function: Option<FunctionLines>,
     /// Follow only each merge's first parent: the branch's own line, with
     /// each merged branch as its one merge commit.
     pub first_parent: bool,
@@ -69,6 +72,7 @@ fn outlines(filter: &LogFilter) -> bool {
     filter.decorated_only
         && filter.path.is_none()
         && filter.lines.is_none()
+        && filter.function.is_none()
         && filter.object.is_none()
 }
 
@@ -82,6 +86,96 @@ pub struct LineRange {
     pub revision: Option<String>,
 }
 
+/// A function of `path`, as `revision` (or HEAD) has it, where Git's
+/// rules for the file's language (its `diff` attribute) say functions
+/// start and end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionLines {
+    pub path: std::path::PathBuf,
+    pub at: FunctionAt,
+    pub revision: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FunctionAt {
+    /// The function around this line, from 1.
+    Line(u32),
+    /// The first function whose first line has this text, such as its name.
+    Name(String),
+}
+
+/// `text` as a basic regular expression matching it literally.
+fn literal_bre(text: &str) -> String {
+    let mut pattern = String::new();
+    for ch in text.chars() {
+        if matches!(ch, '.' | '[' | ']' | '*' | '^' | '$' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern
+}
+
+/// `text` as a `-L:<funcname>:` expression matching it literally. A `:`
+/// would end the expression, so any character stands for it.
+fn literal_funcname(text: &str) -> String {
+    literal_bre(text).replace(':', ".")
+}
+
+/// One numbered line of `git grep -h -n -W` output: its number, its mark
+/// (`:` a match, `=` a function's first line, `-` context), and whether
+/// it follows the line before it with none skipped.
+fn grep_records(output: &str) -> Vec<(u32, u8, bool)> {
+    let mut records: Vec<(u32, u8, bool)> = Vec::new();
+    let mut after_break = true;
+    for record in output.lines() {
+        let digits = record.bytes().take_while(u8::is_ascii_digit).count();
+        let Ok(number) = record[..digits].parse::<u32>() else {
+            after_break = true;
+            continue;
+        };
+        let follows = !after_break && records.last().is_some_and(|(n, _, _)| *n + 1 == number);
+        let mark = record.as_bytes().get(digits).copied().unwrap_or(b'-');
+        records.push((number, mark, follows));
+        after_break = false;
+    }
+    records
+}
+
+/// From `git grep -h -n -W` output for lines exactly like `line`, the
+/// function holding it, as `git log -L:<funcname>:` draws it: from its
+/// first line to the line before the next function's. `is_header` says
+/// `line` is itself a function's first line, which Git prints as a match
+/// rather than with `=`.
+fn block_around(output: &str, line: u32, is_header: bool) -> Option<(u32, u32)> {
+    let records = grep_records(output);
+    let at = records.iter().position(|(n, _, _)| *n == line)?;
+    let start = if is_header {
+        line
+    } else {
+        // Back to the nearest first line Git marked, or the start of
+        // what it printed, the top of the file.
+        let mut index = at;
+        loop {
+            let (number, mark, follows) = records[index];
+            if mark == b'=' || !follows {
+                break number;
+            }
+            index -= 1;
+        }
+    };
+    let mut end = line;
+    for &(number, mark, follows) in &records[at + 1..] {
+        // Lines exactly like `line` are other functions' first lines too
+        // when it is one.
+        if !follows || mark == b'=' || (is_header && mark == b':') {
+            break;
+        }
+        end = number;
+    }
+    Some((start, end))
+}
+
 impl LogFilter {
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -93,6 +187,7 @@ impl LogFilter {
             && self.code.is_none()
             && self.changed.is_none()
             && self.lines.is_none()
+            && self.function.is_none()
             && !self.first_parent
             && self.since.is_none()
             && self.until.is_none()
@@ -433,6 +528,41 @@ impl Repository {
         if let Some(until) = &filter.until {
             args.push(format!("--until={until}"));
         }
+        let revisions = [
+            filter.function.as_ref().and_then(|f| f.revision.as_deref()),
+            filter.lines.as_ref().and_then(|l| l.revision.as_deref()),
+        ];
+        if let Some(revision) = revisions.into_iter().flatten().find(|r| r.starts_with('-')) {
+            return Err(crate::Error::Refused(format!(
+                "{revision} isn't a revision."
+            )));
+        }
+        if let Some(function) = &filter.function {
+            if unborn && function.revision.is_none() {
+                return Ok(None);
+            }
+            let revision = function
+                .revision
+                .clone()
+                .unwrap_or_else(|| "HEAD".to_owned());
+            let range = match &function.at {
+                FunctionAt::Line(line) => {
+                    let (start, end) = self.function_around(&function.path, &revision, *line)?;
+                    format!("-L{start},{end}:{}", function.path.to_string_lossy())
+                }
+                FunctionAt::Name(name) => {
+                    let range = format!(
+                        "-L:{}:{}",
+                        literal_funcname(name),
+                        function.path.to_string_lossy()
+                    );
+                    self.check_funcname(&range, &revision, name, &function.path)?;
+                    range
+                }
+            };
+            args.extend(["-s".to_owned(), range, revision, "--".to_owned()]);
+            return Ok(Some(args.into_iter().map(Into::into).collect()));
+        }
         // Git follows lines from one revision only, so a line range sets
         // where the history starts, and needs no paths.
         if let Some(lines) = &filter.lines {
@@ -626,6 +756,152 @@ impl Repository {
     }
 }
 
+impl Repository {
+    /// The lines of the function around `line` of `path` at `revision`,
+    /// by Git's own rules for where the file's functions start and end
+    /// (`git grep --function-context`).
+    fn function_around(
+        &self,
+        path: &std::path::Path,
+        revision: &str,
+        line: u32,
+    ) -> Result<(u32, u32)> {
+        let git = self.git();
+        let spec = format!("{revision}:{}", path.to_string_lossy());
+        let refused = || {
+            crate::Error::Refused(format!(
+                "Line {line} of {} isn't in a function Git can find.",
+                path.display()
+            ))
+        };
+        self.check_file_at(revision, path)?;
+        let blob = git.run(
+            &git.command(["cat-file", "blob", spec.as_str()])
+                .cwd(self.root()),
+        )?;
+        let text = String::from_utf8_lossy(&blob.stdout);
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        // A final newline ends the last line rather than starting another.
+        if text.ends_with('\n') {
+            lines.pop();
+        }
+        if line == 0 {
+            return Err(refused());
+        }
+        // A blank line is the same in every function: look back to the
+        // nearest line with text, as it's most likely the function's end.
+        let index = usize::try_from(line.saturating_sub(1)).unwrap_or(usize::MAX);
+        let (index, raw) = lines
+            .get(..=index.min(lines.len().saturating_sub(1)))
+            .filter(|_| index < lines.len())
+            .and_then(|before| {
+                before
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, raw)| !raw.trim().is_empty())
+            })
+            .ok_or_else(refused)?;
+        let line = u32::try_from(index + 1).map_err(|_| refused())?;
+        let bare = raw.trim_end_matches('\r');
+        // Lines exactly like this one; Git matches before a line's `\r`.
+        let carriage = if bare.len() == raw.len() { "" } else { "." };
+        let exact = format!("^{}{carriage}$", literal_bre(bare));
+        let output = git.run_unchecked(
+            &git.command([
+                std::ffi::OsString::from("--literal-pathspecs"),
+                "grep".into(),
+                "-h".into(),
+                "-n".into(),
+                "-W".into(),
+                "--basic-regexp".into(),
+                "--no-color".into(),
+                "--no-column".into(),
+                "-e".into(),
+                exact.clone().into(),
+                revision.into(),
+                "--".into(),
+                path.as_os_str().to_owned(),
+            ])
+            .cwd(self.root()),
+        )?;
+        // `-L:<funcname>:` only finds functions' first lines.
+        let is_header = git
+            .run_unchecked(
+                &git.command([
+                    std::ffi::OsString::from("log"),
+                    "-s".into(),
+                    "--max-count=0".into(),
+                    format!("-L:{}:{}", exact.replace(':', "."), path.to_string_lossy()).into(),
+                    revision.into(),
+                    "--".into(),
+                ])
+                .cwd(self.root()),
+            )?
+            .status
+            .success();
+        block_around(&output.stdout_lossy(), line, is_header).ok_or_else(refused)
+    }
+
+    /// Refuses, in words, a revision Git can't find or that lacks `path`.
+    fn check_file_at(&self, revision: &str, path: &std::path::Path) -> Result<()> {
+        let git = self.git();
+        let found = |spec: String| {
+            git.run_unchecked(
+                &git.command(["cat-file", "-e", spec.as_str()])
+                    .cwd(self.root()),
+            )
+            .is_ok_and(|output| output.status.success())
+        };
+        if !found(format!("{revision}^{{commit}}")) {
+            return Err(crate::Error::Refused(format!(
+                "Git can't find the commit {revision}."
+            )));
+        }
+        let kind = git
+            .run_unchecked(
+                &git.command([
+                    "cat-file".to_owned(),
+                    "-t".to_owned(),
+                    format!("{revision}:{}", path.to_string_lossy()),
+                ])
+                .cwd(self.root()),
+            )
+            .map_or_default(|output| output.stdout_lossy().trim().to_owned());
+        if kind != "blob" {
+            return Err(crate::Error::Refused(format!(
+                "{} isn't in {revision}.",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuses, in words, a function name Git finds no function for.
+    fn check_funcname(
+        &self,
+        range: &str,
+        revision: &str,
+        name: &str,
+        path: &std::path::Path,
+    ) -> Result<()> {
+        self.check_file_at(revision, path)?;
+        let git = self.git();
+        let output = git.run_unchecked(
+            &git.command(["log", "-s", "--max-count=0", range, revision, "--"])
+                .cwd(self.root()),
+        )?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(crate::Error::Refused(format!(
+                "Git finds no function named {name} in {}.",
+                path.display()
+            )))
+        }
+    }
+}
+
 /// Git's "invalid regex" for a `changed:` pattern, in words for people.
 fn bad_pattern(error: crate::Error, filter: &LogFilter) -> crate::Error {
     let crate::Error::Failed { record } = &error else {
@@ -643,6 +919,22 @@ fn bad_pattern(error: crate::Error, filter: &LogFilter) -> crate::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_function_block_around_a_line() {
+        // `/// b` and `fn b` follow `fn a`'s end without a break.
+        let output = "1-/// a\n2=fn a() {\n3:  x\n4-}\n5-/// b\n6=fn b() {\n7:  x\n--\n9=fn c() {\n10-  y\n11:}\n";
+        assert_eq!(block_around(output, 3, false), Some((2, 5)));
+        assert_eq!(block_around(output, 7, false), Some((6, 7)));
+        assert_eq!(block_around(output, 11, false), Some((9, 11)));
+        assert_eq!(block_around(output, 8, false), None);
+        // A matching first line, right after another function's end, and
+        // twins of it.
+        let twins = "1=fn a() {\n2-}\n3:fn dup() {\n4-  x\n5-}\n6:fn dup() {\n7-}\n";
+        assert_eq!(block_around(twins, 3, true), Some((3, 5)));
+        assert_eq!(block_around(twins, 6, true), Some((6, 7)));
+        assert_eq!(literal_funcname("Foo::new*"), "Foo..new\\*");
+    }
 
     #[test]
     fn parses_records_with_odd_summaries() {

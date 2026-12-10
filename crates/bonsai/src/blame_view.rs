@@ -225,6 +225,35 @@ impl BlameView {
         })
     }
 
+    /// Where the function around line `index` starts its history: the
+    /// line as this view shows it, in the revision shown, so newer edits to
+    /// the rest of the function count too. The work tree's numbering may
+    /// not be HEAD's, so there it starts from the commit that last changed
+    /// the line instead.
+    #[must_use]
+    pub fn function_line(&self, index: usize) -> Option<LineRange> {
+        let Some(rev) = &self.rev else {
+            let first = self.blame.lines.get(index)?;
+            let commit = &self.blame.commits[first.commit];
+            if commit.is_uncommitted() || commit.path.as_os_str().is_empty() {
+                return None;
+            }
+            return Some(LineRange {
+                path: commit.path.clone(),
+                start: first.original_line,
+                end: first.original_line,
+                revision: Some(commit.oid.as_str().chars().take(12).collect()),
+            });
+        };
+        let line = u32::try_from(index + 1).ok()?;
+        Some(LineRange {
+            path: self.path.clone(),
+            start: line,
+            end: line,
+            revision: Some(rev.as_str().chars().take(12).collect()),
+        })
+    }
+
     /// A link to the run starting at line `index` on the repository's
     /// site, in the file as the commit that last changed it has it.
     #[must_use]
@@ -900,6 +929,33 @@ impl BlameView {
                     }))
                     .child(
                         lucide(LucideIcon::ListTree)
+                            .size(px(12.))
+                            .text_color(c.muted_foreground),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "blame.function.{}.{line}",
+                        commit.oid.as_str()
+                    )))
+                    .flex_none()
+                    .p(px(2.))
+                    .rounded(px(4.))
+                    .hover(|style| style.bg(c.muted))
+                    .tooltip(|_, cx| {
+                        text_tooltip("Show the history of the function these lines are in".into(), cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(range) = this.function_line(line) {
+                            cx.emit(BlameEvent::SearchHistory(
+                                crate::history::function_search(&range),
+                            ));
+                        }
+                    }))
+                    .child(
+                        lucide(LucideIcon::Braces)
                             .size(px(12.))
                             .text_color(c.muted_foreground),
                     ),

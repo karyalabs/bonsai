@@ -115,7 +115,8 @@ pub use line_endings::{
     LineEndings, convert_line_endings, line_ending_only_change, line_endings_of_file,
 };
 pub use log::{
-    CommitDetails, CommitInfo, LineRange, LogFilter, LogReader, LogScope, SignatureStatus,
+    CommitDetails, CommitInfo, FunctionAt, FunctionLines, LineRange, LogFilter, LogReader,
+    LogScope, SignatureStatus,
 };
 pub use maintenance::{ObjectCheck, PathIndex, StorageStats, parse_count_objects, parse_fsck};
 pub use merge_preview::{MergePreview, REBASE_PREVIEW_SINCE, RebasePreview, RebaseStop};
