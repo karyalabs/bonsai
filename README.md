@@ -10,11 +10,22 @@
 Bonsai is a native macOS Git client built with Rust, [GPUI](https://www.gpui.rs/)
 and [gpuicn](https://github.com/karyalabs/gpuicn).
 
-The plan for the first release is in
-[docs/plans/milestone-1.md](docs/plans/milestone-1.md); domain terms are in
-[CONTEXT.md](CONTEXT.md) and decisions in [docs/adr](docs/adr).
+[Download Bonsai for macOS](https://karyalabs.dev/bonsai/) ·
+[Releases](https://github.com/karyalabs/bonsai/releases)
+
+Open a repository to browse the commit graph, inspect a diff and stage
+individual lines. To try a pre-release, open `Bonsai.dmg` and drag Bonsai
+to Applications.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://karyalabs.dev/shots/bonsai-dark.webp">
+  <img src="https://karyalabs.dev/shots/bonsai-light.webp" alt="Bonsai showing a Git repository on macOS" width="100%">
+</picture>
 
 ## Develop
+
+See the [original plan](docs/plans/milestone-1.md), [domain terms](CONTEXT.md)
+and [design decisions](docs/adr).
 
 Requirements: Rust (the toolchain in `rust-toolchain.toml` installs itself),
 Xcode with its Metal toolchain, and Git 2.31 or later.
