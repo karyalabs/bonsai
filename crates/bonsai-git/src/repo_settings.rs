@@ -411,7 +411,7 @@ impl Repository {
     }
 }
 
-fn list_hooks(dir: &Path) -> Vec<Hook> {
+pub(crate) fn list_hooks(dir: &Path) -> Vec<Hook> {
     let mut hooks: Vec<Hook> = HOOKS
         .iter()
         .filter_map(|name| {

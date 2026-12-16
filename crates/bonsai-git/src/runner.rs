@@ -155,6 +155,9 @@ pub struct Git {
     log: Option<Arc<dyn CommandLog>>,
     /// Whether `git grep --perl-regexp` works, once asked.
     perl_regex: Arc<std::sync::OnceLock<bool>>,
+    /// A `PATH` for Git and what it runs (hooks), shared by every copy of
+    /// this Git, so it can be set after repositories have opened.
+    path: Arc<std::sync::RwLock<Option<OsString>>>,
 }
 
 impl std::fmt::Debug for Git {
@@ -201,6 +204,7 @@ impl Git {
             env: Vec::new(),
             log: None,
             perl_regex: Arc::default(),
+            path: Arc::default(),
         })
     }
 
@@ -243,6 +247,21 @@ impl Git {
     pub fn with_askpass(mut self, program: impl Into<PathBuf>) -> Self {
         self.askpass = Some(program.into());
         self
+    }
+
+    /// Runs Git, and the hooks and helpers it starts, with `path` as
+    /// `PATH` (such as the person's shell's), or Bonsai's own with `None`.
+    /// Every copy of this Git sees the change.
+    pub fn use_path(&self, path: Option<OsString>) {
+        if let Ok(mut shared) = self.path.write() {
+            *shared = path;
+        }
+    }
+
+    /// The `PATH` set with [`Self::use_path`], if any.
+    #[must_use]
+    pub fn path(&self) -> Option<OsString> {
+        self.path.read().ok().and_then(|path| path.clone())
     }
 
     /// An environment variable as Git will see it: one set with
@@ -299,6 +318,7 @@ impl Git {
             stdout_limit: None,
             on_stderr: None,
             private: false,
+            grace: None,
         }
     }
 
@@ -330,11 +350,16 @@ impl Git {
         });
         // Set by the reader once the output passes its limit.
         let overflowed = Arc::new(AtomicBool::new(false));
+        let shared = command.grace.is_some();
         let stdout_reader = match command.stdout_limit {
-            Some(limit) => read_at_most(child.stdout.take(), limit, overflowed.clone()),
-            None => read_to_end(child.stdout.take(), None),
+            Some(limit) => PipeReader {
+                handle: read_at_most(child.stdout.take(), limit, overflowed.clone()),
+                shared: None,
+            },
+            None => PipeReader::start(child.stdout.take(), None, shared),
         };
-        let stderr_reader = read_to_end(child.stderr.take(), command.on_stderr.clone());
+        let stderr_reader =
+            PipeReader::start(child.stderr.take(), command.on_stderr.clone(), shared);
 
         let mut cancelled = false;
         let mut timed_out = false;
@@ -353,6 +378,16 @@ impl Git {
                     .is_some_and(CancelToken::is_cancelled)
             {
                 cancelled = true;
+                if let Some(grace) = command.grace {
+                    signal_group(child.id(), Signal::Term);
+                    // Git passes the signal on and dies at once; what it
+                    // ran is still cleaning up, so wait for the whole group.
+                    let asked = Instant::now();
+                    while asked.elapsed() < grace && group_alive(child.id()) {
+                        let _ = child.try_wait();
+                        thread::sleep(POLL_INTERVAL);
+                    }
+                }
                 kill_tree(&mut child);
                 let status = child.wait().map_err(Error::Spawn)?;
                 // A child Git was forking as the group was killed can miss
@@ -364,11 +399,28 @@ impl Git {
             thread::sleep(POLL_INTERVAL);
         };
 
-        if let Some(writer) = stdin_writer {
+        // Something a gently stopped command left running can hold stdin
+        // open without reading it; don't wait on the writer then.
+        if let Some(writer) = stdin_writer
+            && command.grace.is_none()
+        {
             let _ = writer.join();
         }
-        let stdout = stdout_reader.join().unwrap_or_default();
-        let stderr = stderr_reader.join().unwrap_or_default();
+        let (stdout, stderr) = if command.grace.is_some() {
+            // Something the command left in the background can hold the
+            // pipes open long after it's done, as a terminal would never
+            // notice; give it a moment, then take what came.
+            let exited = Instant::now();
+            let grace = command.grace.unwrap_or_default();
+            while !(stdout_reader.handle.is_finished() && stderr_reader.handle.is_finished())
+                && exited.elapsed() < grace
+            {
+                thread::sleep(POLL_INTERVAL);
+            }
+            (stdout_reader.so_far(), stderr_reader.so_far())
+        } else {
+            (stdout_reader.finish(), stderr_reader.finish())
+        };
 
         let record = CommandRecord {
             args: if command.private {
@@ -492,6 +544,9 @@ impl Git {
             process
                 .env("GIT_ASKPASS", askpass)
                 .env(ASKPASS_MODE_ENV, "1");
+        }
+        if let Some(path) = self.path() {
+            process.env("PATH", path);
         }
         for (key, value) in &self.env {
             process.env(key, value);
@@ -633,15 +688,143 @@ pub fn shell_process_group(process: &mut std::process::Command) {
 
 /// Kills the process group `id` leads, when there is one.
 pub fn kill_group(id: u32) {
+    signal_group(id, Signal::Kill);
+}
+
+#[derive(Clone, Copy)]
+enum Signal {
+    Term,
+    Kill,
+}
+
+/// Whether any process in the group led by `id` is still running.
+fn group_alive(id: u32) -> bool {
+    #[cfg(unix)]
+    {
+        i32::try_from(id)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .is_some_and(|group| rustix::process::test_kill_process_group(group).is_ok())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = id;
+        false
+    }
+}
+
+fn signal_group(id: u32, signal: Signal) {
     #[cfg(unix)]
     if let Some(group) = i32::try_from(id)
         .ok()
         .and_then(rustix::process::Pid::from_raw)
     {
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        let signal = match signal {
+            Signal::Term => rustix::process::Signal::TERM,
+            Signal::Kill => rustix::process::Signal::KILL,
+        };
+        let _ = rustix::process::kill_process_group(group, signal);
     }
     #[cfg(not(unix))]
-    let _ = id;
+    let _ = (id, signal);
+}
+
+/// A pipe read on its own thread.
+struct PipeReader {
+    handle: thread::JoinHandle<Vec<u8>>,
+    /// What's been read so far, when it can be taken before the end.
+    shared: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>>,
+}
+
+impl PipeReader {
+    /// Starts reading; `shared` keeps what's read where [`Self::so_far`]
+    /// can take it before the pipe closes.
+    fn start<R: Read + Send + 'static>(
+        pipe: Option<R>,
+        sink: Option<LineSink>,
+        shared: bool,
+    ) -> Self {
+        if !shared {
+            return Self {
+                handle: read_to_end(pipe, sink),
+                shared: None,
+            };
+        }
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+        let filled = buffer.clone();
+        let handle = thread::spawn(move || {
+            let Some(mut pipe) = pipe else {
+                return Vec::new();
+            };
+            let mut chunk = [0_u8; 4096];
+            let mut line = Vec::new();
+            loop {
+                let read = match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                if let Some(sink) = &sink {
+                    for byte in &chunk[..read] {
+                        if matches!(byte, b'\r' | b'\n') {
+                            if !line.is_empty() {
+                                (sink.0)(&String::from_utf8_lossy(&line));
+                                line.clear();
+                            }
+                        } else {
+                            line.push(*byte);
+                        }
+                    }
+                }
+                // Once taken, keep draining the pipe, so whatever holds it
+                // isn't cut off, but keep none of it.
+                if let Some(bytes) = filled
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                {
+                    bytes.extend_from_slice(&chunk[..read]);
+                }
+            }
+            if let Some(sink) = &sink
+                && !line.is_empty()
+            {
+                (sink.0)(&String::from_utf8_lossy(&line));
+            }
+            Vec::new()
+        });
+        Self {
+            handle,
+            shared: Some(buffer),
+        }
+    }
+
+    /// Waits for the pipe to close and returns all it carried.
+    fn finish(self) -> Vec<u8> {
+        let bytes = self.handle.join().unwrap_or_default();
+        match self.shared {
+            Some(buffer) => take(&buffer),
+            None => bytes,
+        }
+    }
+
+    /// What's been read so far, leaving the thread to whatever still holds
+    /// the pipe open.
+    fn so_far(self) -> Vec<u8> {
+        match self.shared {
+            Some(buffer) => take(&buffer),
+            None if self.handle.is_finished() => self.handle.join().unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+}
+
+/// Takes what a shared reader has kept, and has it keep no more.
+fn take(buffer: &std::sync::Mutex<Option<Vec<u8>>>) -> Vec<u8> {
+    buffer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .unwrap_or_default()
 }
 
 /// Reads a pipe to its end. With a sink, each line is also passed on as it
@@ -740,6 +923,9 @@ pub struct GitCommand {
     on_stderr: Option<LineSink>,
     /// Keeps values and output out of the activity log.
     private: bool,
+    /// How long a stopped command gets to clean up after `SIGTERM`
+    /// before it's killed; `None` kills it at once.
+    grace: Option<Duration>,
 }
 
 impl GitCommand {
@@ -783,6 +969,17 @@ impl GitCommand {
     #[must_use]
     pub fn stdout_limit(mut self, bytes: usize) -> Self {
         self.stdout_limit = Some(bytes);
+        self
+    }
+
+    /// Stops the command with `SIGTERM` first when it's cancelled or times
+    /// out, and kills it only if it's still running `grace` later, so
+    /// something like a hook that set changes aside can put them back.
+    /// Once it exits, waits at most `grace` for output that something it
+    /// left in the background holds open.
+    #[must_use]
+    pub fn stop_gently(mut self, grace: Duration) -> Self {
+        self.grace = Some(grace);
         self
     }
 
