@@ -639,6 +639,10 @@ impl Repository {
             UndoStep::RestoreFiles { files } => {
                 let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
                 let current = self.back_up_files(&paths)?;
+                // Before the first is written, so a refusal changes nothing.
+                for file in files {
+                    self.refuse_linked_folder(&file.path)?;
+                }
                 for file in files {
                     self.restore_file(file)?;
                 }
@@ -648,27 +652,32 @@ impl Repository {
         Ok(step.inverse())
     }
 
+    /// Refuses a path inside a folder that is a link: writing there can
+    /// lead out of the work tree.
+    fn refuse_linked_folder(&self, path: &Path) -> Result<()> {
+        let mut folder = self.root().to_path_buf();
+        for part in path.parent().into_iter().flat_map(Path::components) {
+            folder.push(part);
+            if folder.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                return Err(Error::Refused(format!(
+                    "{0} is a link now, so {1} can't be put back inside it. Delete the link {0}, then undo again.",
+                    folder
+                        .strip_prefix(self.root())
+                        .unwrap_or(&folder)
+                        .display(),
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn restore_file(&self, file: &FileBackup) -> Result<()> {
         let full = self.root().join(&file.path);
         let io = |source| Error::Io {
             path: full.clone(),
             source,
         };
-        // Never through a link: it can lead out of the work tree.
-        let mut folder = self.root().to_path_buf();
-        for part in file.path.parent().into_iter().flat_map(Path::components) {
-            folder.push(part);
-            if folder.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-                return Err(Error::Refused(format!(
-                    "{} is a link now, so {} can't be put back inside it.",
-                    folder
-                        .strip_prefix(self.root())
-                        .unwrap_or(&folder)
-                        .display(),
-                    file.path.display()
-                )));
-            }
-        }
         match &file.blob {
             Some(blob) => {
                 let bytes = self.undo_git(["cat-file", "blob", blob.as_str()])?.stdout;

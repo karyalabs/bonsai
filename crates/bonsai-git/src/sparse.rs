@@ -120,7 +120,7 @@ impl Repository {
             let shown: Vec<&str> = lost.iter().take(3).map(String::as_str).collect();
             let more = lost.len().saturating_sub(shown.len());
             return Err(Error::Refused(format!(
-                "Folders you left out hold ignored files, which Git would delete for good\n{}{}. Move them somewhere safe, then apply again.",
+                "Folders you left out hold ignored files, which Git would delete for good\n{}{}. Move them somewhere safe, or delete them with Remove Ignored Files, then apply again.",
                 shown.join(", "),
                 if more > 0 {
                     format!(" and {more} more")
@@ -193,7 +193,12 @@ impl Repository {
         let ignored = ignored.stdout_lossy();
         let mut tracked = std::collections::HashMap::<String, bool>::new();
         let mut lost = Vec::new();
-        for path in ignored.split('\0').filter(|path| !path.is_empty()) {
+        // Finder writes these in any folder it opens; nobody misses one.
+        let finder = |path: &str| path.rsplit('/').next() == Some(".DS_Store");
+        for path in ignored
+            .split('\0')
+            .filter(|path| !path.is_empty() && !finder(path))
+        {
             let Some(folder) = left_out_folder(path.trim_end_matches('/'), folders) else {
                 continue;
             };

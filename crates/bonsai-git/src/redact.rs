@@ -3,13 +3,31 @@
 /// Where the authority (`user:secret@host`) at the start of `tail` ends:
 /// at a `/` or a space, or at the quote that closes a quoted URL. A
 /// password can hold a quote too, so a quote with an `@` still to come
-/// before the next `/` or space is part of the authority.
+/// before the next `/` or space is part of the authority, unless what
+/// follows it says the text goes on (`"https://host","ada@host"`).
+/// One pasted as it is can even hold a `/`: what comes before that then
+/// isn't a host and a port.
 fn authority_end(tail: &str) -> usize {
-    let hard = tail
-        .find(|c: char| c == '/' || c.is_whitespace())
-        .unwrap_or(tail.len());
-    match tail[..hard].find(['\'', '"']) {
-        Some(quote) if !tail[quote..hard].contains('@') => quote,
+    let space = tail.find(char::is_whitespace).unwrap_or(tail.len());
+    let mut hard = tail[..space].find('/').unwrap_or(space);
+    let closing = |text: &str| {
+        text.match_indices(['\'', '"'])
+            .map(|(at, _)| at)
+            .find(|at| text[at + 1..].starts_with([',', ';', '>', ')', ']', '}']))
+    };
+    let port = tail[..hard].split_once(':').map(|(_, port)| port);
+    if !tail[..hard].contains(['@', '\'', '"', '['])
+        && port.is_some_and(|port| port.bytes().any(|b| !b.is_ascii_digit()))
+    {
+        let word = closing(&tail[..space]).unwrap_or(space);
+        if let Some(at) = tail[..word].rfind('@') {
+            hard = tail[at..word].find('/').map_or(word, |slash| at + slash);
+        }
+    }
+    let text = &tail[..hard];
+    match (closing(text), text.find(['\'', '"'])) {
+        (Some(quote), _) => quote,
+        (None, Some(quote)) if !text[quote..].contains('@') => quote,
         _ => hard,
     }
 }
@@ -141,7 +159,8 @@ fn hide_auth_user(line: &str) -> String {
     const MARKER: &str = "with user '";
     if let Some(at) = line.find(MARKER) {
         let start = at + MARKER.len();
-        if let Some(len) = line[start..].find('\'') {
+        // The last quote: the name can hold one too.
+        if let Some(len) = line[start..].rfind('\'') {
             return format!("{}***{}", &line[..start], &line[start + len..]);
         }
     }
@@ -301,5 +320,42 @@ mod tests {
     fn leaves_other_text_alone() {
         let text = "fetch git@github.com:a/b.git and https://github.com/a/b";
         assert_eq!(redact(text), text);
+    }
+
+    /// The user name can hold a quote too.
+    #[test]
+    fn hides_an_auth_user_with_a_quote_in_it() {
+        assert_eq!(
+            super::redact_trace("== Info: Server auth using Basic with user 'it's-tok'"),
+            "== Info: Server auth using Basic with user '***'"
+        );
+    }
+
+    /// The quote closes the URL here; the address after it is someone's mail.
+    #[test]
+    fn a_quoted_url_ends_at_its_quote_without_a_space_after_it() {
+        for text in [
+            r#"{"url":"https://example.com","mail":"ada@example.org"}"#,
+            r#"<a href="https://example.com">ada@example.org</a>"#,
+        ] {
+            assert_eq!(redact(text), text);
+        }
+    }
+
+    /// Pasted as it is, a password can hold a slash. Git can't use such an
+    /// address, and says so with all of it.
+    #[test]
+    fn hides_a_password_with_a_slash_in_it() {
+        assert_eq!(
+            redact("fatal: 'https://ada:pa/ss@example.com/app.git': bad port"),
+            "fatal: 'https://***@example.com/app.git': bad port"
+        );
+        for text in [
+            "https://example.com:8443/npm/@scope/pkg",
+            "https://example.com/@ada",
+            "http://[::1]:80/@ada",
+        ] {
+            assert_eq!(redact(text), text);
+        }
     }
 }
