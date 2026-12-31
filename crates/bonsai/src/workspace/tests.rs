@@ -1418,7 +1418,9 @@ fn finds_a_file_a_reset_lost_and_saves_it(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn lists_what_is_only_on_this_mac_across_repositories(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let root = repository(dir.path(), "mill");
+    // A tab's path is the one Git gives, with links followed, and a Mac's
+    // temporary folder is behind one (/var to /private/var).
+    let root = repository(&dir.path().canonicalize().unwrap(), "mill");
     std::fs::write(root.join("draft.md"), "draft\n").unwrap();
     let (workspace, cx) = setup(cx, Session::default(), None);
     workspace.update(cx, |workspace, cx| {
