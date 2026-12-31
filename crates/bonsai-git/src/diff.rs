@@ -721,21 +721,14 @@ impl Repository {
 
 /// Words (letters, digits, `_`, and any multi-byte character) and single
 /// punctuation marks, so "garden." to "garden or allotment." adds two
-/// words rather than swapping one. The multi-byte part is spelled in raw
-/// bytes: Git runs in whatever locale the app has, and in the C locale
-/// `[^[:space:]]` alone would split "é" into two halves of nothing.
-#[cfg(unix)]
+/// words rather than swapping one. Git runs in whatever locale the app
+/// has, so a word is spelled as what it isn't: in the C locale the bytes
+/// of "é" are neither spaces nor punctuation and stay together, where
+/// `[^[:space:]]` alone would split it into two halves of nothing. Naming
+/// those bytes instead isn't an option: in a UTF-8 locale, the regex
+/// library on a Mac refuses a pattern with bytes that aren't UTF-8.
 fn word_regex_arg() -> OsString {
-    use std::os::unix::ffi::OsStringExt as _;
-    let mut arg = b"--word-diff-regex=([[:alnum:]_]|[".to_vec();
-    arg.extend_from_slice(&[0xc0, b'-', 0xff, b']', b'[', 0x80, b'-', 0xbf]);
-    arg.extend_from_slice(b"]+)+|[^[:space:]]");
-    OsString::from_vec(arg)
-}
-
-#[cfg(not(unix))]
-fn word_regex_arg() -> OsString {
-    OsString::from("--word-diff-regex=[[:alnum:]_]+|[^[:space:]]")
+    OsString::from("--word-diff-regex=([^[:space:][:punct:]]|_)+|[^[:space:]]")
 }
 
 #[cfg(unix)]
