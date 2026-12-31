@@ -162,19 +162,24 @@ fn a_remote_without_a_default_is_asked_once() {
         git(&work, &["config", "remote.origin.bonsaiHeadAsked"]),
         "(none)"
     );
-    // Taken away on purpose after that: left alone.
+    // Taken away on purpose after that: Bonsai leaves it alone.
     git(&server, &["symbolic-ref", "HEAD", "refs/heads/master"]);
     repository.fetch(None, true, None, None).unwrap();
     let git_bin = Git::locate(None).unwrap();
-    assert!(
-        git_bin
-            .run(
-                &git_bin
-                    .command(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
-                    .cwd(&work)
-            )
-            .is_err()
-    );
+    let head = git_bin
+        .run(
+            &git_bin
+                .command(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+                .cwd(&work),
+        )
+        .map(|output| output.stdout_lossy().trim().to_owned());
+    if git_bin.version() >= bonsai_git::GitVersion::new(2, 48, 0) {
+        // Git's own fetch sets a missing one since 2.48
+        // (`remote.<name>.followRemoteHEAD`, `create` unless set).
+        assert_eq!(head.ok().as_deref(), Some("refs/remotes/origin/master"));
+    } else {
+        assert!(head.is_err(), "{head:?}");
+    }
 }
 
 #[test]
