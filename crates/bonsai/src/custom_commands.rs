@@ -273,6 +273,10 @@ fn capture_with(
 /// of it, less what bash always says with no terminal.
 fn after_startup<'a>(output: &'a str, mark: &str) -> &'a str {
     let line = format!("\n{mark}\n");
+    // Output cut to its end can start with the line itself.
+    if let Some(rest) = output.strip_prefix(&line[1..]) {
+        return rest;
+    }
     output.find(&line).map_or_else(
         || bonsai_git::without_shell_noise(output),
         |at| &output[at + line.len()..],
@@ -429,6 +433,7 @@ mod tests {
     fn shows_everything_when_the_shell_stops_before_the_command() {
         assert_eq!(after_startup("welcome\n\nmark-1\nout\n", "mark-1"), "out\n");
         assert_eq!(after_startup("\nmark-1\n", "mark-1"), "");
+        assert_eq!(after_startup("mark-1\nout\n", "mark-1"), "out\n");
         assert_eq!(
             after_startup("startup: syntax error\n", "mark-1"),
             "startup: syntax error\n"

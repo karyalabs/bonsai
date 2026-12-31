@@ -723,12 +723,13 @@ impl Repository {
 /// punctuation marks, so "garden." to "garden or allotment." adds two
 /// words rather than swapping one. Git runs in whatever locale the app
 /// has, so a word is spelled as what it isn't: in the C locale the bytes
-/// of "é" are neither spaces nor punctuation and stay together, where
+/// of "é" are no spaces, punctuation or control characters and stay
+/// together, where
 /// `[^[:space:]]` alone would split it into two halves of nothing. Naming
 /// those bytes instead isn't an option: in a UTF-8 locale, the regex
 /// library on a Mac refuses a pattern with bytes that aren't UTF-8.
 fn word_regex_arg() -> OsString {
-    OsString::from("--word-diff-regex=([^[:space:][:punct:]]|_)+|[^[:space:]]")
+    OsString::from("--word-diff-regex=([^[:space:][:punct:][:cntrl:]]|_)+|[^[:space:]]")
 }
 
 #[cfg(unix)]
