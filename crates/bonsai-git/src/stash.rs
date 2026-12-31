@@ -436,6 +436,10 @@ impl Repository {
     /// stash is stored again under the new message, moving to the top of
     /// the list, before the old entry is dropped. The `On branch:` prefix
     /// Git wrote stays.
+    ///
+    /// # Errors
+    /// When the list changed, or Git can't store it. The stash is then
+    /// still on the list, under its old message.
     pub fn stash_rename(
         &self,
         index: usize,
@@ -445,14 +449,32 @@ impl Repository {
     ) -> Result<()> {
         self.stash_ref(index, oid)?;
         let message = format!("{}{}", stash_prefix(current), message.trim());
-        self.git().run(
-            &self
-                .git()
-                .command(["stash", "store", "-m", &message, oid.as_str()])
-                .cwd(self.root()),
-        )?;
-        // Storing put it at the top, so the old entry moved down one.
-        self.stash_drop(index + 1, oid)
+        let store = |message: &str| {
+            self.git().run(
+                &self
+                    .git()
+                    .command(["stash", "store", "-m", message, oid.as_str()])
+                    .cwd(self.root()),
+            )
+        };
+        if index > 0 {
+            store(&message)?;
+            // Storing put it at the top, so the old entry moved down one.
+            return self.stash_drop(index + 1, oid);
+        }
+        // Git stores nothing for the stash already at the top, so that one
+        // is dropped first. Its commit stays, and goes back under the old
+        // message when the new one can't be stored.
+        self.stash_drop(index, oid)?;
+        if let Err(error) = store(&message) {
+            store(current).map_err(|_| {
+                Error::Refused(format!(
+                    "The stash couldn't be stored again, and is off the list. Run `git stash store {oid}` in Terminal to put it back. {error}"
+                ))
+            })?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn stash_drop(&self, index: usize, oid: &Oid) -> Result<()> {
