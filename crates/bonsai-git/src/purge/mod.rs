@@ -754,7 +754,9 @@ impl Repository {
         if refs.trim().is_empty() {
             return Ok(());
         }
-        let rewritten: Vec<(&str, &str)> = rewritten.filter(|(old, new)| old != new).collect();
+        let mut rewritten: Vec<(&str, &str)> = rewritten.filter(|(old, new)| old != new).collect();
+        // So that joined notes come out the same way each time.
+        rewritten.sort_unstable();
         let bonsai = Identity::new("Bonsai", "bonsai@localhost");
         let known = |who: &str| self.git_out(["var", who]).is_ok();
         let author = match author {
@@ -787,16 +789,17 @@ impl Repository {
                 let Some(&note) = noted.get(old) else {
                     continue;
                 };
-                let there = carried.entry(new).or_default();
+                // `new` can be a commit that was there all along, with a
+                // note of its own.
+                let there = carried
+                    .entry(new)
+                    .or_insert_with(|| noted.get(new).copied().into_iter().collect());
                 if there.is_empty() {
                     let _ = writeln!(input, "{old} {new}");
                 } else if !there.contains(&note) {
                     more.push((note, new));
                 }
                 there.push(note);
-            }
-            if input.is_empty() {
-                continue;
             }
             let run = |args: &[&str], stdin: String| {
                 let mut command = self
@@ -813,7 +816,10 @@ impl Repository {
                 }
                 self.git().run(&command)
             };
-            let mut done = run(&["copy", "--force", "--stdin"], input).map(drop);
+            let mut done = Ok(());
+            if !input.is_empty() {
+                done = run(&["copy", "--force", "--stdin"], input).map(drop);
+            }
             for (note, new) in more {
                 done =
                     done.and_then(|()| run(&["append", "-C", note, new], String::new()).map(drop));
