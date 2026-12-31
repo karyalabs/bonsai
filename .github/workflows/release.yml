@@ -386,3 +386,19 @@ jobs:
               $(security list-keychains -d user | sed 's/^ *"//; s/"$//' | grep -vxF -e "$BONSAI_NOTARY_KEYCHAIN" -e "$login_keychain") \
               "$login_keychain"
           fi
+
+  # Asks karyalabs.dev to rebuild, so the hub shows this release now instead
+  # of after its daily build. It only warns until the organization secret
+  # KARYA_DISPATCH_TOKEN exists, and it never fails the release.
+  hub:
+    needs: [plan, notarize]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    continue-on-error: true
+    env:
+      GH_TOKEN: ${{ secrets.KARYA_DISPATCH_TOKEN }}
+    steps:
+      - if: env.GH_TOKEN == ''
+        run: echo "::notice::KARYA_DISPATCH_TOKEN is not set; karyalabs.dev picks this release up with its daily build."
+      - if: env.GH_TOKEN != ''
+        run: gh api repos/karyalabs/karyalabs.dev/dispatches -f event_type=project-released
