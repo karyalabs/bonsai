@@ -183,7 +183,13 @@ fn keeps_shared_notes_apart_and_reports_real_failures() {
     run(&desktop, &["notes", "append", "-m", "mine", "HEAD"]);
     run(&desktop, &["config", "--unset", "user.name"]);
     run(&desktop, &["config", "--unset", "user.email"]);
-    let failed = Repository::open(&Git::locate(None).unwrap(), &desktop)
+    // Nor one from this machine: its own settings, or a guess from its name.
+    run(&desktop, &["config", "user.useConfigOnly", "true"]);
+    let git = Git::locate(None)
+        .unwrap()
+        .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .with_env("GIT_CONFIG_NOSYSTEM", "1");
+    let failed = Repository::open(&git, &desktop)
         .unwrap()
         .get_notes("origin", None, None)
         .unwrap_err()
