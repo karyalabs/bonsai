@@ -92,6 +92,8 @@ impl Repository {
     ///
     /// Git keeps changed files in folders left out; then this fails with
     /// a message naming them, though the rest has been applied.
+    /// Ignored files there Git would delete, so with any, this fails
+    /// first, naming them, and nothing is applied.
     pub fn set_sparse_folders(&self, folders: &[String], sparse_index: Option<bool>) -> Result<()> {
         let current = self.sparse_checkout()?;
         if current.enabled && !current.cone {
@@ -111,6 +113,22 @@ impl Repository {
                 }
                 .to_owned()
             });
+        // Git deletes each folder left out whole, ignored files and all,
+        // with a sparse index or without.
+        let lost = self.ignored_outside(&without_nested(folders))?;
+        if !lost.is_empty() {
+            let shown: Vec<&str> = lost.iter().take(3).map(String::as_str).collect();
+            let more = lost.len().saturating_sub(shown.len());
+            return Err(Error::Refused(format!(
+                "Folders you left out hold ignored files, which Git would delete for good\n{}{}. Move them somewhere safe, then apply again.",
+                shown.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                },
+            )));
+        }
         let mut args = vec!["sparse-checkout".to_owned(), "set".to_owned()];
         if version >= SET_OPTIONS_SINCE {
             args.push("--cone".to_owned());
@@ -157,6 +175,42 @@ impl Repository {
             )));
         }
         Ok(())
+    }
+
+    /// Ignored files and folders on disk that Git would delete with only
+    /// `folders` checked out: those in a folder with tracked
+    /// files that is left out whole. A folder Git doesn't track, such as
+    /// build output at the top, stays whatever is chosen.
+    fn ignored_outside(&self, folders: &[String]) -> Result<Vec<String>> {
+        let ignored = self.sparse_git([
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ])?;
+        let ignored = ignored.stdout_lossy();
+        let mut tracked = std::collections::HashMap::<String, bool>::new();
+        let mut lost = Vec::new();
+        for path in ignored.split('\0').filter(|path| !path.is_empty()) {
+            let Some(folder) = left_out_folder(path.trim_end_matches('/'), folders) else {
+                continue;
+            };
+            let has_tracked = if let Some(known) = tracked.get(folder) {
+                *known
+            } else {
+                let listed =
+                    self.sparse_git(["--literal-pathspecs", "ls-files", "-z", "--", folder])?;
+                let found = !listed.stdout.is_empty();
+                tracked.insert(folder.to_owned(), found);
+                found
+            };
+            if has_tracked {
+                lost.push(path.to_owned());
+            }
+        }
+        Ok(lost)
     }
 
     /// Checks every file out again and turns sparse checkout off.
@@ -220,6 +274,25 @@ pub fn without_nested(folders: &[String]) -> Vec<String> {
     kept
 }
 
+/// The outermost folder holding `path` that cone mode leaves out whole
+/// with only `folders` checked out: one that is neither inside a chosen
+/// folder nor on the way to one. `None` when `path` stays, as files at
+/// the top and beside a chosen folder's parents do.
+fn left_out_folder<'a>(path: &'a str, folders: &[String]) -> Option<&'a str> {
+    path.match_indices('/')
+        .map(|(end, _)| &path[..end])
+        .find(|folder| {
+            !folders.iter().any(|chosen| {
+                let inside = |inner: &str, outer: &str| {
+                    inner
+                        .strip_prefix(outer)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                };
+                inside(folder, chosen) || inside(chosen, folder)
+            })
+        })
+}
+
 /// The paths `sparse-checkout set` says it left in place because they
 /// have changes.
 fn kept_paths(stderr: &str) -> Vec<String> {
@@ -264,6 +337,19 @@ mod tests {
             parse_sparse_list("\"q\\\"uote\"\nmy dir\n"),
             ["q\"uote", "my dir"]
         );
+    }
+
+    #[test]
+    fn finds_the_folder_left_out_whole() {
+        let chosen = ["app".to_owned(), "libs/core".to_owned()];
+        let left_out = |path| super::left_out_folder(path, &chosen);
+        assert_eq!(left_out("docs/api/.env"), Some("docs"));
+        assert_eq!(left_out("libs/net/tls/out"), Some("libs/net"));
+        assert_eq!(left_out("apple/.env"), Some("apple"));
+        assert_eq!(left_out("target"), None);
+        assert_eq!(left_out("libs/.env"), None);
+        assert_eq!(left_out("app/x/.env"), None);
+        assert_eq!(left_out("libs/core/.env"), None);
     }
 
     #[test]

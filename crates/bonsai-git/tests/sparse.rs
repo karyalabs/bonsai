@@ -168,3 +168,67 @@ fn says_which_changed_files_git_kept() {
     assert!(error.contains("libs/net/lib.rs"), "{error}");
     assert_eq!(repository.sparse_checkout().unwrap().folders, ["app"]);
 }
+
+/// Ignored files of the person's own (a `.env`, build output) in a folder
+/// that leaves the checkout aren't in Git: nothing can bring them back.
+#[test]
+fn leaving_a_folder_out_keeps_its_ignored_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("monorepo");
+    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    for path in ["README.md", ".gitignore", "app/main.rs", "docs/guide.md"] {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let text = if path == ".gitignore" { ".env\n" } else { path };
+        std::fs::write(&file, text).unwrap();
+    }
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "Start"]);
+    std::fs::write(root.join("docs/.env"), "API_KEY=only-copy\n").unwrap();
+
+    let applied = repository.set_sparse_folders(&["app".to_owned()], Some(true));
+    assert!(
+        applied.is_err() || root.join("docs/.env").exists(),
+        "docs/.env was deleted without a word: {applied:?}"
+    );
+    // Refused before anything changed, naming the file.
+    let refused = applied.unwrap_err().to_string();
+    assert!(refused.contains("docs/.env"), "{refused}");
+    assert!(root.join("docs/guide.md").exists());
+    assert!(!repository.sparse_checkout().unwrap().enabled);
+
+    // Without a sparse index too: Git deletes them either way.
+    let refused = repository
+        .set_sparse_folders(&["app".to_owned()], Some(false))
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("docs/.env"), "{refused}");
+    assert!(root.join("docs/.env").exists());
+
+    // Ignored files that stay are no reason to refuse: at the top, in a
+    // folder Git doesn't track, or in a folder still checked out.
+    std::fs::rename(root.join("docs/.env"), root.join(".env")).unwrap();
+    std::fs::create_dir(root.join("build")).unwrap();
+    std::fs::write(root.join("build/.env"), "out\n").unwrap();
+    std::fs::write(root.join("app/.env"), "app\n").unwrap();
+    repository
+        .set_sparse_folders(&["app".to_owned()], Some(true))
+        .unwrap();
+    assert!(repository.sparse_checkout().unwrap().sparse_index);
+    for kept in [".env", "build/.env", "app/.env"] {
+        assert!(root.join(kept).exists(), "{kept}");
+    }
+
+    // A folder left out earlier that has ignored files again, as a build
+    // leaves them: applying, even only to change the index, would delete
+    // them.
+    std::fs::create_dir(root.join("docs")).unwrap();
+    std::fs::write(root.join("docs/.env"), "API_KEY=only-copy\n").unwrap();
+    let refused = repository
+        .set_sparse_folders(&["app".to_owned()], Some(false))
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("docs/.env"), "{refused}");
+    assert!(root.join("docs/.env").exists());
+    assert!(repository.sparse_checkout().unwrap().sparse_index);
+}
