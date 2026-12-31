@@ -147,20 +147,40 @@ impl Repository {
         let git = self.git();
         let mut args = vec!["rev-list".to_owned(), "--max-count=1".to_owned()];
         args.extend(list[target].head.iter().filter(born).map(Oid::to_string));
-        // A bisect's marks are the worktree's own refs. They can only be
-        // read from its folder.
-        if list[target].path.is_dir()
-            && let Ok(marks) = git.run(
+        // A bisect's marks are the worktree's own refs. Git reads them from
+        // its folder; with that gone, they are still files in its record.
+        if list[target].path.is_dir() {
+            if let Ok(marks) = git.run(
                 &git.command(["for-each-ref", "--format=%(objectname)", "refs/bisect/"])
                     .cwd(&list[target].path),
-            )
+            ) {
+                args.extend(marks.stdout_lossy().lines().map(str::to_owned));
+            }
+        } else if let Some(record) = self.worktree_record(&list[target].path)
+            && let Ok(marks) = std::fs::read_dir(record.join("refs").join("bisect"))
         {
-            args.extend(marks.stdout_lossy().lines().map(str::to_owned));
+            args.extend(
+                marks
+                    .flatten()
+                    .filter_map(|mark| std::fs::read_to_string(mark.path()).ok())
+                    .map(|oid| oid.trim().to_owned())
+                    .filter(|oid| oid.len() >= 40 && oid.bytes().all(|b| b.is_ascii_hexdigit())),
+            );
         }
         if args.len() == 2 {
             return Ok(None);
         }
-        args.extend(["--not", "--branches", "--tags", "--remotes"].map(str::to_owned));
+        // Bonsai keeps a ref for each pull request it fetched.
+        args.extend(
+            [
+                "--not",
+                "--branches",
+                "--tags",
+                "--remotes",
+                "--glob=refs/bonsai/pull/*",
+            ]
+            .map(str::to_owned),
+        );
         // Another worktree's HEAD names commits too, unless its folder is
         // gone and a prune would forget it as well.
         args.extend(
@@ -182,6 +202,47 @@ impl Repository {
         Ok(Some(shown.stdout_lossy().trim().to_owned()))
     }
 
+    /// The folder in this repository's Git folder that holds the linked
+    /// worktree at `path`, there or not.
+    fn worktree_record(&self, path: &Path) -> Option<PathBuf> {
+        let real = |path: &Path| {
+            // The folder can be gone, but not what holds it.
+            let parent = path.parent().and_then(|parent| parent.canonicalize().ok());
+            match (parent, path.file_name()) {
+                (Some(parent), Some(name)) => parent.join(name),
+                _ => path.to_path_buf(),
+            }
+        };
+        let wanted = real(path);
+        std::fs::read_dir(self.common_dir().join("worktrees"))
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|record| {
+                std::fs::read_to_string(record.join("gitdir")).is_ok_and(|gitdir| {
+                    record
+                        .join(gitdir.trim())
+                        .parent()
+                        .is_some_and(|folder| real(folder) == wanted)
+                })
+            })
+    }
+
+    /// Whether removing the worktree at `path` would delete work that Git
+    /// wouldn't mention: edits to files whose changes are skipped, or the
+    /// changes a paused rebase put aside.
+    #[must_use]
+    pub fn worktree_hides_work(&self, path: &Path) -> bool {
+        let set_aside = self.worktree_record(path).is_some_and(|record| {
+            ["rebase-merge", "rebase-apply"]
+                .iter()
+                .any(|folder| record.join(folder).join("autostash").exists())
+                || record.join("MERGE_AUTOSTASH").exists()
+        });
+        set_aside
+            || Self::open(self.git(), path).is_ok_and(|worktree| worktree.has_skipped_changes())
+    }
+
     /// Removes the linked worktree at `path` and its folder. Without
     /// `force`, Git refuses while it has changes or untracked files.
     ///
@@ -201,7 +262,13 @@ impl Repository {
     /// [`Self::remove_worktree`] without looking for commits only it
     /// names: for a worktree just made, which has none of its own.
     pub(crate) fn remove_worktree_unchecked(&self, path: &Path, force: bool) -> Result<()> {
-        let mut args: Vec<String> = vec!["worktree".into(), "remove".into()];
+        // Untracked files count even when status is set not to show them.
+        let mut args: Vec<String> = vec![
+            "-c".into(),
+            "status.showUntrackedFiles=normal".into(),
+            "worktree".into(),
+            "remove".into(),
+        ];
         if force {
             args.push("--force".into());
         }

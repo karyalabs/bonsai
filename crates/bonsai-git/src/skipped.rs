@@ -24,6 +24,46 @@ impl Repository {
         Ok(skipped)
     }
 
+    /// Whether a skipped file on disk differs from its staged version. Says
+    /// yes when Git can't tell.
+    pub(crate) fn has_skipped_changes(&self) -> bool {
+        let Ok(skipped) = self.skipped_files() else {
+            return true;
+        };
+        if skipped.is_empty() {
+            return false;
+        }
+        let git = self.git();
+        let run = |args: Vec<std::ffi::OsString>, stdin: Vec<u8>| {
+            git.run(&git.command(args).cwd(self.root()).stdin(stdin))
+                .map(|output| output.stdout_lossy())
+        };
+        skipped.iter().any(|path| {
+            // A link's content is where it points, which isn't hashed here.
+            if self.root().join(path).is_symlink() {
+                return true;
+            }
+            let mut staged = std::ffi::OsString::from(":./");
+            staged.push(path);
+            let staged = run(
+                vec!["rev-parse".into(), "--verify".into(), staged],
+                Vec::new(),
+            );
+            let there = run(
+                vec![
+                    "hash-object".into(),
+                    "--".into(),
+                    path.as_os_str().to_owned(),
+                ],
+                Vec::new(),
+            );
+            match (staged, there) {
+                (Ok(staged), Ok(there)) => staged != there,
+                _ => true,
+            }
+        })
+    }
+
     /// Makes Git skip, or stop skipping, the changes to tracked `paths`.
     /// Skipped changes leave Changes and every commit but stay on disk.
     ///
