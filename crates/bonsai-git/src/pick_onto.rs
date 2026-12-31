@@ -156,9 +156,10 @@ impl Repository {
     }
 
     /// Rebases `branch`, a local branch that isn't checked out or in use
-    /// anywhere, onto `onto`, without switching to it. Like `git rebase onto
-    /// branch`, its commits since `onto` (less any whose change `onto`
-    /// already has) are replayed there with their authors and messages, and
+    /// anywhere, onto `onto`, without switching to it. Like `git rebase
+    /// --reapply-cherry-picks onto branch`, its commits since `onto` are
+    /// replayed there with their authors and messages, less any that
+    /// change nothing there because `onto` already has their change, and
     /// the branch moves once at the end. Nothing moves if a commit would
     /// conflict. Hooks don't run.
     ///
@@ -180,28 +181,17 @@ impl Repository {
         if self.is_ancestor(&base, &old) {
             return Ok(RebasedElsewhere::UpToDate);
         }
-        let range = format!("{base}...{old}");
-        // Patch-equivalent commits on both sides cancel out, as in rebase.
+        // A commit `onto` has a copy of is replayed too, and left out only
+        // if it changes nothing there. One `onto` took and then undid
+        // still changes something, so it stays on the branch.
         let listed = self.text(&[
             "rev-list",
             "--reverse",
             "--topo-order",
             "--no-merges",
-            "--right-only",
-            "--cherry-pick",
-            &range,
-        ])?;
-        let oids: Vec<String> = listed.lines().map(str::to_owned).collect();
-        let all = self.text(&[
-            "rev-list",
-            "--count",
-            "--no-merges",
             &format!("{base}..{old}"),
         ])?;
-        let already = all
-            .parse::<usize>()
-            .unwrap_or_default()
-            .saturating_sub(oids.len());
+        let oids: Vec<String> = listed.lines().map(str::to_owned).collect();
         let root =
             format!("Switch to {branch} to rebase it, since it shares no history with {onto}.");
         let hints = CopyHints {
@@ -237,10 +227,7 @@ impl Repository {
                         &old,
                     ])?;
                 }
-                Ok(RebasedElsewhere::Done {
-                    copied,
-                    skipped: skipped + already,
-                })
+                Ok(RebasedElsewhere::Done { copied, skipped })
             }
         }
     }

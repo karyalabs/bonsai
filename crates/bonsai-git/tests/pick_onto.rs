@@ -286,3 +286,66 @@ fn keeps_a_commit_made_empty_on_purpose() {
         "Run CI"
     );
 }
+
+#[test]
+fn rebasing_elsewhere_keeps_a_commit_the_target_took_and_then_undid() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    for (key, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(root, &["config", key, value]);
+    }
+    commit(root, "a", "one\n", "start");
+    // The branch's only work.
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "feature.txt", "the feature\n", "Add the feature");
+    let feature = run(root, &["rev-parse", "HEAD"]);
+    // main took a copy of it early, then backed it out to wait for a release.
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "b", "more\n", "Other work");
+    run(root, &["cherry-pick", &feature]);
+    run(root, &["revert", "--no-edit", "HEAD"]);
+    assert!(!root.join("feature.txt").exists());
+
+    // What a rebase here says it would lose: the preview marks the copy
+    // as one main undid.
+    run(root, &["switch", "-q", "feature"]);
+    let preview = repository.rebase_preview("main", None).unwrap();
+    assert_eq!(preview.changed_copies().count(), 1, "{preview:#?}");
+    run(root, &["switch", "-q", "main"]);
+
+    // Rebasing the branch from main, without switching to it.
+    let done = repository.rebase_elsewhere("feature", "main").unwrap();
+    let after = run(root, &["rev-parse", "feature"]);
+    assert_ne!(
+        (after.as_str(), &done),
+        (
+            run(root, &["rev-parse", "main"]).as_str(),
+            &RebasedElsewhere::Done {
+                copied: 0,
+                skipped: 1
+            }
+        ),
+        "feature was moved onto main with its only commit dropped"
+    );
+    assert_eq!(
+        run(root, &["ls-tree", "--name-only", "feature", "feature.txt"]),
+        "feature.txt",
+        "the branch lost its work: main doesn't have it either ({done:?})"
+    );
+    assert_eq!(
+        done,
+        RebasedElsewhere::Done {
+            copied: 1,
+            skipped: 0
+        }
+    );
+    assert_eq!(
+        run(root, &["rev-parse", "feature^"]),
+        run(root, &["rev-parse", "main"])
+    );
+}
