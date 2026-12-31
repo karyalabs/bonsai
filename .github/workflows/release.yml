@@ -401,4 +401,6 @@ jobs:
       - if: env.GH_TOKEN == ''
         run: echo "::notice::KARYA_DISPATCH_TOKEN is not set; karyalabs.dev picks this release up with its daily build."
       - if: env.GH_TOKEN != ''
-        run: gh api repos/karyalabs/karyalabs.dev/dispatches -f event_type=project-released
+        run: |
+          gh api repos/karyalabs/karyalabs.dev/dispatches -f event_type=project-released ||
+            echo "::warning::Could not notify karyalabs.dev; its daily build picks this release up."
