@@ -120,12 +120,87 @@ impl Repository {
         Ok(())
     }
 
+    /// A commit that only the linked worktree at `path` names, as
+    /// `abc1234 Summary`: one its detached HEAD or its bisect has, and no
+    /// branch, tag, remote branch or other worktree. Removing the worktree
+    /// would leave nothing pointing at it. `None` when there's none, or
+    /// Git lists no worktree at `path`.
+    ///
+    /// # Errors
+    /// When Git fails.
+    pub(crate) fn unnamed_commit(&self, path: &Path) -> Result<Option<String>> {
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let wanted = real(path);
+        let list = self.worktrees()?;
+        let Some(target) = list
+            .iter()
+            .position(|worktree| !worktree.main && real(&worktree.path) == wanted)
+        else {
+            return Ok(None);
+        };
+        self.unnamed_commit_of(&list, target)
+    }
+
+    /// [`Self::unnamed_commit`] for `list[target]`.
+    fn unnamed_commit_of(&self, list: &[Worktree], target: usize) -> Result<Option<String>> {
+        let born = |oid: &&Oid| oid.as_str().bytes().any(|byte| byte != b'0');
+        let git = self.git();
+        let mut args = vec!["rev-list".to_owned(), "--max-count=1".to_owned()];
+        args.extend(list[target].head.iter().filter(born).map(Oid::to_string));
+        // A bisect's marks are the worktree's own refs. They can only be
+        // read from its folder.
+        if list[target].path.is_dir()
+            && let Ok(marks) = git.run(
+                &git.command(["for-each-ref", "--format=%(objectname)", "refs/bisect/"])
+                    .cwd(&list[target].path),
+            )
+        {
+            args.extend(marks.stdout_lossy().lines().map(str::to_owned));
+        }
+        if args.len() == 2 {
+            return Ok(None);
+        }
+        args.extend(["--not", "--branches", "--tags", "--remotes"].map(str::to_owned));
+        // Another worktree's HEAD names commits too, unless its folder is
+        // gone and a prune would forget it as well.
+        args.extend(
+            list.iter()
+                .enumerate()
+                .filter(|(index, other)| *index != target && !other.prunable)
+                .filter_map(|(_, other)| other.head.as_ref())
+                .filter(born)
+                .map(Oid::to_string),
+        );
+        let found = git.run(&git.command(args).cwd(self.root()))?;
+        let Some(oid) = found.stdout_lossy().lines().next().map(str::to_owned) else {
+            return Ok(None);
+        };
+        let shown = git.run(
+            &git.command(["log", "-1", "--no-show-signature", "--format=%h %s", &oid])
+                .cwd(self.root()),
+        )?;
+        Ok(Some(shown.stdout_lossy().trim().to_owned()))
+    }
+
     /// Removes the linked worktree at `path` and its folder. Without
     /// `force`, Git refuses while it has changes or untracked files.
     ///
     /// # Errors
-    /// When Git refuses.
+    /// When Git refuses, or the worktree has commits nothing else names,
+    /// `force` or not: see [`Self::unnamed_commit`].
     pub fn remove_worktree(&self, path: &Path, force: bool) -> Result<()> {
+        if let Some(commit) = self.unnamed_commit(path)? {
+            return Err(crate::Error::Refused(format!(
+                "{} has commits no branch has, such as {commit}. Make a branch for them there, then remove it.",
+                path.display()
+            )));
+        }
+        self.remove_worktree_unchecked(path, force)
+    }
+
+    /// [`Self::remove_worktree`] without looking for commits only it
+    /// names: for a worktree just made, which has none of its own.
+    pub(crate) fn remove_worktree_unchecked(&self, path: &Path, force: bool) -> Result<()> {
         let mut args: Vec<String> = vec!["worktree".into(), "remove".into()];
         if force {
             args.push("--force".into());
@@ -245,8 +320,22 @@ impl Repository {
     /// Forgets worktrees whose folders were deleted.
     ///
     /// # Errors
-    /// When Git fails.
+    /// When Git fails, or one of them has commits nothing else names: see
+    /// [`Self::unnamed_commit`].
     pub fn prune_worktrees(&self) -> Result<()> {
+        let list = self.worktrees()?;
+        for (index, worktree) in list.iter().enumerate() {
+            // A locked one stays, whatever became of its folder.
+            if !worktree.prunable || worktree.locked.is_some() {
+                continue;
+            }
+            if let Some(commit) = self.unnamed_commit_of(&list, index)? {
+                return Err(crate::Error::Refused(format!(
+                    "The worktree that was in {} has commits no branch has, such as {commit}. Make a branch at that commit, then try again.",
+                    worktree.path.display()
+                )));
+            }
+        }
         let git = self.git();
         git.run(&git.command(["worktree", "prune"]).cwd(self.root()))?;
         Ok(())

@@ -138,3 +138,92 @@ fn locks_moves_and_repairs_worktrees() {
         .unwrap();
     assert!(!entry(&repository).prunable);
 }
+
+/// A worktree made detached (Bonsai's "a revision, detached") with commits
+/// made there: no branch has them, and its reflog goes with it. The
+/// confirmation says "Its branch and commits stay in this repository."
+#[test]
+fn removing_a_detached_worktree_keeps_its_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("a.txt"), "a\n").unwrap();
+    let g = git();
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        let mut all = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+        all.extend_from_slice(args);
+        g.run(&g.command(all).cwd(cwd))
+            .unwrap()
+            .stdout_lossy()
+            .trim()
+            .to_owned()
+    };
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "base"]);
+
+    let tryout = dir.path().join("repo-tryout");
+    repository
+        .add_worktree(&tryout, &NewWorktree::Detached("HEAD".into()))
+        .unwrap();
+    std::fs::write(tryout.join("a.txt"), "a day's work\n").unwrap();
+    run(&tryout, &["commit", "-qam", "A day's work"]);
+    let work = run(&tryout, &["rev-parse", "HEAD"]);
+
+    // Clean, so nothing asks twice.
+    let removed = repository.remove_worktree(&tryout, false);
+    let kept = run(&root, &["rev-list", "--all", "--reflog"])
+        .lines()
+        .any(|oid| oid == work);
+    assert!(
+        removed.is_err() || kept,
+        "the worktree was removed and nothing names commit {work} any more"
+    );
+    // The refusal names the commit and says what to do, forced or not.
+    let refused = removed.unwrap_err().to_string();
+    assert!(refused.contains("A day's work"), "{refused}");
+    assert!(refused.contains("Make a branch"), "{refused}");
+    assert!(repository.remove_worktree(&tryout, true).is_err());
+    run(&tryout, &["switch", "-qc", "tryout"]);
+    repository.remove_worktree(&tryout, false).unwrap();
+    assert!(!tryout.exists());
+}
+
+/// The same when only the folder went: forgetting the worktree would
+/// forget its commits.
+#[test]
+fn forgetting_a_missing_detached_worktree_keeps_its_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("a.txt"), "a\n").unwrap();
+    let g = git();
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        let mut all = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+        all.extend_from_slice(args);
+        g.run(&g.command(all).cwd(cwd))
+            .unwrap()
+            .stdout_lossy()
+            .trim()
+            .to_owned()
+    };
+    run(&root, &["add", "."]);
+    run(&root, &["commit", "-qm", "base"]);
+    let tryout = dir.path().join("repo-tryout");
+    repository
+        .add_worktree(&tryout, &NewWorktree::Detached("HEAD".into()))
+        .unwrap();
+    std::fs::write(tryout.join("a.txt"), "a day's work\n").unwrap();
+    run(&tryout, &["commit", "-qam", "A day's work"]);
+    let work = run(&tryout, &["rev-parse", "HEAD"]);
+    std::fs::remove_dir_all(&tryout).unwrap();
+
+    let refused = repository.prune_worktrees().unwrap_err().to_string();
+    assert!(refused.contains("A day's work"), "{refused}");
+    assert!(refused.contains(&work[..7]), "{refused}");
+    assert_eq!(repository.worktrees().unwrap().len(), 2);
+
+    // With a branch for them, it's forgotten.
+    run(&root, &["branch", "tryout", &work]);
+    repository.prune_worktrees().unwrap();
+    assert_eq!(repository.worktrees().unwrap().len(), 1);
+}

@@ -662,7 +662,7 @@ impl Repository {
         // Going back can fail too, such as for a file changed while
         // testing a commit: then nothing has moved.
         if let Err(error) = moved.and_then(|()| self.bisect_reset()) {
-            let _ = self.remove_worktree(path, true);
+            let _ = self.remove_worktree_unchecked(path, true);
             return Err(error);
         }
         Ok(())
