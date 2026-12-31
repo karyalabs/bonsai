@@ -1411,3 +1411,19 @@ fn auto_comment_character() {
         "#123 Fix login\n\nBody"
     );
 }
+
+#[test]
+fn a_second_cherry_pick_with_scissors_leaves_no_git_lines() {
+    let f = Fixture::new();
+    f.run(&["config", "commit.cleanup", "scissors"]);
+    two_picks_stopped_at_the_second(&f, "#123 Fix login\n\nBody", "second\n\nbody");
+    std::fs::write(f.root.join("one.txt"), "third").unwrap();
+    f.run(&["add", "one.txt"]);
+    f.repository
+        .resolve_operation(OperationAction::Continue)
+        .unwrap();
+    assert_eq!(
+        f.run(&["log", "-1", "--format=%B"]).trim_end(),
+        "second\n\nbody"
+    );
+}

@@ -121,13 +121,15 @@ impl Repository {
         let comment = comment.to_string();
         // No line of a message in the rebase starts with the character. The
         // next message of a cherry-pick may have one, so only its conflict
-        // list is Git's.
+        // list, and the line that cuts it off, are Git's.
         let from = if rebasing {
             Some(0)
         } else {
-            conflict_list(&message, comment.as_bytes())
-                .filter(|(_, with)| *with == comment.as_bytes())
-                .map(|(at, _)| at)
+            scissors_line(&message, comment.as_bytes()).or_else(|| {
+                conflict_list(&message, comment.as_bytes())
+                    .filter(|(_, with)| *with == comment.as_bytes())
+                    .map(|(at, _)| at)
+            })
         };
         let Some(from) = from else {
             return;
@@ -222,16 +224,7 @@ impl Repository {
         // With `commit.cleanup=scissors` the conflict list follows a line
         // that cuts the message, which Git heeds only with an editor open.
         // Without one it strips comments as ever, so the cut is made here.
-        let scissors = [prefix.as_bytes(), SCISSORS].concat();
-        let cut = message
-            .split_inclusive(|&b| b == b'\n')
-            .scan(0, |at, line| {
-                let start = *at;
-                *at += line.len();
-                Some((start, line))
-            })
-            .find(|(_, line)| line.trim_ascii_end() == scissors)
-            .map(|(at, _)| at);
+        let cut = scissors_line(&message, prefix.as_bytes());
         if let Some(at) = cut {
             message.truncate(at);
         }
@@ -251,6 +244,20 @@ impl Repository {
 /// The line `commit.cleanup=scissors` cuts a message at, without its
 /// comment character.
 const SCISSORS: &[u8] = b" ------------------------ >8 ------------------------";
+
+/// Where the line that cuts `message`, written with `prefix`, starts.
+fn scissors_line(message: &[u8], prefix: &[u8]) -> Option<usize> {
+    let scissors = [prefix, SCISSORS].concat();
+    message
+        .split_inclusive(|&b| b == b'\n')
+        .scan(0, |at, line| {
+            let start = *at;
+            *at += line.len();
+            Some((start, line))
+        })
+        .find(|(_, line)| line.trim_ascii_end() == scissors)
+        .map(|(at, _)| at)
+}
 
 #[cfg(test)]
 mod tests {
