@@ -465,3 +465,44 @@ fn says_when_a_branch_shares_no_history() {
         .to_string();
     assert!(refused.contains("shares no history"), "{refused}");
 }
+
+/// main has both copies, and the branch a commit of its own before them.
+#[test]
+fn copies_after_an_unrelated_commit_are_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = repo(root);
+    commit(root, "a", "one\n", "start");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "mine", "new\n", "Mine");
+    commit(root, "a", "two\n", "Second");
+    commit(root, "a", "three\n", "Third");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "b", "more\n", "Other work");
+    run(root, &["cherry-pick", "feature~1", "feature"]);
+    assert_eq!(
+        repository.rebase_elsewhere("feature", "main").unwrap(),
+        RebasedElsewhere::Done {
+            copied: 1,
+            skipped: 2
+        }
+    );
+}
+
+/// As a rebase does with the branch checked out.
+#[test]
+fn rebasing_elsewhere_carries_notes_that_follow_rewrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = repo(root);
+    run(root, &["config", "notes.rewriteRef", "refs/notes/commits"]);
+    commit(root, "a", "one\n", "start");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "mine", "new\n", "Mine");
+    run(root, &["notes", "add", "-m", "Reviewed by Grace"]);
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "b", "more\n", "Other work");
+    repository.rebase_elsewhere("feature", "main").unwrap();
+    let note = run(root, &["log", "-1", "--format=%N", "feature"]);
+    assert_eq!(note.trim(), "Reviewed by Grace");
+}

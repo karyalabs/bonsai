@@ -51,6 +51,8 @@ pub(crate) enum Copied {
         tip: String,
         copied: usize,
         skipped: usize,
+        /// Each copied commit and its copy.
+        pairs: Vec<(String, String)>,
     },
     Conflicts {
         position: usize,
@@ -133,6 +135,7 @@ impl Repository {
                 tip,
                 copied,
                 skipped,
+                ..
             } => {
                 if tip != old {
                     let what = if copied == 1 {
@@ -204,6 +207,8 @@ impl Repository {
         ])?;
         let (mut copies, mut oids) = (Vec::new(), Vec::new());
         let mut left_out = 0;
+        // What the branch's own commits changed so far.
+        let mut touched = std::collections::HashSet::new();
         for line in listed.lines() {
             let oid = line.trim_start_matches(['=', '>', '+']).to_owned();
             // Empty commits all look like copies of each other.
@@ -213,14 +218,36 @@ impl Repository {
             if copy {
                 copies.push(oid.clone());
             }
-            // One after a commit of the branch's own is replayed in its
-            // place, and left out there if it changes nothing: it may put
-            // back what that commit took away.
-            if copy && oids.is_empty() {
+            let changes = git
+                .run(
+                    &git.command([
+                        "diff-tree",
+                        "-r",
+                        "-z",
+                        "--root",
+                        "--no-renames",
+                        "--no-commit-id",
+                        "--name-only",
+                        oid.as_str(),
+                    ])
+                    .cwd(self.root()),
+                )?
+                .stdout;
+            let mut files = changes
+                .split(|&b| b == 0)
+                .filter(|file| !file.is_empty())
+                .map(<[u8]>::to_vec);
+            // One that changes a file a commit of the branch's own did
+            // before it is replayed in its place, and left out there if it
+            // changes nothing: it may put back what that commit took away.
+            if copy && !files.any(|file| touched.contains(&file)) {
                 left_out += 1;
-            } else {
-                oids.push(oid);
+                continue;
             }
+            if !copy {
+                touched.extend(files);
+            }
+            oids.push(oid);
         }
         if let Some(changed) = self.changed_copy(&base, &copies)? {
             let summary =
@@ -254,6 +281,7 @@ impl Repository {
                 tip,
                 copied,
                 skipped,
+                pairs,
             } => {
                 if tip != old {
                     self.text(&[
@@ -264,6 +292,7 @@ impl Repository {
                         &tip,
                         &old,
                     ])?;
+                    self.carry_notes_as_rebase(&pairs);
                 }
                 Ok(RebasedElsewhere::Done {
                     copied,
@@ -356,6 +385,25 @@ impl Repository {
         Ok((refname, old))
     }
 
+    /// Copies the notes of rewritten commits, each with its new id, as `git
+    /// rebase` does when `notes.rewriteRef` asks for it. Best effort: the
+    /// rewrite is done.
+    pub(crate) fn carry_notes_as_rebase(&self, pairs: &[(String, String)]) {
+        use std::fmt::Write as _;
+        let mut stdin = String::new();
+        for (old, new) in pairs {
+            let _ = writeln!(stdin, "{old} {new}");
+        }
+        if !stdin.is_empty() {
+            let git = self.git();
+            let _ = git.run(
+                &git.command(["notes", "copy", "--for-rewrite=rebase", "--stdin"])
+                    .cwd(self.root())
+                    .stdin(stdin),
+            );
+        }
+    }
+
     /// Copies `oids` (full ids, oldest first) onto `base`, each merged on
     /// with `merge-tree` and committed with `commit-tree`, keeping its
     /// author and message. Moves no ref.
@@ -385,6 +433,7 @@ impl Repository {
         }
         let mut tip = base.to_owned();
         let (mut copied, mut skipped) = (0, 0);
+        let mut pairs = Vec::new();
         for (index, oid) in oids.iter().enumerate() {
             let oid = oid.as_str();
             let parents = text(&["rev-list", "--parents", "-n", "1", oid])?;
@@ -463,12 +512,14 @@ impl Repository {
                     .cwd(self.root()),
             )?;
             made.stdout_lossy().trim().clone_into(&mut tip);
+            pairs.push((oid.to_owned(), tip.clone()));
             copied += 1;
         }
         Ok(Copied::Done {
             tip,
             copied,
             skipped,
+            pairs,
         })
     }
 }

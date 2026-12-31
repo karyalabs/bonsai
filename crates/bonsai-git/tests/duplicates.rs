@@ -107,6 +107,9 @@ fn a_copy_merged_in_earlier_comes_out_with_files_unchanged() {
     std::fs::write(dir.join("scratch"), "mine").unwrap();
     std::fs::write(dir.join("c"), "edited").unwrap();
 
+    run(dir, &["config", "notes.rewriteRef", "refs/notes/commits"]);
+    run(dir, &["notes", "add", "-m", "Reviewed by Grace"]);
+
     let found = repository.duplicate_commits("main").unwrap();
     assert_eq!(found.groups.len(), 1);
     assert_eq!(found.groups[0].copies.len(), 2);
@@ -115,6 +118,8 @@ fn a_copy_merged_in_earlier_comes_out_with_files_unchanged() {
     assert_eq!(found.fix, DuplicateFix::Rebuild);
 
     repository.remove_duplicate_commits("main", &found).unwrap();
+    let note = run(dir, &["log", "-1", "--format=%N"]);
+    assert_eq!(note.trim(), "Reviewed by Grace");
     assert_eq!(tree(dir), before);
     assert_eq!(
         std::fs::read_to_string(dir.join("build/out")).unwrap(),
