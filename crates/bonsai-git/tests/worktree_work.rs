@@ -166,7 +166,7 @@ fn says_a_worktree_has_set_aside_changes() {
             &git()
                 .command([
                     "-c",
-                    "sequence.editor=sed -i s/^pick/edit/",
+                    "sequence.editor=perl -pi -e s/^pick/edit/",
                     "rebase",
                     "-i",
                     "--autostash",
@@ -211,7 +211,7 @@ fn an_undo_that_meets_a_link_writes_nothing() {
 }
 
 fn rebase_at(w: &Path, editor: &str, args: &[&str]) {
-    let editor = format!("sequence.editor=sed -i {editor}");
+    let editor = format!("sequence.editor=perl -0pi -e '{editor}'");
     let mut full = vec!["-c", editor.as_str(), "rebase", "-i"];
     full.extend(args);
     run(w, &full);
@@ -231,7 +231,7 @@ fn forgetting_a_missing_worktree_keeps_what_a_rebase_set_aside() {
     .unwrap();
     commit_at(&w, "one");
     write(&w, "a", "uncommitted work\n");
-    rebase_at(&w, "-e s/^pick/edit/", &["--autostash", "HEAD^"]);
+    rebase_at(&w, "s/^pick/edit/m", &["--autostash", "HEAD^"]);
     run(&w, &["branch", "keep"]);
     fs::remove_dir_all(&w).unwrap();
     r.prune_worktrees().unwrap();
@@ -294,7 +294,7 @@ fn a_worktree_that_a_paused_rebase_moved_off_its_commits_stays() {
         .unwrap();
     commit_at(&w, "c1");
     commit_at(&w, "c2");
-    rebase_at(&w, "1ibreak", &["HEAD~2"]);
+    rebase_at(&w, r"s/^/break\n/", &["HEAD~2"]);
     let refused = r.remove_worktree(&w, true).unwrap_err().to_string();
     assert!(refused.contains("c2"), "{refused}");
 }
