@@ -8,17 +8,24 @@
 /// One pasted as it is can even hold a `/`: what comes before that then
 /// isn't a host and a port.
 fn authority_end(tail: &str) -> usize {
-    let space = tail.find(char::is_whitespace).unwrap_or(tail.len());
-    let mut hard = tail[..space].find('/').unwrap_or(space);
+    let mut hard = tail
+        .find(|c: char| c == '/' || c.is_whitespace())
+        .unwrap_or(tail.len());
     let closing = |text: &str| {
         text.match_indices(['\'', '"'])
             .map(|(at, _)| at)
             .find(|at| text[at + 1..].starts_with([',', ';', '>', ')', ']', '}']))
     };
-    let port = tail[..hard].split_once(':').map(|(_, port)| port);
-    if !tail[..hard].contains(['@', '\'', '"', '['])
-        && port.is_some_and(|port| port.bytes().any(|b| !b.is_ascii_digit()))
+    // Not a host and a port, so a user and a password.
+    let user_and_password = |text: &str| {
+        text.split_once(':')
+            .is_some_and(|(_, port)| port.bytes().any(|b| !b.is_ascii_digit()))
+    };
+    if tail[hard..].starts_with('/')
+        && !tail[..hard].contains(['@', '\'', '"', '['])
+        && user_and_password(&tail[..hard])
     {
+        let space = tail.find(char::is_whitespace).unwrap_or(tail.len());
         let word = closing(&tail[..space]).unwrap_or(space);
         if let Some(at) = tail[..word].rfind('@') {
             hard = tail[at..word].find('/').map_or(word, |slash| at + slash);
@@ -26,8 +33,8 @@ fn authority_end(tail: &str) -> usize {
     }
     let text = &tail[..hard];
     match (closing(text), text.find(['\'', '"'])) {
-        (Some(quote), _) => quote,
-        (None, Some(quote)) if !text[quote..].contains('@') => quote,
+        (Some(quote), _) if !user_and_password(&text[..quote]) => quote,
+        (_, Some(quote)) if !text[quote..].contains('@') => quote,
         _ => hard,
     }
 }
@@ -253,6 +260,20 @@ mod tests {
         assert_eq!(
             strip_userinfo("from 'https://example.com' by ada@example.org"),
             "from 'https://example.com' by ada@example.org"
+        );
+    }
+
+    #[test]
+    fn a_quote_before_punctuation_can_be_in_a_password() {
+        for password in ["a')b", "it',x", "it'>x", "a';b", "a\"}b"] {
+            assert_eq!(
+                redact(&format!("https://ada:{password}@example.com/app.git")),
+                "https://***@example.com/app.git"
+            );
+        }
+        assert_eq!(
+            redact("[\"https://example.com:80\",\"ada@example.org\"]"),
+            "[\"https://example.com:80\",\"ada@example.org\"]"
         );
     }
 
