@@ -406,6 +406,19 @@ impl Repository {
         scratch: Option<&ScratchObjects>,
         cancel: Option<&crate::CancelToken>,
     ) -> Result<Replayed> {
+        self.replay_run(git, base, (oid, oid), scratch, cancel)
+    }
+
+    /// [`Self::replay_commit`] for the commits from `first` to `last`, each
+    /// the parent of the next, as one change.
+    pub(crate) fn replay_run(
+        &self,
+        git: &crate::Git,
+        base: &str,
+        (first, last): (&str, &str),
+        scratch: Option<&ScratchObjects>,
+        cancel: Option<&crate::CancelToken>,
+    ) -> Result<Replayed> {
         let mut command = git
             .command([
                 "merge-tree",
@@ -413,9 +426,9 @@ impl Repository {
                 "-z",
                 "--name-only",
                 "--no-messages",
-                &format!("--merge-base={oid}^"),
+                &format!("--merge-base={first}^"),
                 base,
-                oid,
+                last,
             ])
             .cwd(self.root());
         if let Some(token) = cancel {

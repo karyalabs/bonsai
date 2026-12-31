@@ -156,12 +156,13 @@ impl Repository {
     }
 
     /// Rebases `branch`, a local branch that isn't checked out or in use
-    /// anywhere, onto `onto`, without switching to it. Like `git rebase
-    /// --reapply-cherry-picks onto branch`, its commits since `onto` are
-    /// replayed there with their authors and messages, less any that
-    /// change nothing there because `onto` already has their change, and
-    /// the branch moves once at the end. Nothing moves if a commit would
-    /// conflict. Hooks don't run.
+    /// anywhere, onto `onto`, without switching to it. Like `git rebase onto
+    /// branch`, its commits since `onto` (less any `onto` already has a copy
+    /// of) are replayed there with their authors and messages, and the
+    /// branch moves once at the end. Nothing moves if a commit would
+    /// conflict, or if `onto` changed or undid something since it took a
+    /// copy: the branch may be the only place that still has it. Hooks
+    /// don't run.
     ///
     /// # Errors
     /// As [`Self::pick_onto`]; when `onto` isn't a commit; and when the
@@ -181,17 +182,33 @@ impl Repository {
         if self.is_ancestor(&base, &old) {
             return Ok(RebasedElsewhere::UpToDate);
         }
-        // A commit `onto` has a copy of is replayed too, and left out only
-        // if it changes nothing there. One `onto` took and then undid
-        // still changes something, so it stays on the branch.
+        // `=` marks a commit `onto` has a copy of, `>` one it lacks.
         let listed = self.text(&[
             "rev-list",
             "--reverse",
             "--topo-order",
             "--no-merges",
-            &format!("{base}..{old}"),
+            "--right-only",
+            "--cherry-mark",
+            &format!("{base}...{old}"),
         ])?;
-        let oids: Vec<String> = listed.lines().map(str::to_owned).collect();
+        let (copies, own): (Vec<&str>, Vec<&str>) =
+            listed.lines().partition(|line| line.starts_with('='));
+        let ids = |marked: Vec<&str>| -> Vec<String> {
+            marked
+                .into_iter()
+                .map(|line| line.trim_start_matches(['=', '>', '+']).to_owned())
+                .collect()
+        };
+        let (copies, oids) = (ids(copies), ids(own));
+        if let Some(changed) = self.changed_copy(&base, &copies)? {
+            let summary =
+                self.text(&["log", "-1", "--no-show-signature", "--format=%s", &changed])?;
+            let onto = onto.trim_start_matches("refs/heads/");
+            return Err(Error::Refused(format!(
+                "{onto} has a copy of “{summary}” but changed or undid it since, so leaving it out could lose it. {branch} didn't change: switch to it and rebase there to choose."
+            )));
+        }
         let root =
             format!("Switch to {branch} to rebase it, since it shares no history with {onto}.");
         let hints = CopyHints {
@@ -227,9 +244,45 @@ impl Repository {
                         &old,
                     ])?;
                 }
-                Ok(RebasedElsewhere::Done { copied, skipped })
+                Ok(RebasedElsewhere::Done {
+                    copied,
+                    skipped: skipped + copies.len(),
+                })
             }
         }
+    }
+
+    /// The first of `copies` (full ids, oldest first), commits `base` took
+    /// copies of, whose change isn't all on `base` any more. Commits that
+    /// follow each other are tried as one, since a later one can change the
+    /// same lines again.
+    fn changed_copy(&self, base: &str, copies: &[String]) -> Result<Option<String>> {
+        let tree = self.text(&["rev-parse", &format!("{base}^{{tree}}")])?;
+        let same = |first: &str, last: &str| -> Result<bool> {
+            Ok(matches!(
+                self.replay_run(self.git(), base, (first, last), None, None)?,
+                Replayed::Tree(replayed) if replayed == tree
+            ))
+        };
+        let mut rest = copies;
+        while let Some(first) = rest.first() {
+            let mut length = 1;
+            while let Some(next) = rest.get(length)
+                && self.text(&["rev-parse", &format!("{next}^")])? == rest[length - 1]
+            {
+                length += 1;
+            }
+            let (run, after) = rest.split_at(length);
+            if !same(first, &run[length - 1])? {
+                for copy in run {
+                    if !same(copy, copy)? {
+                        return Ok(Some(copy.clone()));
+                    }
+                }
+            }
+            rest = after;
+        }
+        Ok(None)
     }
 
     /// Git's output for `args`, trimmed.
