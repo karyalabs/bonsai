@@ -309,3 +309,146 @@ fn reads_a_prune_dry_run() {
         (0, 0)
     );
 }
+
+/// A dropped stash is still recoverable (Dropped Stashes, undo), but
+/// freeing Git LFS space must not delete the only copy of its LFS file.
+#[test]
+fn prune_keeps_the_lfs_file_of_a_dropped_stash() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = dir.path().join("server.git");
+    run(dir.path(), &["init", "-q", "--bare", "server.git"]);
+    let root = dir.path().join("work");
+    std::fs::create_dir_all(&root).unwrap();
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    if repository.lfs_version().is_none() {
+        eprintln!("Git LFS isn't installed; skipping");
+        return;
+    }
+    for (key, value) in [
+        ("user.name", "Ada Lovelace"),
+        ("user.email", "ada@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(&root, &["config", key, value]);
+    }
+    repository.lfs_track("*.bin").unwrap();
+    run(&root, &["commit", "-qm", "Store binaries with LFS"]);
+    std::fs::write(root.join("model.bin"), "weights 1\n".repeat(1000)).unwrap();
+    run(&root, &["add", "model.bin"]);
+    run(&root, &["commit", "-qm", "Model 1"]);
+    let url = format!("file://{}", server.display());
+    run(&root, &["remote", "add", "origin", &url]);
+    run(&root, &["push", "-q", "origin", "main"]);
+
+    // Work in progress on the LFS file, stashed: never committed or pushed.
+    let work = "work in progress\n".repeat(1000);
+    std::fs::write(root.join("model.bin"), &work).unwrap();
+    repository.stash_save("half-done model", false).unwrap();
+    let stash = bonsai_git::Oid::new(run(&root, &["rev-parse", "refs/stash"]).trim());
+    let pointer = run(&root, &["cat-file", "blob", "refs/stash:model.bin"]);
+    let oid = bonsai_git::parse_lfs_pointer(&pointer).unwrap().oid;
+    let object = root
+        .join(".git/lfs/objects")
+        .join(&oid[..2])
+        .join(&oid[2..4])
+        .join(&oid);
+    assert!(object.is_file());
+
+    // Dropped by mistake. Bonsai still lists it to put back.
+    repository.stash_drop(0, &stash).unwrap();
+    let dropped = repository.dropped_stashes().unwrap();
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+
+    // Optimize > free Git LFS space.
+    repository.lfs_prune(None).unwrap();
+
+    // The server never had it, so this was the only copy.
+    assert!(
+        !server.join("lfs/objects").join(&oid[..2]).join(&oid[2..4]).join(&oid).exists()
+    );
+    repository.restore_dropped_stash(&dropped[0]).unwrap();
+    let popped = git().run_unchecked(&git().command(["stash", "pop", "-q"]).cwd(&root));
+    let restored = std::fs::read_to_string(root.join("model.bin")).unwrap_or_default();
+    assert!(
+        object.is_file() && restored == work,
+        "the dropped stash's LFS file is gone: object exists = {}, pop = {:?}, model.bin starts {:?}",
+        object.is_file(),
+        popped.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()),
+        &restored[..restored.len().min(60)],
+    );
+}
+
+/// An unpushed commit kept by a ref outside branches, tags and
+/// remotes (a tool's `refs/wip/*`, `refs/original/*`, a hand-made backup
+/// ref), old enough that Git has expired its reflog entries. Git LFS
+/// calls its file unreachable and would delete it without asking the
+/// server, so it is set aside.
+#[test]
+fn prune_keeps_the_lfs_file_of_an_unpushed_commit_on_another_ref() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = dir.path().join("server.git");
+    run(dir.path(), &["init", "-q", "--bare", "server.git"]);
+    let root = dir.path().join("work");
+    std::fs::create_dir_all(&root).unwrap();
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    if repository.lfs_version().is_none() {
+        eprintln!("Git LFS isn't installed; skipping");
+        return;
+    }
+    for (key, value) in [
+        ("user.name", "Ada Lovelace"),
+        ("user.email", "ada@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(&root, &["config", key, value]);
+    }
+    repository.lfs_track("*.bin").unwrap();
+    run(&root, &["commit", "-qm", "Store binaries with LFS"]);
+    std::fs::write(root.join("model.bin"), "weights 1\n".repeat(1000)).unwrap();
+    run(&root, &["add", "model.bin"]);
+    run(&root, &["commit", "-qm", "Model 1"]);
+    let url = format!("file://{}", server.display());
+    run(&root, &["remote", "add", "origin", &url]);
+    run(&root, &["push", "-q", "origin", "main"]);
+
+    // Long ago: an experiment committed, kept under refs/wip, its branch
+    // deleted.
+    let long_ago = |args: &[&str]| {
+        git()
+            .run(
+                &git()
+                    .command(args.iter().copied())
+                    .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+                    .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+                    .cwd(&root),
+            )
+            .unwrap();
+    };
+    long_ago(&["switch", "-qc", "experiment"]);
+    std::fs::write(root.join("model.bin"), "experiment\n".repeat(1000)).unwrap();
+    long_ago(&["commit", "-qam", "Experiment"]);
+    long_ago(&["update-ref", "refs/wip/experiment", "HEAD"]);
+    long_ago(&["switch", "-q", "main"]);
+    long_ago(&["branch", "-qD", "experiment"]);
+    // What `git gc` does by itself: entries older than 90 days go.
+    run(&root, &["reflog", "expire", "--all"]);
+    let pointer = run(&root, &["cat-file", "blob", "refs/wip/experiment:model.bin"]);
+    let oid = bonsai_git::parse_lfs_pointer(&pointer).unwrap().oid;
+    let object = root
+        .join(".git/lfs/objects")
+        .join(&oid[..2])
+        .join(&oid[2..4])
+        .join(&oid);
+    assert!(object.is_file());
+
+    repository.lfs_prune(None).unwrap();
+
+    assert!(
+        !server.join("lfs/objects").join(&oid[..2]).join(&oid[2..4]).join(&oid).exists(),
+        "the server never had it"
+    );
+    assert!(
+        object.is_file(),
+        "refs/wip/experiment still has the commit, but its LFS file is gone from the only place it was"
+    );
+}

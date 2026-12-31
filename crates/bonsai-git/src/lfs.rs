@@ -227,9 +227,10 @@ fn parse_lfs_size(text: &str) -> Option<u64> {
     Some((number * scale).round() as u64)
 }
 
-/// Where files only reflogs still reach wait, next to Git LFS's
-/// `objects` folder, while Git LFS prunes: it ignores reflogs, and
-/// Bonsai's undo can bring those commits back.
+/// Where files no branch, tag or remote-tracking ref reaches wait, next
+/// to Git LFS's `objects` folder, while Git LFS prunes: it would delete
+/// them without asking the server, and Bonsai's undo and recovery can
+/// bring their commits back.
 const SET_ASIDE: &str = "bonsai-kept";
 
 fn set_aside_dir(media: &Path) -> PathBuf {
@@ -736,9 +737,11 @@ impl Repository {
             }
             let dry = self.git().run(&command)?;
             let (count, size) = parse_prune_dry_run(&dry.stdout_lossy());
-            // Git LFS counts files only reflogs reach, which a prune keeps.
+            // Git LFS counts files a prune sets aside and keeps. It leaves
+            // out some of them itself, such as a stash's, so this can come
+            // out lower than what a prune frees, never higher.
             let (kept, kept_bytes) = self
-                .reflog_only_lfs_oids(cancel)?
+                .set_aside_lfs_oids(cancel)?
                 .iter()
                 .filter_map(|oid| std::fs::metadata(object_path(&media, oid)).ok())
                 .fold((0, 0), |(n, bytes), meta| (n + 1, bytes + meta.len()));
@@ -774,13 +777,16 @@ impl Repository {
             .filter(|dir| !dir.as_os_str().is_empty()))
     }
 
-    /// The LFS files that commits Git LFS doesn't keep files for, but
-    /// Bonsai's undo can bring back, use: commits only reflogs, a detached
-    /// HEAD or Bonsai's own backups reach, and no branch, tag or
-    /// remote-tracking ref does. Lists more, at worst, never fewer, and
-    /// fails rather than return a short list.
-    fn reflog_only_lfs_oids(&self, cancel: Option<crate::CancelToken>) -> Result<Vec<String>> {
-        let run = |args: &[&str], stdin: Option<Vec<u8>>| {
+    /// The LFS files Git LFS would delete without asking the server, or
+    /// that undo can bring back: the ones no branch, tag or remote-tracking
+    /// ref reaches, but something else still does. That is commits only
+    /// reflogs, a detached HEAD, Bonsai's own backups or any other ref
+    /// reach, staged files, and objects nothing points to any more (a
+    /// dropped stash, a lost commit, a file staged and then replaced),
+    /// which Git itself keeps for a while. Lists more, at worst, never
+    /// fewer, and fails rather than return a short list.
+    fn set_aside_lfs_oids(&self, cancel: Option<crate::CancelToken>) -> Result<Vec<String>> {
+        let command = |args: &[&str], stdin: Option<Vec<u8>>| {
             // A partial clone mustn't download what it left on the server.
             let mut command = self
                 .git()
@@ -793,7 +799,12 @@ impl Repository {
             if let Some(cancel) = cancel.clone() {
                 command = command.cancel(cancel);
             }
-            self.git().run(&command).map(|output| output.stdout)
+            command
+        };
+        let run = |args: &[&str], stdin: Option<Vec<u8>>| {
+            self.git()
+                .run(&command(args, stdin))
+                .map(|output| output.stdout)
         };
         let mut args = vec![
             "rev-list",
@@ -802,14 +813,42 @@ impl Repository {
             "--missing=allow-any",
             "--filter=blob:limit=1025",
             "--reflog",
-            "--glob=refs/bonsai/*",
+            "--all",
+            "--indexed-objects",
         ];
         // Not on a branch yet, there's no HEAD to start from.
         if run(&["rev-parse", "-q", "--verify", "HEAD^{commit}"], None).is_ok() {
             args.push("HEAD");
         }
         args.extend(["--not", "--branches", "--tags", "--remotes"]);
-        let objects = run(&args, None)?;
+        let mut objects = run(&args, None)?;
+        // Objects nothing points to. A damaged repository makes fsck fail,
+        // but it still lists what it found.
+        let fsck = self.git().run_unchecked(
+            &command(
+                &[
+                    "fsck",
+                    "--unreachable",
+                    "--connectivity-only",
+                    "--no-progress",
+                ],
+                None,
+            )
+            .env("LC_ALL", "C")
+            .env("LANGUAGE", "C"),
+        )?;
+        if !fsck.status.success() && fsck.stdout.is_empty() {
+            return Err(Error::Refused(format!(
+                "Git couldn't list the objects nothing points to: {}",
+                String::from_utf8_lossy(&fsck.stderr).trim()
+            )));
+        }
+        for line in fsck.stdout_lossy().lines() {
+            if let Some(oid) = line.strip_prefix("unreachable blob ") {
+                objects.extend_from_slice(oid.trim().as_bytes());
+                objects.push(b'\n');
+            }
+        }
         if objects.trim_ascii().is_empty() {
             return Ok(Vec::new());
         }
@@ -862,7 +901,8 @@ impl Repository {
         Ok(oids)
     }
 
-    /// Moves the files only reflogs reach out of Git LFS's sight until the
+    /// Moves the files no branch, tag or remote-tracking ref reaches
+    /// ([`Self::set_aside_lfs_oids`]) out of Git LFS's sight until the
     /// returned guard drops. Refuses while another run holds them.
     fn set_reflog_files_aside<'a>(
         &self,
@@ -875,7 +915,7 @@ impl Repository {
             ));
         };
         restore_set_aside(media)?;
-        let oids = self.reflog_only_lfs_oids(cancel)?;
+        let oids = self.set_aside_lfs_oids(cancel)?;
         let guard = SetAside { media, _lock: lock };
         let aside = set_aside_dir(media);
         for oid in &oids {
@@ -915,10 +955,13 @@ impl Repository {
     }
 
     /// Deletes local copies of LFS files that only old, pushed commits
-    /// use (`git lfs prune --verify-remote`): files of recent commits,
-    /// unpushed ones, stashes, other worktrees and commits only reflogs
-    /// (and so undo) still reach stay, and each file is checked to be on
-    /// the server first.
+    /// use (`git lfs prune --verify-remote`). Files of recent commits,
+    /// unpushed ones, stashes and other worktrees stay. So does every
+    /// file no branch, tag or remote-tracking ref reaches: Git LFS would
+    /// delete those without asking the server, so they are set aside
+    /// first ([`Self::set_aside_lfs_oids`]). Git LFS asks the server for
+    /// each file it deletes. It can't ask a remote that is a folder on
+    /// this computer, and takes a pushed commit's files to be there.
     ///
     /// # Errors
     /// When pruning isn't safe here, or the server can't be reached or
