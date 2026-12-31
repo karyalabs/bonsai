@@ -205,10 +205,13 @@ fn changes_a_submodules_url_and_branch_and_syncs_a_pulled_url() {
 #[test]
 fn edits_a_submodule_named_apart_from_its_path() {
     let dir = tempfile::tempdir().unwrap();
-    let library = dir.path().join("library");
+    // Git resolves a relative URL from where the repository really is, and
+    // a Mac's temporary folder is behind a link.
+    let base = dir.path().canonicalize().unwrap();
+    let library = base.join("library");
     repo(&library);
     run(&library, &["commit", "-q", "--allow-empty", "-m", "One"]);
-    let app = dir.path().join("app");
+    let app = base.join("app");
     let repository = repo(&app);
     run(
         &app,
@@ -230,7 +233,7 @@ fn edits_a_submodule_named_apart_from_its_path() {
     assert_eq!(submodule.name, "my parser.v2");
     assert_eq!(
         submodule.local_url.as_deref(),
-        Some(dir.path().join("elsewhere").to_str().unwrap())
+        Some(base.join("elsewhere").to_str().unwrap())
     );
     assert_eq!(submodule.url.as_deref(), Some("../elsewhere"));
     assert_eq!(submodule.branch.as_deref(), Some("dev"));
