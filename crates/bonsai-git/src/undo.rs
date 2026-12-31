@@ -654,11 +654,30 @@ impl Repository {
             path: full.clone(),
             source,
         };
+        // Never through a link: it can lead out of the work tree.
+        let mut folder = self.root().to_path_buf();
+        for part in file.path.parent().into_iter().flat_map(Path::components) {
+            folder.push(part);
+            if folder.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                return Err(Error::Refused(format!(
+                    "{} is a link now, so {} can't be put back inside it.",
+                    folder
+                        .strip_prefix(self.root())
+                        .unwrap_or(&folder)
+                        .display(),
+                    file.path.display()
+                )));
+            }
+        }
         match &file.blob {
             Some(blob) => {
                 let bytes = self.undo_git(["cat-file", "blob", blob.as_str()])?.stdout;
                 if let Some(parent) = full.parent() {
                     std::fs::create_dir_all(parent).map_err(io)?;
+                }
+                // The file takes a link's place, rather than its target's.
+                if full.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                    std::fs::remove_file(&full).map_err(io)?;
                 }
                 std::fs::write(&full, bytes).map_err(io)?;
                 set_executable(&full, file.executable).map_err(io)?;
