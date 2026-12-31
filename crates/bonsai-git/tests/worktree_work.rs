@@ -388,3 +388,35 @@ fn an_undo_that_meets_a_folder_or_file_writes_nothing() {
         assert_eq!(read(&root, "n/idea"), "idea\n");
     }
 }
+
+/// `git gc` removed what the rebase set aside: nothing is left to keep.
+#[test]
+fn forgets_a_missing_worktree_whose_set_aside_changes_are_gone() {
+    let (d, root, r) = fixture(&["a"]);
+    let w = d.path().join("w");
+    r.add_worktree(
+        &w,
+        &NewWorktree::NewBranch {
+            name: "t".into(),
+            start: None,
+        },
+    )
+    .unwrap();
+    commit_at(&w, "one");
+    write(&w, "a", "uncommitted work\n");
+    rebase_at(&w, "s/^pick/edit/m", &["--autostash", "HEAD^"]);
+    fs::remove_dir_all(&w).unwrap();
+    run(&root, &["reflog", "expire", "--expire=now", "--all"]);
+    run(
+        &root,
+        &[
+            "-c",
+            "gc.worktreePruneExpire=never",
+            "gc",
+            "-q",
+            "--prune=now",
+        ],
+    );
+    r.prune_worktrees().unwrap();
+    assert_eq!(run(&root, &["worktree", "list"]).lines().count(), 1);
+}

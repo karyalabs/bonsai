@@ -453,6 +453,14 @@ impl Repository {
                 let Ok(oid) = std::fs::read_to_string(record.join(file)) else {
                     continue;
                 };
+                // One `git gc` removed can't be kept, nor anything else in it.
+                let there = git.run_unchecked(
+                    &git.command(["cat-file", "-e", &format!("{}^{{commit}}", oid.trim())])
+                        .cwd(self.root()),
+                )?;
+                if !there.status.success() {
+                    continue;
+                }
                 let message = format!("Set aside in {}", worktree.path.display());
                 git.run(
                     &git.command(["stash", "store", "-m", message.as_str(), oid.trim()])
