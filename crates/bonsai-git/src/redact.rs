@@ -138,9 +138,27 @@ fn hide_auth_user(line: &str) -> String {
     line.to_owned()
 }
 
+/// Hides the value in curl's `Added cookie name="value" for domain x`
+/// (also `Replaced cookie`), which it says for each cookie a server sets
+/// when `http.cookieFile` is on. The name and domain stay.
+fn hide_cookie(line: &str) -> Option<String> {
+    let info = line.find("Info: ")? + "Info: ".len();
+    let rest = &line[info..];
+    let named = ["Added cookie ", "Replaced cookie "]
+        .iter()
+        .find_map(|marker| rest.strip_prefix(marker))?;
+    let value = line.len() - named.len() + named.find("=\"")? + 2;
+    // The last one: a value can hold these words too.
+    let end = line[value..]
+        .rfind("\" for domain ")
+        .map_or(line.len(), |at| value + at);
+    Some(format!("{}<hidden>{}", &line[..value], &line[end..]))
+}
+
 /// Cleans traced Git output (`GIT_TRACE_CURL`, `ssh -v`) for showing: URL
-/// credentials hidden, and header values hidden except for headers known
-/// to be harmless, since a custom header can carry a token.
+/// credentials hidden, cookie values hidden, and header values hidden
+/// except for headers known to be harmless, since a custom header can
+/// carry a token.
 pub(crate) fn redact_trace(text: &str) -> String {
     text.lines()
         .map(|line| {
@@ -158,6 +176,9 @@ pub(crate) fn redact_trace(text: &str) -> String {
                 && !is_safe_header(name)
             {
                 return format!("{}<hidden>]", &line[..value_start]);
+            }
+            if let Some(hidden) = hide_cookie(line) {
+                return hidden;
             }
             redact(&hide_auth_user(line))
         })
@@ -220,6 +241,15 @@ mod tests {
         assert_eq!(
             super::redact_trace(trace),
             "== Info: [HTTP/2] [1] [authorization: <hidden>]\n== Info: [HTTP/2] [1] [:path: /a/b.git/info/refs]\n== Info: h2 [x-tok: <hidden>]\n== Info: h2h3 [cookie: <hidden>]\n== Info: h2h3 [user-agent: git/2.43]\n== Info: Server auth using Basic with user '***'"
+        );
+    }
+
+    #[test]
+    fn hides_cookie_values_curl_reports() {
+        let trace = "== Info: Added cookie sid=\"s3cret\" for domain x.com, path /, expire 0\n19:00:00.000000 http.c:845              == Info: Replaced cookie o=\"a\" for domain b\" for domain .x.com, path /, expire 1\n== Info: Added cookie jar";
+        assert_eq!(
+            super::redact_trace(trace),
+            "== Info: Added cookie sid=\"<hidden>\" for domain x.com, path /, expire 0\n19:00:00.000000 http.c:845              == Info: Replaced cookie o=\"<hidden>\" for domain .x.com, path /, expire 1\n== Info: Added cookie jar"
         );
     }
 
