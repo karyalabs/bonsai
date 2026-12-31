@@ -191,7 +191,7 @@ impl Repository {
         }
         // request-pull rewrites the address again (insteadOf) before
         // printing it.
-        let printed = read(&["ls-remote", "--get-url", &url])?;
+        let printed = read(&["ls-remote", "--get-url", "--", &url])?;
         let mut text = output.stdout_lossy();
         for address in [printed, url] {
             if !address.is_empty() {

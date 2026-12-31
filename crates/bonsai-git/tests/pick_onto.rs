@@ -286,3 +286,223 @@ fn keeps_a_commit_made_empty_on_purpose() {
         "Run CI"
     );
 }
+
+#[test]
+fn rebasing_elsewhere_refuses_to_drop_a_commit_the_target_undid() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    for (key, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(root, &["config", key, value]);
+    }
+    commit(root, "a", "one\n", "start");
+    // The branch's only work.
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "feature.txt", "the feature\n", "Add the feature");
+    let feature = run(root, &["rev-parse", "HEAD"]);
+    // main took a copy of it early, then backed it out to wait for a release.
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "b", "more\n", "Other work");
+    run(root, &["cherry-pick", &feature]);
+    run(root, &["revert", "--no-edit", "HEAD"]);
+    assert!(!root.join("feature.txt").exists());
+
+    // What a rebase here says it would lose: the preview marks the copy
+    // as one main undid.
+    run(root, &["switch", "-q", "feature"]);
+    let preview = repository.rebase_preview("main", None).unwrap();
+    assert_eq!(preview.changed_copies().count(), 1, "{preview:#?}");
+    run(root, &["switch", "-q", "main"]);
+
+    // Rebasing the branch from main, without switching to it, offers no
+    // such choice.
+    let refused = repository.rebase_elsewhere("feature", "main").unwrap_err();
+    assert!(refused.to_string().contains("Add the feature"), "{refused}");
+    assert_eq!(run(root, &["rev-parse", "feature"]), feature);
+}
+
+fn repo(root: &Path) -> Repository {
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    for (key, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(root, &["config", key, value]);
+    }
+    repository
+}
+
+/// main took both of the branch's commits, which build on each other, and
+/// changed nothing since (as "Rebase and merge" on a server does).
+#[test]
+fn two_commits_the_target_has_unchanged_are_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = repo(root);
+    commit(root, "a", "one\n", "start");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "a", "two\n", "Second");
+    commit(root, "a", "three\n", "Third");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "b", "more\n", "Other work");
+    run(root, &["cherry-pick", "feature~1", "feature"]);
+    run(root, &["switch", "-q", "feature"]);
+    commit(root, "c", "new\n", "New work");
+    run(root, &["switch", "-q", "main"]);
+    assert_eq!(
+        repository.rebase_elsewhere("feature", "main").unwrap(),
+        RebasedElsewhere::Done {
+            copied: 1,
+            skipped: 2
+        }
+    );
+}
+
+/// main took the commit, then changed those lines again.
+#[test]
+fn a_copy_the_target_built_on_is_the_persons_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = repo(root);
+    commit(root, "a", "one\n", "start");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "a", "two\n", "Second");
+    commit(root, "c", "new\n", "New work");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "b", "more\n", "Other work");
+    run(root, &["cherry-pick", "feature~1"]);
+    commit(root, "a", "two and a half\n", "Polish");
+    let before = run(root, &["rev-parse", "feature"]);
+    assert!(repository.rebase_elsewhere("feature", "main").is_err());
+    assert_eq!(run(root, &["rev-parse", "feature"]), before);
+}
+
+/// main took the commit, then moved the line it added.
+#[test]
+fn a_line_the_target_moved_isnt_added_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = repo(root);
+    commit(root, "a", "1\n2\n3\n4\n5\n6\n7\n8\n9\n", "start");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(
+        root,
+        "a",
+        "1\n2\nadded\n3\n4\n5\n6\n7\n8\n9\n",
+        "Add a line",
+    );
+    commit(root, "c", "new\n", "New work");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "b", "more\n", "Other work");
+    run(root, &["cherry-pick", "feature~1"]);
+    commit(root, "a", "1\n2\n3\n4\n5\n6\n7\nadded\n8\n9\n", "Move it");
+    assert!(repository.rebase_elsewhere("feature", "main").is_err());
+    let text = run(root, &["show", "feature:a"]);
+    assert_eq!(text.matches("added").count(), 1, "{text}");
+}
+
+/// main took "Add f", which the branch then undid and did again.
+#[test]
+fn a_change_put_back_after_its_revert_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = repo(root);
+    commit(root, "a", "one\n", "start");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "f", "work\n", "Add f");
+    run(root, &["revert", "--no-edit", "HEAD"]);
+    commit(root, "f", "work\n", "Add f again");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "b", "more\n", "Other work");
+    run(root, &["cherry-pick", "feature~2"]);
+    repository.rebase_elsewhere("feature", "main").unwrap();
+    assert_eq!(run(root, &["show", "feature:f"]).trim(), "work");
+}
+
+#[test]
+fn an_empty_commit_isnt_a_copy_of_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = repo(root);
+    commit(root, "a", "one\n", "start");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "f", "work\n", "Add f");
+    run(
+        root,
+        &["commit", "-q", "--allow-empty", "-m", "Release notes"],
+    );
+    run(root, &["switch", "-q", "main"]);
+    run(
+        root,
+        &["commit", "-q", "--allow-empty", "-m", "Run CI again"],
+    );
+    assert_eq!(
+        repository.rebase_elsewhere("feature", "main").unwrap(),
+        RebasedElsewhere::Done {
+            copied: 2,
+            skipped: 0
+        }
+    );
+}
+
+#[test]
+fn says_when_a_branch_shares_no_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = repo(root);
+    commit(root, "a", "one\n", "start");
+    run(root, &["switch", "-q", "--orphan", "feature"]);
+    commit(root, "a", "one\n", "start again");
+    run(root, &["switch", "-q", "main"]);
+    let refused = repository
+        .rebase_elsewhere("feature", "main")
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("shares no history"), "{refused}");
+}
+
+/// main has both copies, and the branch a commit of its own before them.
+#[test]
+fn copies_after_an_unrelated_commit_are_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = repo(root);
+    commit(root, "a", "one\n", "start");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "mine", "new\n", "Mine");
+    commit(root, "a", "two\n", "Second");
+    commit(root, "a", "three\n", "Third");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "b", "more\n", "Other work");
+    run(root, &["cherry-pick", "feature~1", "feature"]);
+    assert_eq!(
+        repository.rebase_elsewhere("feature", "main").unwrap(),
+        RebasedElsewhere::Done {
+            copied: 1,
+            skipped: 2
+        }
+    );
+}
+
+/// As a rebase does with the branch checked out.
+#[test]
+fn rebasing_elsewhere_carries_notes_that_follow_rewrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = repo(root);
+    run(root, &["config", "notes.rewriteRef", "refs/notes/commits"]);
+    commit(root, "a", "one\n", "start");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "mine", "new\n", "Mine");
+    run(root, &["notes", "add", "-m", "Reviewed by Grace"]);
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "b", "more\n", "Other work");
+    repository.rebase_elsewhere("feature", "main").unwrap();
+    let note = run(root, &["log", "-1", "--format=%N", "feature"]);
+    assert_eq!(note.trim(), "Reviewed by Grace");
+}

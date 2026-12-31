@@ -14,6 +14,7 @@ mod borrowed;
 mod branch;
 mod clone;
 mod codeowners;
+mod comment_char;
 mod commit;
 mod commit_tests;
 mod compare;

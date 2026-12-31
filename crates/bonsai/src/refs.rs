@@ -1738,14 +1738,29 @@ impl RefsPanel {
         );
         self.run(
             name,
-            move |repository| match repository.remove_worktree(&path, force) {
-                Err(error) if !force && error.to_string().contains("--force") => {
+            move |repository| {
+                let ask = || {
                     if let Ok(mut slot) = slot.lock() {
-                        *slot = Some(RefDialog::RemoveWorktree { path, dirty: true });
+                        *slot = Some(RefDialog::RemoveWorktree {
+                            path: path.clone(),
+                            dirty: true,
+                        });
                     }
                     Ok(())
+                };
+                if !force && repository.worktree_hides_work(&path) {
+                    return ask();
                 }
-                result => result,
+                match repository.remove_worktree(&path, force) {
+                    // Git's own words. Bonsai's refusal can quote a commit
+                    // that has them in its summary.
+                    Err(error @ bonsai_git::Error::Failed { .. })
+                        if !force && error.to_string().contains("--force") =>
+                    {
+                        ask()
+                    }
+                    result => result,
+                }
             },
             cx,
         );
@@ -5516,7 +5531,7 @@ impl RefsPanel {
             },
             RefDialog::RemoveWorktree { path, dirty: true } => (
                 format!("{} has changes", path.file_name().unwrap_or_default().to_string_lossy()),
-                "It has uncommitted changes or untracked files. Removing it anyway deletes them for good."
+                "It has uncommitted changes, skipped or set aside ones included, or untracked files. Removing it anyway deletes them for good."
                     .to_owned(),
                 "Remove Anyway",
                 true,

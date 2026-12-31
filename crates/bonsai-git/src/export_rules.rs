@@ -451,7 +451,9 @@ impl Repository {
                 ".gitattributes is ignored here, so rules in it would never be committed. Take it out of .gitignore first.".to_owned(),
             ));
         }
-        let mut text = read_or_empty(&path)?;
+        // Kept as bytes: a line that isn't UTF-8 is written back as it was.
+        let mut bytes = read_bytes_or_empty(&path)?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
         let exists = text.trim_start_matches('\u{feff}').lines().any(|line| {
             parse_line(line).is_some_and(|line| {
@@ -465,14 +467,14 @@ impl Repository {
         if exists {
             return Ok(());
         }
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push_str(ending);
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.extend_from_slice(ending.as_bytes());
         }
-        text.push_str(&attribute_pattern(typed));
-        text.push(' ');
-        text.push_str(kind.attribute());
-        text.push_str(ending);
-        write_whole(&path, &text)
+        bytes.extend_from_slice(attribute_pattern(typed).as_bytes());
+        bytes.push(b' ');
+        bytes.extend_from_slice(kind.attribute().as_bytes());
+        bytes.extend_from_slice(ending.as_bytes());
+        write_whole(&path, &bytes)
     }
 
     /// The attributes file at `file` (from the top), refusing a link:
@@ -494,7 +496,8 @@ impl Repository {
     /// When the file changed since it was read, or can't be written.
     pub fn remove_export_rule(&self, rule: &ExportRule) -> Result<()> {
         let path = self.writable_attributes(&rule.file)?;
-        let text = read_or_empty(&path)?;
+        // Kept as bytes: a line that isn't UTF-8 is written back as it was.
+        let bytes = read_bytes_or_empty(&path)?;
         let changed = || {
             Error::Refused(format!(
                 "{} changed since it was read. The list is up to date now: try again.",
@@ -502,20 +505,29 @@ impl Repository {
             ))
         };
         // Each line with its ending, so the file keeps its own.
-        let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let mut lines: Vec<&[u8]> = bytes.split_inclusive(|&b| b == b'\n').collect();
         let ix = rule.line.checked_sub(1).ok_or_else(changed)?;
         let whole = *lines.get(ix).ok_or_else(changed)?;
-        let body = whole.trim_end_matches(['\n', '\r']);
+        let end = whole
+            .iter()
+            .rposition(|b| !matches!(b, b'\n' | b'\r'))
+            .map_or(0, |last| last + 1);
+        let body = &whole[..end];
         let ending = &whole[body.len()..];
-        let bom = if ix == 0 && body.starts_with('\u{feff}') {
+        let bom = if ix == 0 && body.starts_with("\u{feff}".as_bytes()) {
             '\u{feff}'.len_utf8()
         } else {
             0
         };
-        let parsed = parse_line(&body[bom..]).ok_or_else(changed)?;
-        if parsed.pattern != rule.pattern {
+        // The pattern as the list read it.
+        let shown = String::from_utf8_lossy(&body[bom..]);
+        if parse_line(&shown).ok_or_else(changed)?.pattern != rule.pattern {
             return Err(changed());
         }
+        // The same line with every byte in its own place, so the spans
+        // are places in the file's bytes.
+        let placed = byte_for_byte(&body[bom..]);
+        let parsed = parse_line(&placed).ok_or_else(changed)?;
         let Some((_, span)) = parsed
             .attributes
             .iter()
@@ -529,12 +541,15 @@ impl Repository {
         } else {
             // Just the attribute, and the space before it.
             let (start, end) = (span.start + bom, span.end + bom);
-            let before = body[..start].trim_end_matches([' ', '\t']);
-            next = format!("{before}{}{ending}", &body[end..]);
+            let kept = body[..start]
+                .iter()
+                .rposition(|b| !matches!(b, b' ' | b'\t'))
+                .map_or(0, |last| last + 1);
+            next = [&body[..kept], &body[end..], ending].concat();
             lines[ix] = &next;
         }
-        let out: String = lines.concat();
-        if out.trim().is_empty() && !self.is_tracked(&rule.file)? {
+        let out: Vec<u8> = lines.concat();
+        if String::from_utf8_lossy(&out).trim().is_empty() && !self.is_tracked(&rule.file)? {
             // Bonsai's own file, now empty: gone, as before.
             return std::fs::remove_file(&path).map_err(|source| Error::Io { path, source });
         }
@@ -552,9 +567,13 @@ impl Repository {
 }
 
 fn read_or_empty(path: &Path) -> Result<String> {
+    Ok(String::from_utf8_lossy(&read_bytes_or_empty(path)?).into_owned())
+}
+
+fn read_bytes_or_empty(path: &Path) -> Result<Vec<u8>> {
     match std::fs::read(path) {
-        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(source) => Err(Error::Io {
             path: path.to_path_buf(),
             source,
@@ -562,8 +581,19 @@ fn read_or_empty(path: &Path) -> Result<String> {
     }
 }
 
+/// `line` as text of the same length: each byte that isn't UTF-8 becomes
+/// a letter, so a place in the text is the same place in `line`.
+fn byte_for_byte(line: &[u8]) -> String {
+    let mut text = String::with_capacity(line.len());
+    for chunk in line.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(std::iter::repeat_n('x', chunk.invalid().len()));
+    }
+    text
+}
+
 /// Writes `text` to `path` whole or not at all, keeping its permissions.
-fn write_whole(path: &Path, text: &str) -> Result<()> {
+fn write_whole(path: &Path, text: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let next = path.with_file_name(".gitattributes.bonsai-new");
     // A link planted under that name goes first, so its target is never
@@ -573,7 +603,7 @@ fn write_whole(path: &Path, text: &str) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(&next)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|mut file| file.write_all(text))
         .and_then(|()| match std::fs::metadata(path) {
             Ok(meta) => std::fs::set_permissions(&next, meta.permissions()),
             Err(_) => Ok(()),

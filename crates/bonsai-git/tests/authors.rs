@@ -446,3 +446,32 @@ fn refuses_a_shallow_clone_or_a_detached_head_off_every_branch() {
         [PurgeBlocker::DetachedOffBranch]
     );
 }
+
+/// Notes are kept by commit hash, and the rewrite gives commits new ones,
+/// so each note is copied to the commit that replaced its own. The notes
+/// commits get the new identity too.
+#[test]
+fn notes_stay_on_their_commits_after_the_rewrite() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    run(root, &["notes", "add", "-m", "Reviewed by Grace", "main"]);
+    run(root, &["notes", "add", "-m", "Bob's first", "main~1"]);
+    let notes = "second by Ada Work <ada@corp.example>: Reviewed by Grace\n\nbob's work: Bob's first\n\nfirst: \n";
+    assert_eq!(run(root, &["log", "--format=%s: %N", "main"]), notes);
+
+    let work = Identity::new(WORK.0, WORK.1);
+    let home = Identity::new(HOME.0, HOME.1);
+    rewrite(&repository, &[work], &home);
+
+    assert_eq!(run(root, &["log", "--format=%s: %N", "main"]), notes);
+    assert_eq!(
+        run(
+            root,
+            &["log", "--format=%an <%ae>|%cn <%ce>", "refs/notes/commits"]
+        )
+        .lines()
+        .filter(|who| *who != "Ada <ada@home.example>|Ada <ada@home.example>")
+        .count(),
+        0
+    );
+}

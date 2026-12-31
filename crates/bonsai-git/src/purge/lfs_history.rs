@@ -304,9 +304,9 @@ impl Repository {
     /// Rewrites every local branch and tag so files matching `patterns`
     /// (each `*.ext`, any case) are stored with Git LFS, after writing a
     /// safety backup to `backup_dir`. `.gitattributes` in every commit
-    /// gets the patterns. Remote-tracking refs and stashes keep the old
-    /// history; the report lists the remote branches to force push. It
-    /// never pushes.
+    /// gets the patterns, and notes move to the rewritten commits.
+    /// Remote-tracking refs and stashes keep the old history; the report
+    /// lists the remote branches to force push. It never pushes.
     ///
     /// # Errors
     /// When something blocks a rewrite, Git LFS isn't installed, or the
@@ -396,13 +396,24 @@ impl Repository {
         let _ = std::fs::remove_file(&map_file);
         let map = match map {
             Ok(text) => read_object_map(&text),
-            Err(_) if !refs_before.keys().any(|r| r.starts_with("refs/remotes/")) => HashMap::new(),
+            Err(_)
+                if !refs_before
+                    .keys()
+                    .any(|r| r.starts_with("refs/remotes/") || r.starts_with("refs/notes/")) =>
+            {
+                HashMap::new()
+            }
             Err(error) => {
                 return Err(failed(Error::Refused(format!(
-                    "Git LFS didn't say which commits it rewrote, so Bonsai can't tell which remote branches to push: {error}"
+                    "Git LFS didn't say which commits it rewrote, so Bonsai can't tell which remote branches to push or move notes to their commits: {error}"
                 ))));
             }
         };
+        // When this fails, the rest still finishes, and says so at the end.
+        let notes = self.carry_notes(
+            map.iter().map(|(old, new)| (old.as_str(), new.as_str())),
+            None,
+        );
         let updates = remote_updates(&refs_before, &map);
         // Nothing else points at the rewritten remote commits until
         // they're pushed; keep them from a prune.
@@ -441,6 +452,7 @@ impl Repository {
         }
         // Snapshots of uncommitted work hold the old copies too.
         self.forget_local_history(&[]).map_err(failed)?;
+        notes.map_err(failed)?;
         let refs_after = self.refs().map_err(failed)?;
         Ok(LfsMigrateReport {
             backup,

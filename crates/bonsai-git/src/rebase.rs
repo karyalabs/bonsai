@@ -3,7 +3,7 @@
 
 use std::{ffi::OsString, fmt::Write as _, path::Path};
 
-use crate::{Error, Integration, Oid, Repository, Result};
+use crate::{Error, Integration, Oid, Repository, Result, comment_char::with_comment_char};
 
 /// What happens to one commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,6 +297,12 @@ pub fn amended_message(message: &str) -> Option<String> {
     (!rest.is_empty()).then(|| rest.to_owned())
 }
 
+/// The commits after `base` (`None`: all of them) up to HEAD, as Git
+/// names them.
+fn range_of(base: Option<&str>) -> String {
+    base.map_or_else(|| "HEAD".to_owned(), |base| format!("{base}..HEAD"))
+}
+
 /// Single-quotes `value` for the shell Git runs `exec` lines and editors in.
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
@@ -341,11 +347,12 @@ pub fn rebase_todo_running(
 /// The todo line that runs `run` after a commit, with the variables Git
 /// exports to exec lines unset: a command that runs Git in another
 /// repository, as test suites with Git fixtures do, would otherwise write
-/// into this one (`GIT_DIR` in a linked worktree).
+/// into this one (`GIT_DIR` in a linked worktree), or run with the settings
+/// Bonsai gives this rebase alone.
 fn test_line(run: &str) -> String {
     format!(
         "exec unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_EDITOR \
-         GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION; {run}\n"
+         GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION GIT_CONFIG_PARAMETERS; {run}\n"
     )
 }
 
@@ -800,7 +807,7 @@ impl Repository {
             None => args.push("--root".into()),
         }
         self.integrate_with(
-            args,
+            with_comment_char(args, self.rebase_comment_char(&[&range_of(base)])),
             &format!("cp {}", quote(&todo_file.to_string_lossy())),
             reflog_action,
         )
@@ -937,6 +944,7 @@ END { if (bad) exit 5; if (used != want) exit 3 }
             quote(&test_file.to_string_lossy()),
             quote(&script_file.to_string_lossy())
         );
+        let args = with_comment_char(args, self.rebase_comment_char(&[&range_of(base)]));
         match self.integrate_in(args, &editor, reflog_action, true) {
             Err(Error::Failed { record })
                 if self.in_progress().is_none()
@@ -1643,7 +1651,7 @@ mod tests {
             rebase_todo_running(Path::new("git"), &steps, dir.path(), Some(" make test ")).unwrap();
         let lines: Vec<&str> = todo.lines().collect();
         let exec = "exec unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_EDITOR \
-                    GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION; make test";
+                    GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION GIT_CONFIG_PARAMETERS; make test";
         let test = |n: usize| lines.iter().position(|l| *l == exec) == Some(n);
         // After a's fixup and new message, then after d.
         assert!(lines[4].contains("commit --amend"));

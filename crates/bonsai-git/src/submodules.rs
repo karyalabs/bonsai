@@ -264,11 +264,17 @@ impl Repository {
     /// Clones any missing submodules among `paths` (all when empty) and
     /// checks each out at its recorded commit, nested ones too.
     pub fn update_submodules(&self, paths: &[PathBuf]) -> Result<()> {
-        let mut args: Vec<std::ffi::OsString> =
-            ["submodule", "update", "--init", "--recursive", "--"]
-                .into_iter()
-                .map(Into::into)
-                .collect();
+        let mut args: Vec<std::ffi::OsString> = [
+            "--literal-pathspecs",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+            "--",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
         args.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
         self.submodule_git(args)?;
         Ok(())
@@ -278,10 +284,17 @@ impl Repository {
     /// default unless `.gitmodules` names one) and checks it out. The new
     /// commits show up as changes to commit.
     pub fn update_submodules_remote(&self, paths: &[PathBuf]) -> Result<()> {
-        let mut args: Vec<std::ffi::OsString> = ["submodule", "update", "--init", "--remote", "--"]
-            .into_iter()
-            .map(Into::into)
-            .collect();
+        let mut args: Vec<std::ffi::OsString> = [
+            "--literal-pathspecs",
+            "submodule",
+            "update",
+            "--init",
+            "--remote",
+            "--",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
         args.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
         self.submodule_git(args)?;
         Ok(())
@@ -369,10 +382,11 @@ impl Repository {
     /// when empty) at the URLs `.gitmodules` names now, as after pulling a
     /// change to them. Nested submodules keep theirs.
     pub fn sync_submodule_urls(&self, paths: &[PathBuf]) -> Result<()> {
-        let mut args: Vec<std::ffi::OsString> = ["submodule", "sync", "--quiet", "--"]
-            .into_iter()
-            .map(Into::into)
-            .collect();
+        let mut args: Vec<std::ffi::OsString> =
+            ["--literal-pathspecs", "submodule", "sync", "--quiet", "--"]
+                .into_iter()
+                .map(Into::into)
+                .collect();
         args.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
         self.submodule_git(args)?;
         Ok(())
@@ -382,14 +396,16 @@ impl Repository {
     /// entry and the recorded commit, staged and ready to commit.
     pub fn remove_submodule(&self, path: &Path) -> Result<()> {
         self.submodule_git([
-            std::ffi::OsStr::new("submodule"),
+            std::ffi::OsStr::new("--literal-pathspecs"),
+            "submodule".as_ref(),
             "deinit".as_ref(),
             "--force".as_ref(),
             "--".as_ref(),
             path.as_os_str(),
         ])?;
         self.submodule_git([
-            std::ffi::OsStr::new("rm"),
+            std::ffi::OsStr::new("--literal-pathspecs"),
+            "rm".as_ref(),
             "-q".as_ref(),
             "--force".as_ref(),
             "--".as_ref(),

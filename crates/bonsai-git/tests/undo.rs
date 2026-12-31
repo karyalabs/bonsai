@@ -187,3 +187,93 @@ fn undoes_amending_an_earlier_commit_keeping_the_changes_staged() {
         "b, amended\n"
     );
 }
+
+/// Bug hunt: undoing a discard writes the saved contents back to the path,
+/// not to whatever the link the discard put there points at.
+#[cfg(unix)]
+#[test]
+fn undoing_a_discard_doesnt_write_through_a_link_out_of_the_work_tree() {
+    let outer = tempfile::tempdir().unwrap();
+    let root = outer.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    for (key, value) in [
+        ("user.name", "Ada Lovelace"),
+        ("user.email", "ada@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(&root, &["config", key, value]);
+    }
+    // A settings file shared between checkouts, linked into this one.
+    let shared = outer.path().join("shared.yml");
+    std::fs::write(&shared, "shared: settings\n").unwrap();
+    std::os::unix::fs::symlink("../shared.yml", root.join("config.yml")).unwrap();
+    run(&root, &["add", "--all"]);
+    run(&root, &["commit", "-qm", "base"]);
+
+    // An editor or script that saves by replacing the file turns the link
+    // into a file of its own.
+    std::fs::remove_file(root.join("config.yml")).unwrap();
+    std::fs::write(root.join("config.yml"), "local: experiment\n").unwrap();
+    assert_eq!(status(&root), " T config.yml\n");
+
+    // Discard, the way the app runs it: back up, then restore.
+    let paths = [PathBuf::from("config.yml")];
+    let files = repository.back_up_files(&paths).unwrap();
+    repository.discard(&paths).unwrap();
+    assert!(
+        root.join("config.yml")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(status(&root), "");
+
+    // Undo it.
+    let undo = Undo {
+        name: "Discard".into(),
+        steps: vec![UndoStep::RestoreFiles { files }],
+    };
+    repository.apply_undo(&undo).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&shared).unwrap(),
+        "shared: settings\n",
+        "the undo overwrote a file outside the repository"
+    );
+    assert!(
+        root.join("config.yml")
+            .symlink_metadata()
+            .unwrap()
+            .is_file(),
+        "the undo didn't bring the discarded file back as a file"
+    );
+}
+
+/// A folder that became a link since the discard is refused, not followed.
+#[cfg(unix)]
+#[test]
+fn undoing_a_discard_refuses_a_folder_that_is_now_a_link() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    std::fs::create_dir(root.join("notes")).unwrap();
+    std::fs::write(root.join("notes/idea.txt"), "idea\n").unwrap();
+    let paths = [PathBuf::from("notes/idea.txt")];
+    let files = repository.back_up_files(&paths).unwrap();
+    repository.delete_untracked(&paths).unwrap();
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("idea.txt"), "theirs\n").unwrap();
+    let _ = std::fs::remove_dir(root.join("notes"));
+    std::os::unix::fs::symlink(elsewhere.path(), root.join("notes")).unwrap();
+
+    let undo = Undo {
+        name: "Discard".into(),
+        steps: vec![UndoStep::RestoreFiles { files }],
+    };
+    assert!(repository.apply_undo(&undo).is_err());
+    assert_eq!(
+        std::fs::read_to_string(elsewhere.path().join("idea.txt")).unwrap(),
+        "theirs\n"
+    );
+}

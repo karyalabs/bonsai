@@ -411,3 +411,66 @@ fn keeps_a_hand_set_conflict_style_on_save() {
         Some("diff3")
     );
 }
+
+/// The edit Repository Settings saves when the sheet is opened and only the
+/// name is typed: every other field as the sheet fills it from what it read
+/// (`RepoSettingsSheet::load` and `edit` in the app).
+fn edit_as_the_sheet_fills_it(repository: &Repository, name: &str) -> RepoSettingsEdit {
+    let settings = repository.repo_settings().unwrap();
+    let is_true = |v: &str| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1");
+    RepoSettingsEdit {
+        name: Some(name.to_owned()),
+        email: settings.email.local.clone(),
+        signing: settings.signing(),
+        key: settings.key.local.clone(),
+        prune: settings.prune.local.as_deref().map(is_true),
+        rerere: settings.rerere.local.as_deref().map(is_true),
+        update_refs: settings.update_refs.local.as_deref().map(is_true),
+        fsmonitor: settings.fsmonitor.local.as_deref().map(is_true),
+        show_base: settings.shows_base(),
+    }
+}
+
+#[test]
+fn saving_only_a_name_leaves_hand_written_settings_alone() {
+    let (dir, repository) = repo();
+    let run = |args: &[&str]| {
+        let git = git();
+        git.run(&git.command(args.iter().copied()).cwd(dir.path()))
+            .unwrap();
+    };
+    // Written by hand in .git/config, all valid for Git.
+    let by_hand = [
+        // S/MIME signing with gpgsm.
+        ("commit.gpgsign", "true"),
+        ("gpg.format", "x509"),
+        // Commits follow the global choice here; tags are never signed.
+        ("tag.gpgSign", "false"),
+        // Rerere itself is turned on globally; this repository stages
+        // what it resolves.
+        ("rerere.autoUpdate", "true"),
+        // A Watchman hook rather than the built-in monitor.
+        ("core.fsmonitor", ".git/hooks/query-watchman"),
+        ("core.untrackedCache", "keep"),
+    ];
+    for (key, value) in by_hand {
+        run(&["config", "--local", key, value]);
+    }
+    let edit = edit_as_the_sheet_fills_it(&repository, "Grace Hopper");
+    repository.apply_repo_settings(&edit).unwrap();
+    assert_eq!(
+        config(&repository, "user.name").as_deref(),
+        Some("Grace Hopper")
+    );
+    let changed: Vec<String> = by_hand
+        .iter()
+        .filter_map(|(key, value)| {
+            let now = config(&repository, key);
+            (now.as_deref() != Some(*value)).then(|| format!("{key}: {value} -> {now:?}"))
+        })
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "saving a new name rewrote settings nobody touched: {changed:#?}"
+    );
+}

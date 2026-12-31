@@ -241,7 +241,10 @@ impl Repository {
         })
     }
 
-    /// Writes `edit` to this repository's config.
+    /// Writes `edit` to this repository's config. Only a choice that differs
+    /// from what the config says now is written: a value set by hand that
+    /// the choices can't tell apart (such as `x509` signing, or a monitor
+    /// hook) stays as it is, and so do the settings that go with it.
     pub fn apply_repo_settings(&self, edit: &RepoSettingsEdit) -> Result<()> {
         let clean = |value: &Option<String>| {
             value
@@ -250,45 +253,52 @@ impl Repository {
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned)
         };
-        self.set_local_config("user.name", clean(&edit.name).as_deref())?;
-        self.set_local_config("user.email", clean(&edit.email).as_deref())?;
-        self.set_local_config("user.signingkey", clean(&edit.key).as_deref())?;
-        let (sign, format) = match edit.signing {
-            SigningChoice::Inherit => (None, None),
-            SigningChoice::Off => (Some("false"), None),
-            SigningChoice::OpenPgp => (Some("true"), Some("openpgp")),
-            SigningChoice::Ssh => (Some("true"), Some("ssh")),
-        };
-        self.set_local_config("commit.gpgsign", sign)?;
-        // Annotated tags follow commits, so a release tag is signed too.
-        self.set_local_config("tag.gpgSign", sign)?;
-        self.set_local_config("gpg.format", format)?;
-        self.set_local_config(
-            "fetch.prune",
-            edit.prune.map(|on| if on { "true" } else { "false" }),
-        )?;
-        // A remembered resolution is also staged, so the file leaves the
-        // conflicted list instead of waiting to be marked resolved.
-        let (rerere, autoupdate) = match edit.rerere {
-            None => (None, None),
-            Some(true) => (Some("true"), Some("true")),
-            Some(false) => (Some("false"), None),
-        };
-        self.set_local_config("rerere.enabled", rerere)?;
-        self.set_local_config("rerere.autoUpdate", autoupdate)?;
-        self.set_local_config(
-            "rebase.updateRefs",
-            edit.update_refs.map(|on| if on { "true" } else { "false" }),
-        )?;
-        // The untracked cache goes with the monitor: together they let
-        // status skip unchanged folders too.
-        let (fsmonitor, untracked) = match edit.fsmonitor {
-            None => (None, None),
-            Some(true) => (Some("true"), Some("true")),
-            Some(false) => (Some("false"), None),
-        };
-        self.set_local_config("core.fsmonitor", fsmonitor)?;
-        self.set_local_config("core.untrackedCache", untracked)?;
+        let now = self.repo_settings()?;
+        for (key, value, now) in [
+            ("user.name", &edit.name, &now.name),
+            ("user.email", &edit.email, &now.email),
+            ("user.signingkey", &edit.key, &now.key),
+        ] {
+            let value = clean(value);
+            if value != clean(&now.local) {
+                self.set_local_config(key, value.as_deref())?;
+            }
+        }
+        if edit.signing != now.signing() {
+            let (sign, format) = match edit.signing {
+                SigningChoice::Inherit => (None, None),
+                SigningChoice::Off => (Some("false"), None),
+                SigningChoice::OpenPgp => (Some("true"), Some("openpgp")),
+                SigningChoice::Ssh => (Some("true"), Some("ssh")),
+            };
+            self.set_local_config("commit.gpgsign", sign)?;
+            // Annotated tags follow commits, so a release tag is signed too.
+            self.set_local_config("tag.gpgSign", sign)?;
+            self.set_local_config("gpg.format", format)?;
+        }
+        let text = |on: Option<bool>| on.map(|on| if on { "true" } else { "false" });
+        let changed =
+            |choice: Option<bool>, now: &ConfigValue| choice != now.local.as_deref().map(is_true);
+        // What goes with a choice only when it's on.
+        let only_on = |on: Option<bool>| on.filter(|on| *on).map(|_| "true");
+        if changed(edit.prune, &now.prune) {
+            self.set_local_config("fetch.prune", text(edit.prune))?;
+        }
+        if changed(edit.rerere, &now.rerere) {
+            self.set_local_config("rerere.enabled", text(edit.rerere))?;
+            // A remembered resolution is also staged, so the file leaves the
+            // conflicted list instead of waiting to be marked resolved.
+            self.set_local_config("rerere.autoUpdate", only_on(edit.rerere))?;
+        }
+        if changed(edit.update_refs, &now.update_refs) {
+            self.set_local_config("rebase.updateRefs", text(edit.update_refs))?;
+        }
+        if changed(edit.fsmonitor, &now.fsmonitor) {
+            self.set_local_config("core.fsmonitor", text(edit.fsmonitor))?;
+            // The untracked cache goes with the monitor: together they let
+            // status skip unchanged folders too.
+            self.set_local_config("core.untrackedCache", only_on(edit.fsmonitor))?;
+        }
         // Leave a style the user set alone unless the choice changed: a
         // hand-set diff3 stays diff3, and an odd value isn't replaced.
         let current = self

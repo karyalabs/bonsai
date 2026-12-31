@@ -51,6 +51,8 @@ pub(crate) enum Copied {
         tip: String,
         copied: usize,
         skipped: usize,
+        /// Each copied commit and its copy.
+        pairs: Vec<(String, String)>,
     },
     Conflicts {
         position: usize,
@@ -133,6 +135,7 @@ impl Repository {
                 tip,
                 copied,
                 skipped,
+                ..
             } => {
                 if tip != old {
                     let what = if copied == 1 {
@@ -157,10 +160,12 @@ impl Repository {
 
     /// Rebases `branch`, a local branch that isn't checked out or in use
     /// anywhere, onto `onto`, without switching to it. Like `git rebase onto
-    /// branch`, its commits since `onto` (less any whose change `onto`
-    /// already has) are replayed there with their authors and messages, and
-    /// the branch moves once at the end. Nothing moves if a commit would
-    /// conflict. Hooks don't run.
+    /// branch`, its commits since `onto` (less any `onto` already has a copy
+    /// of) are replayed there with their authors and messages, and the
+    /// branch moves once at the end. Nothing moves if a commit would
+    /// conflict, or if `onto` changed or undid something since it took a
+    /// copy: the branch may be the only place that still has it. Hooks
+    /// don't run.
     ///
     /// # Errors
     /// As [`Self::pick_onto`]; when `onto` isn't a commit; and when the
@@ -180,28 +185,78 @@ impl Repository {
         if self.is_ancestor(&base, &old) {
             return Ok(RebasedElsewhere::UpToDate);
         }
-        let range = format!("{base}...{old}");
-        // Patch-equivalent commits on both sides cancel out, as in rebase.
+        let git = self.git();
+        let shared = git.run_unchecked(
+            &git.command(["merge-base", base.as_str(), old.as_str()])
+                .cwd(self.root()),
+        )?;
+        if !shared.status.success() {
+            return Err(Error::Refused(format!(
+                "Switch to {branch} to rebase it, since it shares no history with {onto}."
+            )));
+        }
+        // `=` marks a commit `onto` has a copy of, `>` one it lacks.
         let listed = self.text(&[
             "rev-list",
             "--reverse",
             "--topo-order",
             "--no-merges",
             "--right-only",
-            "--cherry-pick",
-            &range,
+            "--cherry-mark",
+            &format!("{base}...{old}"),
         ])?;
-        let oids: Vec<String> = listed.lines().map(str::to_owned).collect();
-        let all = self.text(&[
-            "rev-list",
-            "--count",
-            "--no-merges",
-            &format!("{base}..{old}"),
-        ])?;
-        let already = all
-            .parse::<usize>()
-            .unwrap_or_default()
-            .saturating_sub(oids.len());
+        let (mut copies, mut oids) = (Vec::new(), Vec::new());
+        let mut left_out = 0;
+        // What the branch's own commits changed so far.
+        let mut touched = std::collections::HashSet::new();
+        for line in listed.lines() {
+            let oid = line.trim_start_matches(['=', '>', '+']).to_owned();
+            // Empty commits all look like copies of each other.
+            let copy = line.starts_with('=')
+                && self.text(&["rev-parse", &format!("{oid}^{{tree}}")])?
+                    != self.text(&["rev-parse", &format!("{oid}^^{{tree}}")])?;
+            if copy {
+                copies.push(oid.clone());
+            }
+            let changes = git
+                .run(
+                    &git.command([
+                        "diff-tree",
+                        "-r",
+                        "-z",
+                        "--root",
+                        "--no-renames",
+                        "--no-commit-id",
+                        "--name-only",
+                        oid.as_str(),
+                    ])
+                    .cwd(self.root()),
+                )?
+                .stdout;
+            let mut files = changes
+                .split(|&b| b == 0)
+                .filter(|file| !file.is_empty())
+                .map(<[u8]>::to_vec);
+            // One that changes a file a commit of the branch's own did
+            // before it is replayed in its place, and left out there if it
+            // changes nothing: it may put back what that commit took away.
+            if copy && !files.any(|file| touched.contains(&file)) {
+                left_out += 1;
+                continue;
+            }
+            if !copy {
+                touched.extend(files);
+            }
+            oids.push(oid);
+        }
+        if let Some(changed) = self.changed_copy(&base, &copies)? {
+            let summary =
+                self.text(&["log", "-1", "--no-show-signature", "--format=%s", &changed])?;
+            let onto = onto.trim_start_matches("refs/heads/");
+            return Err(Error::Refused(format!(
+                "{onto} has a copy of “{summary}” but may have changed or undone it since, so leaving it out could lose it. {branch} didn't change: switch to it and rebase there to choose."
+            )));
+        }
         let root =
             format!("Switch to {branch} to rebase it, since it shares no history with {onto}.");
         let hints = CopyHints {
@@ -226,6 +281,7 @@ impl Repository {
                 tip,
                 copied,
                 skipped,
+                pairs,
             } => {
                 if tip != old {
                     self.text(&[
@@ -236,13 +292,47 @@ impl Repository {
                         &tip,
                         &old,
                     ])?;
+                    self.carry_notes_as_rebase(&pairs);
                 }
                 Ok(RebasedElsewhere::Done {
                     copied,
-                    skipped: skipped + already,
+                    skipped: skipped + left_out,
                 })
             }
         }
+    }
+
+    /// The first of `copies` (full ids, oldest first), commits `base` took
+    /// copies of, whose change isn't all on `base` any more. Commits that
+    /// follow each other are tried as one, since a later one can change the
+    /// same lines again.
+    fn changed_copy(&self, base: &str, copies: &[String]) -> Result<Option<String>> {
+        let tree = self.text(&["rev-parse", &format!("{base}^{{tree}}")])?;
+        let same = |first: &str, last: &str| -> Result<bool> {
+            Ok(matches!(
+                self.replay_run(self.git(), base, (first, last), None, None)?,
+                Replayed::Tree(replayed) if replayed == tree
+            ))
+        };
+        let mut rest = copies;
+        while let Some(first) = rest.first() {
+            let mut length = 1;
+            while let Some(next) = rest.get(length)
+                && self.text(&["rev-parse", &format!("{next}^")])? == rest[length - 1]
+            {
+                length += 1;
+            }
+            let (run, after) = rest.split_at(length);
+            if !same(first, &run[length - 1])? {
+                for copy in run {
+                    if !same(copy, copy)? {
+                        return Ok(Some(copy.clone()));
+                    }
+                }
+            }
+            rest = after;
+        }
+        Ok(None)
     }
 
     /// Git's output for `args`, trimmed.
@@ -295,6 +385,25 @@ impl Repository {
         Ok((refname, old))
     }
 
+    /// Copies the notes of rewritten commits, each with its new id, as `git
+    /// rebase` does when `notes.rewriteRef` asks for it. Best effort: the
+    /// rewrite is done.
+    pub(crate) fn carry_notes_as_rebase(&self, pairs: &[(String, String)]) {
+        use std::fmt::Write as _;
+        let mut stdin = String::new();
+        for (old, new) in pairs {
+            let _ = writeln!(stdin, "{old} {new}");
+        }
+        if !stdin.is_empty() {
+            let git = self.git();
+            let _ = git.run(
+                &git.command(["notes", "copy", "--for-rewrite=rebase", "--stdin"])
+                    .cwd(self.root())
+                    .stdin(stdin),
+            );
+        }
+    }
+
     /// Copies `oids` (full ids, oldest first) onto `base`, each merged on
     /// with `merge-tree` and committed with `commit-tree`, keeping its
     /// author and message. Moves no ref.
@@ -324,6 +433,7 @@ impl Repository {
         }
         let mut tip = base.to_owned();
         let (mut copied, mut skipped) = (0, 0);
+        let mut pairs = Vec::new();
         for (index, oid) in oids.iter().enumerate() {
             let oid = oid.as_str();
             let parents = text(&["rev-list", "--parents", "-n", "1", oid])?;
@@ -402,12 +512,14 @@ impl Repository {
                     .cwd(self.root()),
             )?;
             made.stdout_lossy().trim().clone_into(&mut tip);
+            pairs.push((oid.to_owned(), tip.clone()));
             copied += 1;
         }
         Ok(Copied::Done {
             tip,
             copied,
             skipped,
+            pairs,
         })
     }
 }

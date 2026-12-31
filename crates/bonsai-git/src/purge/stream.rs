@@ -17,6 +17,9 @@ pub(crate) struct Filtered {
     /// Each commit's original ID and the mark (or ID) that stands for it in
     /// the new history; `None` when nothing does.
     pub originals: Vec<(String, Option<String>)>,
+    /// The ones of those left out for having nothing left in them. What
+    /// stands for them is another commit, their parent.
+    pub left_out: BTreeSet<String>,
     /// Refs that end up with no commit and must be deleted.
     pub emptied_refs: Vec<String>,
     /// Blob IDs the dropped changes referred to.
@@ -349,6 +352,7 @@ impl Filter<'_> {
                 self.remap.insert(mark, target.clone());
             }
             if let Some(original) = original {
+                self.result.left_out.insert(original.clone());
                 self.result.originals.push((original, target.clone()));
             }
             self.emit_reset(&name, target.as_deref());

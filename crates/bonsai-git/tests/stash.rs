@@ -429,3 +429,35 @@ fn applies_a_stash_with_what_was_staged_staged_again() {
     assert!(error.to_string().contains("staged already"), "{error}");
     assert_eq!(status(root), "A  c.txt\n");
 }
+
+/// Bug hunt: the newest stash is the one most often renamed.
+#[test]
+fn renames_the_newest_stash() {
+    let (dir, repository) = repo();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    repository.stash_save("one", false).unwrap();
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+    repository.stash_save("two", false).unwrap();
+    let two = repository.snapshot().unwrap().stashes[0].clone();
+    assert_eq!(two.message, "On main: two");
+
+    let renamed = repository.stash_rename(two.index, &two.oid, &two.message, "second try");
+    let stashes = repository.snapshot().unwrap().stashes;
+    let messages: Vec<&str> = stashes.iter().map(|s| s.message.as_str()).collect();
+    assert_eq!(
+        (renamed.map_err(|e| e.to_string()), messages),
+        (Ok(()), vec!["On main: second try", "On main: one"])
+    );
+    assert_eq!(stashes[0].oid, two.oid);
+
+    // And the only stash there is.
+    repository.stash_drop(1, &stashes[1].oid).unwrap();
+    repository
+        .stash_rename(0, &two.oid, &stashes[0].message, "third try")
+        .unwrap();
+    let stashes = repository.snapshot().unwrap().stashes;
+    assert_eq!(stashes.len(), 1);
+    assert_eq!(stashes[0].message, "On main: third try");
+    assert_eq!(stashes[0].oid, two.oid);
+}

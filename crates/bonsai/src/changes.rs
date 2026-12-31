@@ -1066,10 +1066,7 @@ impl ChangesView {
                     reset: None,
                     irreversible: false,
                 },
-                move |repository| {
-                    repository.discard(&unstaged)?;
-                    repository.delete_untracked(&untracked)
-                },
+                move |repository| repository.discard_all(&unstaged, &untracked),
                 cx,
             );
         });

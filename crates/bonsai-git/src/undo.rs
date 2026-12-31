@@ -579,6 +579,21 @@ impl Repository {
                 _ => {}
             }
         }
+        // A step that changes the files can make room for these, so they
+        // are looked at when their turn comes then.
+        let files_change = steps.iter().any(|step| {
+            matches!(
+                step,
+                UndoStep::Switch { .. } | UndoStep::Reset { .. } | UndoStep::PopStash { .. }
+            )
+        });
+        for step in steps {
+            if let UndoStep::RestoreFiles { files } = step
+                && !files_change
+            {
+                self.check_restore(files)?;
+            }
+        }
         Ok(())
     }
 
@@ -639,6 +654,8 @@ impl Repository {
             UndoStep::RestoreFiles { files } => {
                 let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
                 let current = self.back_up_files(&paths)?;
+                // Before the first is written, so a refusal changes nothing.
+                self.check_restore(files)?;
                 for file in files {
                     self.restore_file(file)?;
                 }
@@ -646,6 +663,91 @@ impl Repository {
             }
         }
         Ok(step.inverse())
+    }
+
+    /// Refuses when one of `files` can't be written back, so that none is.
+    fn check_restore(&self, files: &[FileBackup]) -> Result<()> {
+        for file in files {
+            // One that didn't exist isn't there either when its folder is
+            // gone.
+            if file.blob.is_some() || self.blocked_by(&file.path).is_none() {
+                self.refuse_blocked_path(&file.path)?;
+            }
+        }
+        let mut stdin = String::new();
+        for blob in files.iter().filter_map(|file| file.blob.as_ref()) {
+            stdin.push_str(blob.as_str());
+            stdin.push('\n');
+        }
+        if stdin.is_empty() {
+            return Ok(());
+        }
+        let git = self.git();
+        let found = git.run(
+            &git.command(["cat-file", "--batch-check"])
+                .cwd(self.root())
+                .stdin(stdin),
+        )?;
+        if found
+            .stdout_lossy()
+            .lines()
+            .any(|line| line.ends_with(" missing"))
+        {
+            return Err(Error::Refused(
+                "Bonsai can't undo this because its copy of a file is gone.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses a path that is a folder now, or is inside something that
+    /// isn't one. Inside a link, writing can lead out of the work tree.
+    fn refuse_blocked_path(&self, path: &Path) -> Result<()> {
+        if self
+            .root()
+            .join(path)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
+        {
+            return Err(Error::Refused(format!(
+                "{0} is a folder now, so the file can't be put back. Move the folder {0} away, then undo again.",
+                path.display()
+            )));
+        }
+        self.refuse_inside_other(path, "undo again")
+    }
+
+    /// What stands where a folder of `path` should be, a file or a link,
+    /// and whether it is a link.
+    pub(crate) fn blocked_by(&self, path: &Path) -> Option<(PathBuf, bool)> {
+        let mut folder = self.root().to_path_buf();
+        for part in path.parent().into_iter().flat_map(Path::components) {
+            folder.push(part);
+            let metadata = folder.symlink_metadata().ok()?;
+            if !metadata.is_dir() {
+                let shown = folder.strip_prefix(self.root()).unwrap_or(&folder);
+                return Some((shown.to_path_buf(), metadata.is_symlink()));
+            }
+        }
+        None
+    }
+
+    /// Refuses a path inside something that isn't a folder now. `then` is
+    /// what to do once that is out of the way.
+    pub(crate) fn refuse_inside_other(&self, path: &Path, then: &str) -> Result<()> {
+        let Some((blocker, link)) = self.blocked_by(path) else {
+            return Ok(());
+        };
+        let (shown, path) = (blocker.display(), path.display());
+        Err(Error::Refused(if link {
+            format!(
+                "{shown} is a link now, so {path} can't be put back inside it. Delete the link {shown}, then {then}."
+            )
+        } else {
+            format!(
+                "{shown} is a file now, so {path} can't be put back inside it. Move the file {shown} away, then {then}."
+            )
+        }))
     }
 
     fn restore_file(&self, file: &FileBackup) -> Result<()> {
@@ -660,9 +762,14 @@ impl Repository {
                 if let Some(parent) = full.parent() {
                     std::fs::create_dir_all(parent).map_err(io)?;
                 }
+                // The file takes a link's place, rather than its target's.
+                if full.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                    std::fs::remove_file(&full).map_err(io)?;
+                }
                 std::fs::write(&full, bytes).map_err(io)?;
                 set_executable(&full, file.executable).map_err(io)?;
             }
+            None if self.blocked_by(&file.path).is_some() => {}
             None => match std::fs::remove_file(&full) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     return Err(io(error));

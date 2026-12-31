@@ -554,3 +554,44 @@ fn says_why_a_clone_cant_start_from_a_bundle() {
     );
     assert_eq!(bundle_start_problem(&file("all.bundle")), None);
 }
+
+/// A password in the address never reaches the command record (the
+/// activity log, and the error a failed clone shows), also when it has
+/// a `'`, which a URL allows there.
+#[test]
+fn keeps_a_password_with_an_apostrophe_out_of_the_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = git()
+        .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .with_env("GIT_CONFIG_NOSYSTEM", "1")
+        .with_env("NO_PROXY", "127.0.0.1")
+        .with_env("no_proxy", "127.0.0.1");
+    // Nothing listens on port 9.
+    let plain = Repository::clone_from(
+        &git,
+        "http://ada:hunt-secret@127.0.0.1:9/app.git",
+        &dir.path().join("a"),
+        |_| {},
+        None,
+    );
+    let Err(Error::Failed { record }) = plain else {
+        panic!("the clone should fail");
+    };
+    assert!(!format!("{record:?}").contains("hunt-secret"), "{record:?}");
+
+    let quoted = Repository::clone_from(
+        &git,
+        "http://ada:it's-hunt-secret@127.0.0.1:9/app.git",
+        &dir.path().join("b"),
+        |_| {},
+        None,
+    );
+    let Err(Error::Failed { record }) = quoted else {
+        panic!("the clone should fail");
+    };
+    assert!(
+        !format!("{record:?}").contains("hunt-secret"),
+        "the record shows the password: {:?}",
+        record.args
+    );
+}

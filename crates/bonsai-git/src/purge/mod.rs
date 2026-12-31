@@ -684,6 +684,16 @@ impl Repository {
                 (old.as_str(), new)
             })
             .collect();
+        // Before the clean-up deletes the old commits. A commit left out
+        // takes its notes with it: they aren't about its parent. When this
+        // fails, the purge still finishes, and says so at the end.
+        let notes = self.carry_notes(
+            old_to_new
+                .iter()
+                .filter(|(old, _)| !filtered.left_out.contains(**old))
+                .filter_map(|(old, new)| Some((*old, new.as_deref()?))),
+            None,
+        );
         self.clean_up(
             &filtered.emptied_refs,
             detached_head.as_ref(),
@@ -699,6 +709,8 @@ impl Repository {
         let (blobs_removed, blobs_shared) = self
             .verify_purge(targets, &filtered.blobs)
             .map_err(failed)?;
+
+        notes.map_err(failed)?;
 
         let refs_after = self.refs().map_err(failed)?;
         let refs = ref_changes(&refs_before, &refs_after);
@@ -719,6 +731,107 @@ impl Repository {
                 .collect(),
             blobs_removed,
             blobs_shared,
+        })
+    }
+
+    /// Copies each note on a rewritten commit to the commit that replaced
+    /// it, in every notes ref. Notes are kept by commit hash, so a rewrite
+    /// would leave them behind on the old commits. `rewritten` is old and
+    /// new hashes. `author` makes the notes commits instead of the
+    /// configured identity; without either, Bonsai does. An error says the
+    /// history itself is rewritten.
+    fn carry_notes<'a>(
+        &self,
+        rewritten: impl Iterator<Item = (&'a str, &'a str)>,
+        author: Option<&Identity>,
+    ) -> Result<()> {
+        let refs = self.git_out([
+            "for-each-ref",
+            "--format=%(objecttype) %(refname)",
+            "refs/notes/",
+        ])?;
+        let refs = String::from_utf8_lossy(&refs);
+        if refs.trim().is_empty() {
+            return Ok(());
+        }
+        let mut rewritten: Vec<(&str, &str)> = rewritten.filter(|(old, new)| old != new).collect();
+        // So that joined notes come out the same way each time.
+        rewritten.sort_unstable();
+        let bonsai = Identity::new("Bonsai", "bonsai@localhost");
+        let known = |who: &str| self.git_out(["var", who]).is_ok();
+        let author = match author {
+            None if !known("GIT_AUTHOR_IDENT") || !known("GIT_COMMITTER_IDENT") => Some(&bonsai),
+            author => author,
+        };
+        let mut problem = None;
+        for line in refs.lines() {
+            // Git only writes notes on top of a commit.
+            let Some(("commit", name)) = line.split_once(' ') else {
+                continue;
+            };
+            let reference = format!("--ref={name}");
+            // A ref here that doesn't hold notes has none to move.
+            let Ok(listed) = self.git_out(["notes", reference.as_str(), "list"]) else {
+                continue;
+            };
+            let listed = String::from_utf8_lossy(&listed);
+            let noted: HashMap<&str, &str> = listed
+                .lines()
+                .filter_map(|line| line.split_once(' '))
+                .map(|(note, object)| (object.trim(), note))
+                .collect();
+            let mut input = String::new();
+            // Commits that only differed in what's gone become one, with
+            // the notes of each.
+            let mut carried: HashMap<&str, Vec<&str>> = HashMap::new();
+            let mut more: Vec<(&str, &str)> = Vec::new();
+            for &(old, new) in &rewritten {
+                let Some(&note) = noted.get(old) else {
+                    continue;
+                };
+                // `new` can be a commit that was there all along, with a
+                // note of its own.
+                let there = carried
+                    .entry(new)
+                    .or_insert_with(|| noted.get(new).copied().into_iter().collect());
+                if there.is_empty() {
+                    let _ = writeln!(input, "{old} {new}");
+                } else if !there.contains(&note) {
+                    more.push((note, new));
+                }
+                there.push(note);
+            }
+            let run = |args: &[&str], stdin: String| {
+                let mut command = self
+                    .git()
+                    .command(["notes", reference.as_str()].iter().chain(args).copied())
+                    .cwd(self.root())
+                    .stdin(stdin);
+                if let Some(author) = author {
+                    command = command
+                        .env("GIT_AUTHOR_NAME", &author.name)
+                        .env("GIT_AUTHOR_EMAIL", &author.email)
+                        .env("GIT_COMMITTER_NAME", &author.name)
+                        .env("GIT_COMMITTER_EMAIL", &author.email);
+                }
+                self.git().run(&command)
+            };
+            let mut done = Ok(());
+            if !input.is_empty() {
+                done = run(&["copy", "--force", "--stdin"], input).map(drop);
+            }
+            for (note, new) in more {
+                done =
+                    done.and_then(|()| run(&["append", "-C", note, new], String::new()).map(drop));
+            }
+            if let Err(error) = done {
+                problem.get_or_insert(error);
+            }
+        }
+        problem.map_or(Ok(()), |error| {
+            Err(Error::Refused(format!(
+                "The history is rewritten, but its notes couldn't be moved to the new commits: {error}"
+            )))
         })
     }
 

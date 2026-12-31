@@ -510,3 +510,45 @@ fn the_backup_keeps_commits_only_a_reflog_knows() {
     // Back as loose ends, as they were, with no refs left behind.
     assert_eq!(refs(root), original);
 }
+
+/// A purge rewrites every commit after the first one with the file, and
+/// notes are kept by commit hash, so each note is copied to the commit
+/// that replaced its own.
+#[test]
+fn notes_stay_on_their_commits_after_a_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app");
+    std::fs::create_dir_all(&root).unwrap();
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    for (key, value) in [
+        ("user.name", "Ada"),
+        ("user.email", "ada@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run(&root, &["config", key, value]);
+    }
+    write(&root, "secret.env", "TOKEN=1\n");
+    write(&root, "a.txt", "a\n");
+    commit(&root, "Start");
+    write(&root, "a.txt", "b\n");
+    commit(&root, "Second");
+    run(&root, &["notes", "add", "-m", "Reviewed by Grace"]);
+    assert_eq!(
+        run(&root, &["log", "-1", "--format=%s: %N", "main"]),
+        "Second: Reviewed by Grace\n\n"
+    );
+
+    repository
+        .purge(
+            &[PurgeTarget::Path("secret.env".into())],
+            &dir.path().join("backups"),
+            &|_| {},
+        )
+        .unwrap();
+
+    assert_eq!(
+        run(&root, &["log", "-1", "--format=%s: %N", "main"]),
+        "Second: Reviewed by Grace\n\n",
+        "the note fell off the rewritten commit"
+    );
+}

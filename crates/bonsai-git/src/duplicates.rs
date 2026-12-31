@@ -239,7 +239,7 @@ impl Repository {
                 Ok(())
             }
             DuplicateFix::Rebuild => {
-                let rebuilt = self.rebuild_without_copies(found)?;
+                let (rebuilt, pairs) = self.rebuild_without_copies(found)?;
                 run(&[
                     "update-ref",
                     "-m",
@@ -248,6 +248,7 @@ impl Repository {
                     &rebuilt,
                     found.head.as_str(),
                 ])?;
+                self.carry_notes_as_rebase(&pairs);
                 Ok(())
             }
             DuplicateFix::None(why) => Err(Error::Refused(if why.is_empty() {
@@ -261,8 +262,12 @@ impl Repository {
     /// The branch replayed from where it left `base`, one copy of each
     /// change, as new commits in the object store; the work tree, index
     /// and refs are left alone. Commits before the first one that needs
-    /// replaying are kept as they are.
-    fn rebuild_without_copies(&self, found: &Duplicates) -> Result<String> {
+    /// replaying are kept as they are. With it, each replayed commit and
+    /// its new id.
+    fn rebuild_without_copies(
+        &self,
+        found: &Duplicates,
+    ) -> Result<(String, Vec<(String, String)>)> {
         let git = self.git();
         let run = |args: &[&str]| git.run(&git.command(args).cwd(self.root()));
         let read =
@@ -298,15 +303,22 @@ impl Repository {
             merge: "Bonsai can't rebuild a branch through it.",
             keep_empty: true,
         };
-        match self.copy_commits(&tip, &to_copy, hints)? {
+        let pairs = match self.copy_commits(&tip, &to_copy, hints)? {
             Copied::Conflicts { .. } => {
                 return refuse("Rebuilding the branch without the copies runs into conflicts.");
             }
             Copied::Done { skipped, .. } if skipped > 0 => {
                 return refuse("A commit that isn't a copy would end up changing nothing.");
             }
-            Copied::Done { tip: rebuilt, .. } => tip = rebuilt,
-        }
+            Copied::Done {
+                tip: rebuilt,
+                pairs,
+                ..
+            } => {
+                tip = rebuilt;
+                pairs
+            }
+        };
         if tree(&tip)? != tree(found.head.as_str())? {
             return refuse(
                 "Without the copies the branch's files would come out different, so they're \
@@ -314,7 +326,7 @@ impl Repository {
                  something).",
             );
         }
-        Ok(tip)
+        Ok((tip, pairs))
     }
 
     fn duplicate_fix(

@@ -138,6 +138,14 @@ impl Repository {
     /// When the tool says the merge is done, Git stages the result. `tool`
     /// is an [`ExternalTool`] id; `None` uses Git's `merge.tool`.
     pub fn merge_tool(&self, path: &Path, tool: Option<&str>) -> Result<()> {
+        // `git mergetool` reads these as a pattern, whatever it is told, and
+        // would open another file and stage it.
+        if path.to_string_lossy().contains(['*', '?', '[', '\\']) {
+            return Err(Error::Refused(format!(
+                "Git can't open {} in a merge tool, because its name has *, ?, [ or \\ in it. Resolve it in Bonsai instead.",
+                path.display()
+            )));
+        }
         self.run_tool(Mode::Merge, tool, &[], path)
     }
 

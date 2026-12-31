@@ -555,7 +555,7 @@ impl Repository {
             ));
         };
         let git = self.git().without_log();
-        let mut present = Vec::new();
+        let (mut present, mut absent) = (Vec::new(), Vec::new());
         for path in paths {
             let in_snapshot = git
                 .run_unchecked(
@@ -564,13 +564,18 @@ impl Repository {
                 )
                 .is_ok_and(|o| o.status.success());
             if in_snapshot {
-                present.push(format!(":(literal){path}"));
-            } else {
-                let file = work_dir.join(path);
-                if file.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
-                    std::fs::remove_file(&file)
-                        .map_err(|source| Error::Io { path: file, source })?;
-                }
+                present.push(path);
+            } else if self.blocked_by(Path::new(path)).is_none() {
+                absent.push(path);
+            }
+        }
+        // All of them, before the first is written or removed.
+        let there: Vec<PathBuf> = present.iter().map(PathBuf::from).collect();
+        self.refuse_covering(&there, Some(snapshot.oid.as_str()))?;
+        for path in absent {
+            let file = work_dir.join(path);
+            if file.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+                std::fs::remove_file(&file).map_err(|source| Error::Io { path: file, source })?;
             }
         }
         if present.is_empty() {
@@ -582,7 +587,7 @@ impl Repository {
             "--worktree".to_owned(),
             "--".to_owned(),
         ];
-        args.extend(present);
+        args.extend(present.iter().map(|path| format!(":(literal){path}")));
         self.git().run(&self.git().command(args).cwd(self.root()))?;
         Ok(())
     }

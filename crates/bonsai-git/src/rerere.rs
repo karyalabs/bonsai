@@ -157,13 +157,19 @@ impl Repository {
         self.git().run(
             &self
                 .git()
-                .command(with_path(&["rerere", "forget", "--"], path))
+                .command(with_path(
+                    &["--literal-pathspecs", "rerere", "forget", "--"],
+                    path,
+                ))
                 .cwd(self.root()),
         )?;
         self.git().run(
             &self
                 .git()
-                .command(with_path(&["checkout", "--merge", "--"], path))
+                .command(with_path(
+                    &["--literal-pathspecs", "checkout", "--merge", "--"],
+                    path,
+                ))
                 .cwd(self.root()),
         )?;
         Ok(())

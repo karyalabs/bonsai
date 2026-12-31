@@ -1,5 +1,44 @@
 //! Keeps credentials out of the activity log.
 
+/// Where the authority (`user:secret@host`) at the start of `tail` ends:
+/// at a `/` or a space, or at the quote that closes a quoted URL. A
+/// password can hold a quote too, so a quote with an `@` still to come
+/// before the next `/` or space is part of the authority, unless what
+/// follows it says the text goes on (`"https://host","ada@host"`).
+/// One pasted as it is can even hold a `/`: what comes before that then
+/// isn't a host and a port.
+fn authority_end(tail: &str) -> usize {
+    let mut hard = tail
+        .find(|c: char| c == '/' || c.is_whitespace())
+        .unwrap_or(tail.len());
+    let closing = |text: &str| {
+        text.match_indices(['\'', '"'])
+            .map(|(at, _)| at)
+            .find(|at| text[at + 1..].starts_with([',', ';', '>', ')', ']', '}']))
+    };
+    // Not a host and a port, so a user and a password.
+    let user_and_password = |text: &str| {
+        text.split_once(':')
+            .is_some_and(|(_, port)| port.bytes().any(|b| !b.is_ascii_digit()))
+    };
+    if tail[hard..].starts_with('/')
+        && !tail[..hard].contains(['@', '\'', '"', '['])
+        && user_and_password(&tail[..hard])
+    {
+        let space = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        let word = closing(&tail[..space]).unwrap_or(space);
+        if let Some(at) = tail[..word].rfind('@') {
+            hard = tail[at..word].find('/').map_or(word, |slash| at + slash);
+        }
+    }
+    let text = &tail[..hard];
+    match (closing(text), text.find(['\'', '"'])) {
+        (Some(quote), _) if !user_and_password(&text[..quote]) => quote,
+        (_, Some(quote)) if !text[quote..].contains('@') => quote,
+        _ => hard,
+    }
+}
+
 /// Replaces the userinfo of any `scheme://user:secret@host` URL with `***`.
 pub(crate) fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -7,9 +46,7 @@ pub(crate) fn redact(text: &str) -> String {
     while let Some(scheme_end) = rest.find("://") {
         let (head, tail) = rest.split_at(scheme_end + 3);
         out.push_str(head);
-        let authority_end = tail
-            .find(|c: char| c == '/' || c.is_whitespace() || c == '\'' || c == '"')
-            .unwrap_or(tail.len());
+        let authority_end = authority_end(tail);
         let authority = &tail[..authority_end];
         if let Some(at) = authority.rfind('@') {
             out.push_str("***");
@@ -31,9 +68,7 @@ pub(crate) fn strip_userinfo(text: &str) -> String {
     while let Some(scheme_end) = rest.find("://") {
         let (head, tail) = rest.split_at(scheme_end + 3);
         out.push_str(head);
-        let authority_end = tail
-            .find(|c: char| c == '/' || c.is_whitespace() || c == '\'' || c == '"')
-            .unwrap_or(tail.len());
+        let authority_end = authority_end(tail);
         let authority = &tail[..authority_end];
         let scheme = head[..head.len() - 3]
             .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-')
@@ -131,16 +166,35 @@ fn hide_auth_user(line: &str) -> String {
     const MARKER: &str = "with user '";
     if let Some(at) = line.find(MARKER) {
         let start = at + MARKER.len();
-        if let Some(len) = line[start..].find('\'') {
+        // The last quote: the name can hold one too.
+        if let Some(len) = line[start..].rfind('\'') {
             return format!("{}***{}", &line[..start], &line[start + len..]);
         }
     }
     line.to_owned()
 }
 
+/// Hides the value in curl's `Added cookie name="value" for domain x`
+/// (also `Replaced cookie`), which it says for each cookie a server sets
+/// when `http.cookieFile` is on. The name and domain stay.
+fn hide_cookie(line: &str) -> Option<String> {
+    let info = line.find("Info: ")? + "Info: ".len();
+    let rest = &line[info..];
+    let named = ["Added cookie ", "Replaced cookie "]
+        .iter()
+        .find_map(|marker| rest.strip_prefix(marker))?;
+    let value = line.len() - named.len() + named.find("=\"")? + 2;
+    // The last one: a value can hold these words too.
+    let end = line[value..]
+        .rfind("\" for domain ")
+        .map_or(line.len(), |at| value + at);
+    Some(format!("{}<hidden>{}", &line[..value], &line[end..]))
+}
+
 /// Cleans traced Git output (`GIT_TRACE_CURL`, `ssh -v`) for showing: URL
-/// credentials hidden, and header values hidden except for headers known
-/// to be harmless, since a custom header can carry a token.
+/// credentials hidden, cookie values hidden, and header values hidden
+/// except for headers known to be harmless, since a custom header can
+/// carry a token.
 pub(crate) fn redact_trace(text: &str) -> String {
     text.lines()
         .map(|line| {
@@ -158,6 +212,9 @@ pub(crate) fn redact_trace(text: &str) -> String {
                 && !is_safe_header(name)
             {
                 return format!("{}<hidden>]", &line[..value_start]);
+            }
+            if let Some(hidden) = hide_cookie(line) {
+                return hidden;
             }
             redact(&hide_auth_user(line))
         })
@@ -191,6 +248,33 @@ mod tests {
             strip_userinfo("http://ghp_token@example.com/app.git"),
             "http://example.com/app.git"
         );
+        // A quote in a password is part of it.
+        assert_eq!(
+            strip_userinfo("fatal: 'https://ada:it's\"me@example.com/app.git' not found"),
+            "fatal: 'https://example.com/app.git' not found"
+        );
+        assert_eq!(
+            strip_userinfo("ssh://ada:it's@example.com/app.git"),
+            "ssh://ada@example.com/app.git"
+        );
+        assert_eq!(
+            strip_userinfo("from 'https://example.com' by ada@example.org"),
+            "from 'https://example.com' by ada@example.org"
+        );
+    }
+
+    #[test]
+    fn a_quote_before_punctuation_can_be_in_a_password() {
+        for password in ["a')b", "it',x", "it'>x", "a';b", "a\"}b"] {
+            assert_eq!(
+                redact(&format!("https://ada:{password}@example.com/app.git")),
+                "https://***@example.com/app.git"
+            );
+        }
+        assert_eq!(
+            redact("[\"https://example.com:80\",\"ada@example.org\"]"),
+            "[\"https://example.com:80\",\"ada@example.org\"]"
+        );
     }
 
     #[test]
@@ -203,6 +287,27 @@ mod tests {
             redact("fatal: 'https://tok@gitlab.com/x' not found"),
             "fatal: 'https://***@gitlab.com/x' not found"
         );
+        // A quote in a password is part of it.
+        assert_eq!(
+            redact("https://ada:it's-secret@example.com/app.git"),
+            "https://***@example.com/app.git"
+        );
+        assert_eq!(
+            redact("clone \"https://ada:a\"b'c@example.com\" there"),
+            "clone \"https://***@example.com\" there"
+        );
+        assert_eq!(
+            redact("https://bot@ci:it's@example.com/app.git"),
+            "https://***@example.com/app.git"
+        );
+        // A quote that closes a quoted URL still ends it.
+        for text in [
+            "fatal: 'https://tok@gitlab.com' not found",
+            "Password for 'https://example.com': sent by ada@example.org",
+            "url=\"https://example.com\" mail=ada@example.org",
+        ] {
+            assert_eq!(redact(text), text.replace("tok@", "***@"), "{text}");
+        }
     }
 
     #[test]
@@ -224,8 +329,54 @@ mod tests {
     }
 
     #[test]
+    fn hides_cookie_values_curl_reports() {
+        let trace = "== Info: Added cookie sid=\"s3cret\" for domain x.com, path /, expire 0\n19:00:00.000000 http.c:845              == Info: Replaced cookie o=\"a\" for domain b\" for domain .x.com, path /, expire 1\n== Info: Added cookie jar";
+        assert_eq!(
+            super::redact_trace(trace),
+            "== Info: Added cookie sid=\"<hidden>\" for domain x.com, path /, expire 0\n19:00:00.000000 http.c:845              == Info: Replaced cookie o=\"<hidden>\" for domain .x.com, path /, expire 1\n== Info: Added cookie jar"
+        );
+    }
+
+    #[test]
     fn leaves_other_text_alone() {
         let text = "fetch git@github.com:a/b.git and https://github.com/a/b";
         assert_eq!(redact(text), text);
+    }
+
+    /// The user name can hold a quote too.
+    #[test]
+    fn hides_an_auth_user_with_a_quote_in_it() {
+        assert_eq!(
+            super::redact_trace("== Info: Server auth using Basic with user 'it's-tok'"),
+            "== Info: Server auth using Basic with user '***'"
+        );
+    }
+
+    /// The quote closes the URL here; the address after it is someone's mail.
+    #[test]
+    fn a_quoted_url_ends_at_its_quote_without_a_space_after_it() {
+        for text in [
+            r#"{"url":"https://example.com","mail":"ada@example.org"}"#,
+            r#"<a href="https://example.com">ada@example.org</a>"#,
+        ] {
+            assert_eq!(redact(text), text);
+        }
+    }
+
+    /// Pasted as it is, a password can hold a slash. Git can't use such an
+    /// address, and says so with all of it.
+    #[test]
+    fn hides_a_password_with_a_slash_in_it() {
+        assert_eq!(
+            redact("fatal: 'https://ada:pa/ss@example.com/app.git': bad port"),
+            "fatal: 'https://***@example.com/app.git': bad port"
+        );
+        for text in [
+            "https://example.com:8443/npm/@scope/pkg",
+            "https://example.com/@ada",
+            "http://[::1]:80/@ada",
+        ] {
+            assert_eq!(redact(text), text);
+        }
     }
 }
