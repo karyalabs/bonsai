@@ -176,7 +176,12 @@ impl Repository {
             let Ok(message) = std::fs::read(&path) else {
                 continue;
             };
-            if let Some((at, _)) = conflict_list(&message, self.comment_prefix().as_bytes()) {
+            let prefix = self.comment_prefix();
+            // With `commit.cleanup=scissors` the list follows a line that
+            // cuts the message there.
+            let cut = scissors_line(&message, prefix.as_bytes())
+                .or_else(|| conflict_list(&message, prefix.as_bytes()).map(|(at, _)| at));
+            if let Some(at) = cut {
                 let mut kept = message[..at].trim_ascii_end().to_vec();
                 kept.push(b'\n');
                 std::fs::write(&path, kept).ok()?;

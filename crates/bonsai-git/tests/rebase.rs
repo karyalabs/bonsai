@@ -1447,3 +1447,27 @@ fn a_conflict_list_in_the_rebases_own_message_goes_as_well() {
     assert_eq!(resolve_and_continue(&f), Integration::Completed);
     assert_eq!(f.run(&["log", "-1", "--format=%B"]).trim_end(), message);
 }
+
+/// Newer versions of Git write the line that cuts the message there too.
+#[test]
+fn a_scissors_line_in_the_rebases_own_message_goes_as_well() {
+    let f = Fixture::new();
+    f.run(&["config", "commit.cleanup", "scissors"]);
+    let message = "#123 Fix login\n\nText";
+    topic_that_conflicts_with_main(&f, message);
+    f.run(&["switch", "-q", "topic"]);
+    let g = git();
+    g.run_unchecked(&g.command(["rebase", "main"]).cwd(&f.root))
+        .unwrap();
+    std::fs::write(
+        f.root.join(".git/rebase-merge/message"),
+        format!(
+            "{message}\n\n# ------------------------ >8 ------------------------\n\
+             # Do not modify or remove the line above.\n\
+             # Everything below it will be ignored.\n#\n# Conflicts:\n#\tone.txt\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(resolve_and_continue(&f), Integration::Completed);
+    assert_eq!(f.run(&["log", "-1", "--format=%B"]).trim_end(), message);
+}
