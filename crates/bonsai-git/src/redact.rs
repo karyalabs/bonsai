@@ -1,5 +1,19 @@
 //! Keeps credentials out of the activity log.
 
+/// Where the authority (`user:secret@host`) at the start of `tail` ends:
+/// at a `/` or a space, or at the quote that closes a quoted URL. A
+/// password can hold a quote too, so a quote with an `@` still to come
+/// before the next `/` or space is part of the authority.
+fn authority_end(tail: &str) -> usize {
+    let hard = tail
+        .find(|c: char| c == '/' || c.is_whitespace())
+        .unwrap_or(tail.len());
+    match tail[..hard].find(['\'', '"']) {
+        Some(quote) if !tail[quote..hard].contains('@') => quote,
+        _ => hard,
+    }
+}
+
 /// Replaces the userinfo of any `scheme://user:secret@host` URL with `***`.
 pub(crate) fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -7,9 +21,7 @@ pub(crate) fn redact(text: &str) -> String {
     while let Some(scheme_end) = rest.find("://") {
         let (head, tail) = rest.split_at(scheme_end + 3);
         out.push_str(head);
-        let authority_end = tail
-            .find(|c: char| c == '/' || c.is_whitespace() || c == '\'' || c == '"')
-            .unwrap_or(tail.len());
+        let authority_end = authority_end(tail);
         let authority = &tail[..authority_end];
         if let Some(at) = authority.rfind('@') {
             out.push_str("***");
@@ -31,9 +43,7 @@ pub(crate) fn strip_userinfo(text: &str) -> String {
     while let Some(scheme_end) = rest.find("://") {
         let (head, tail) = rest.split_at(scheme_end + 3);
         out.push_str(head);
-        let authority_end = tail
-            .find(|c: char| c == '/' || c.is_whitespace() || c == '\'' || c == '"')
-            .unwrap_or(tail.len());
+        let authority_end = authority_end(tail);
         let authority = &tail[..authority_end];
         let scheme = head[..head.len() - 3]
             .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-')
@@ -212,6 +222,19 @@ mod tests {
             strip_userinfo("http://ghp_token@example.com/app.git"),
             "http://example.com/app.git"
         );
+        // A quote in a password is part of it.
+        assert_eq!(
+            strip_userinfo("fatal: 'https://ada:it's\"me@example.com/app.git' not found"),
+            "fatal: 'https://example.com/app.git' not found"
+        );
+        assert_eq!(
+            strip_userinfo("ssh://ada:it's@example.com/app.git"),
+            "ssh://ada@example.com/app.git"
+        );
+        assert_eq!(
+            strip_userinfo("from 'https://example.com' by ada@example.org"),
+            "from 'https://example.com' by ada@example.org"
+        );
     }
 
     #[test]
@@ -224,6 +247,27 @@ mod tests {
             redact("fatal: 'https://tok@gitlab.com/x' not found"),
             "fatal: 'https://***@gitlab.com/x' not found"
         );
+        // A quote in a password is part of it.
+        assert_eq!(
+            redact("https://ada:it's-secret@example.com/app.git"),
+            "https://***@example.com/app.git"
+        );
+        assert_eq!(
+            redact("clone \"https://ada:a\"b'c@example.com\" there"),
+            "clone \"https://***@example.com\" there"
+        );
+        assert_eq!(
+            redact("https://bot@ci:it's@example.com/app.git"),
+            "https://***@example.com/app.git"
+        );
+        // A quote that closes a quoted URL still ends it.
+        for text in [
+            "fatal: 'https://tok@gitlab.com' not found",
+            "Password for 'https://example.com': sent by ada@example.org",
+            "url=\"https://example.com\" mail=ada@example.org",
+        ] {
+            assert_eq!(redact(text), text.replace("tok@", "***@"), "{text}");
+        }
     }
 
     #[test]
