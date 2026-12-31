@@ -99,3 +99,31 @@ fn says_which_rule_ignores_a_path_and_ignores_just_for_you() {
         ]
     );
 }
+
+/// Bug hunt: a chosen entry is a name, not a pattern. Removing the ignored
+/// folder `cache [old]/` must leave the ignored `cache d/` alone.
+#[test]
+fn removing_a_bracketed_ignored_entry_leaves_the_others_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("mill");
+    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    std::fs::write(root.join(".gitignore"), "cache*/\n").unwrap();
+    std::fs::create_dir(root.join("cache [old]")).unwrap();
+    std::fs::write(root.join("cache [old]/junk"), "x").unwrap();
+    std::fs::create_dir(root.join("cache d")).unwrap();
+    std::fs::write(root.join("cache d/.env"), "TOKEN=only-copy\n").unwrap();
+
+    let entries = repository.ignored_entries().unwrap();
+    let mut listed: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, ["cache [old]/", "cache d/"]);
+
+    repository
+        .remove_ignored(&["cache [old]/".to_owned()])
+        .unwrap();
+    assert!(!root.join("cache [old]").exists());
+    assert!(
+        root.join("cache d/.env").exists(),
+        "removing `cache [old]/` also removed `cache d/`, which wasn't chosen"
+    );
+}

@@ -372,8 +372,9 @@ impl Repository {
         }
         let root = self.work_tree()?;
         // `clean` has no --pathspec-from-file; batches keep argv short.
+        // Names as they are, not patterns: `[x].txt` would also match `x.txt`.
         for chunk in paths.chunks(256) {
-            let mut args: Vec<OsString> = ["clean", "-f", "-q", "--"]
+            let mut args: Vec<OsString> = ["--literal-pathspecs", "clean", "-f", "-q", "--"]
                 .iter()
                 .map(OsString::from)
                 .collect();

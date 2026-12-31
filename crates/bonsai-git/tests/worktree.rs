@@ -198,3 +198,72 @@ fn restores_a_file_as_an_earlier_commit_had_it() {
         "now\n"
     );
 }
+
+/// Bug hunt: a path is a file's name, not a pattern. `app/[id]/page.tsx`
+/// (a Next.js or SvelteKit route) must not also name `app/i/page.tsx`.
+#[test]
+fn discarding_a_bracketed_path_leaves_its_neighbours_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    for folder in ["app/[id]", "app/i", "app/d"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+        std::fs::write(root.join(folder).join("page.tsx"), "committed\n").unwrap();
+    }
+    commit_all(&root, "first");
+    for folder in ["app/[id]", "app/i", "app/d"] {
+        std::fs::write(root.join(folder).join("page.tsx"), "hours of work\n").unwrap();
+    }
+
+    // What the app does for Discard on the one selected file: back it up
+    // for Undo, then discard it.
+    let chosen = vec![PathBuf::from("app/[id]/page.tsx")];
+    let backed_up = repository.back_up_files(&chosen).unwrap();
+    assert_eq!(backed_up.len(), 1);
+    repository.discard(&chosen).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(root.join("app/[id]/page.tsx")).unwrap(),
+        "committed\n"
+    );
+    for folder in ["app/i", "app/d"] {
+        assert_eq!(
+            std::fs::read_to_string(root.join(folder).join("page.tsx")).unwrap(),
+            "hours of work\n",
+            "{folder}/page.tsx wasn't selected, and Undo has no backup of it"
+        );
+    }
+}
+
+/// Bug hunt: the same for deleting an untracked file, which nothing in
+/// Git can bring back.
+#[test]
+fn deleting_a_bracketed_untracked_file_leaves_its_neighbours_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let repository = Repository::init(&git(), &root, Some("main")).unwrap();
+    std::fs::write(root.join("kept.txt"), "one\n").unwrap();
+    commit_all(&root, "first");
+    std::fs::write(root.join("notes [draft].md"), "scrap\n").unwrap();
+    std::fs::write(root.join("notes a.md"), "the real notes\n").unwrap();
+    std::fs::write(root.join("*.md"), "scrap\n").unwrap();
+    std::fs::write(root.join("thesis.md"), "the thesis\n").unwrap();
+
+    repository
+        .delete_untracked(&[PathBuf::from("notes [draft].md")])
+        .unwrap();
+    assert!(!root.join("notes [draft].md").exists());
+    assert!(
+        root.join("notes a.md").exists(),
+        "deleting `notes [draft].md` also deleted `notes a.md`"
+    );
+
+    repository
+        .delete_untracked(&[PathBuf::from("*.md")])
+        .unwrap();
+    assert!(!root.join("*.md").exists());
+    assert!(
+        root.join("thesis.md").exists(),
+        "deleting the file named `*.md` deleted every untracked .md file"
+    );
+}

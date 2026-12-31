@@ -167,10 +167,12 @@ impl Repository {
     }
 
     /// Deletes these ignored files and folders from disk. `-X` keeps Git
-    /// from removing anything that is no longer ignored.
+    /// from removing anything that is no longer ignored. The paths are
+    /// names as they are, not patterns.
     pub fn remove_ignored(&self, paths: &[String]) -> Result<()> {
         for chunk in paths.chunks(256) {
             let mut args = vec![
+                "--literal-pathspecs".to_owned(),
                 "clean".to_owned(),
                 "-f".to_owned(),
                 "-d".to_owned(),
