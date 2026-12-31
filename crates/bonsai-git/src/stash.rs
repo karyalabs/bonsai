@@ -286,7 +286,12 @@ impl Repository {
         let mut args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
         if !paths.is_empty() {
             args.push("--".into());
-            args.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
+            // Names as they are, not patterns.
+            args.extend(paths.iter().map(|p| {
+                let mut spec = std::ffi::OsString::from(":(top,literal)");
+                spec.push(p);
+                spec
+            }));
         }
         let top = || {
             self.git()

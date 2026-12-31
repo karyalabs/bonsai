@@ -84,6 +84,14 @@ impl Repository {
         Ok(())
     }
 
+    /// [`Self::run_with_paths`] for files the person chose: names as they
+    /// are, not patterns. `report [1].md` would also match `report 1.md`.
+    pub(crate) fn run_with_files(&self, args: &[&str], paths: &[PathBuf]) -> Result<()> {
+        let mut all = vec!["--literal-pathspecs"];
+        all.extend(args);
+        self.run_with_paths(&all, paths)
+    }
+
     /// Stages these paths (relative to the work tree), including deletions
     /// and untracked files.
     /// A repository inside this one is left out (see
@@ -114,34 +122,24 @@ impl Repository {
     pub fn unstage(&self, paths: &[PathBuf]) -> Result<()> {
         if self.head_is_unborn()? {
             // Nothing to restore from: remove the entries from the index.
-            self.run_with_paths(&["rm", "--cached", "-r", "-q", "--ignore-unmatch"], paths)
+            self.run_with_files(&["rm", "--cached", "-r", "-q", "--ignore-unmatch"], paths)
         } else {
-            self.run_with_paths(&["restore", "--staged"], paths)
+            self.run_with_files(&["restore", "--staged"], paths)
         }
     }
 
     /// Stops tracking these already ignored paths, keeping the files on
     /// disk. The removal is staged, ready to commit.
     pub fn untrack(&self, paths: &[PathBuf]) -> Result<()> {
-        // Names as they are, not patterns; and `-f`, since a staged change
-        // would otherwise stop the lot (the file on disk stays either way).
-        self.run_with_paths(
-            &[
-                "--literal-pathspecs",
-                "rm",
-                "--cached",
-                "-f",
-                "-q",
-                "--ignore-unmatch",
-            ],
-            paths,
-        )
+        // `-f`, since a staged change would otherwise stop the lot (the
+        // file on disk stays either way).
+        self.run_with_files(&["rm", "--cached", "-f", "-q", "--ignore-unmatch"], paths)
     }
 
     /// Stops tracking these paths and ignores each one, keeping the files
     /// on disk. The removal is staged, ready to commit.
     pub fn stop_tracking(&self, paths: &[PathBuf]) -> Result<()> {
-        self.run_with_paths(&["rm", "--cached", "-r", "-q", "--ignore-unmatch"], paths)?;
+        self.run_with_files(&["rm", "--cached", "-r", "-q", "--ignore-unmatch"], paths)?;
         for path in paths {
             self.ignore(&IgnoreRule::Path(path.clone()))?;
         }
@@ -193,7 +191,7 @@ impl Repository {
             }
         }
         let moved = if self.has_case_twin(&from)? {
-            self.move_in_index(&from, &to)
+            self.move_in_index(&from, &to, same_entry)
         } else if same_entry || is_case_change(&from, &to) {
             self.move_via_temporary(&from, &to)
         } else {
@@ -271,21 +269,33 @@ impl Repository {
     }
 
     /// Moves `from`'s index entries to `to` without touching the shared
-    /// file on disk, then writes both out.
-    fn move_in_index(&self, from: &Path, to: &Path) -> Result<()> {
+    /// file on disk, then writes `to` out. With `same_entry`, `to` is that
+    /// shared file as well, so it stays as it is, edits included.
+    fn move_in_index(&self, from: &Path, to: &Path, same_entry: bool) -> Result<()> {
         let root = self.work_tree()?;
-        let listed = self.git().run(
-            &self
-                .git()
-                .command([
-                    OsString::from("ls-files"),
-                    "-s".into(),
-                    "-z".into(),
-                    "--".into(),
-                    from.as_os_str().to_owned(),
-                ])
-                .cwd(root),
-        )?;
+        let entries = |path: &Path| {
+            self.git().run(
+                &self
+                    .git()
+                    .command([
+                        OsString::from("--literal-pathspecs"),
+                        "ls-files".into(),
+                        "-s".into(),
+                        "-z".into(),
+                        "--".into(),
+                        path.as_os_str().to_owned(),
+                    ])
+                    .cwd(root),
+            )
+        };
+        // The other one of the two: its staged version would be replaced.
+        if !entries(to)?.stdout.is_empty() {
+            return Err(Error::Refused(format!(
+                "Git already tracks {}.",
+                to.display()
+            )));
+        }
+        let listed = entries(from)?;
         let mut info = String::new();
         for entry in listed.stdout_lossy().split('\0').filter(|e| !e.is_empty()) {
             let Some((meta, path)) = entry.split_once('\t') else {
@@ -326,11 +336,15 @@ impl Repository {
                 .cwd(root)
                 .stdin(info.into_bytes()),
         )?;
+        if same_entry {
+            return Ok(());
+        }
         self.git().run(
             &self
                 .git()
                 .command([
-                    OsString::from("checkout"),
+                    OsString::from("--literal-pathspecs"),
+                    "checkout".into(),
                     "--".into(),
                     to.as_os_str().to_owned(),
                 ])
@@ -354,7 +368,7 @@ impl Repository {
     /// Throws away work tree changes to these tracked paths, restoring the
     /// staged version (or the committed one when nothing is staged).
     pub fn discard(&self, paths: &[PathBuf]) -> Result<()> {
-        self.run_with_paths(&["restore", "--worktree"], paths)
+        self.run_with_files(&["restore", "--worktree"], paths)
     }
 
     /// Puts these paths in the work tree back to how `revision` has them,
@@ -362,7 +376,7 @@ impl Repository {
     /// unstaged edits.
     pub fn restore_from(&self, revision: &str, paths: &[PathBuf]) -> Result<()> {
         let source = format!("--source={revision}");
-        self.run_with_paths(&["restore", source.as_str(), "--worktree"], paths)
+        self.run_with_files(&["restore", source.as_str(), "--worktree"], paths)
     }
 
     /// Deletes these untracked files from disk.

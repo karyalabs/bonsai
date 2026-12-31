@@ -178,7 +178,7 @@ impl Repository {
         }
         let result = self.git().run(&command);
         // A rebase it left in progress goes on with the same comment
-        // character.
+        // character, and the message it stopped with shows as any other.
         self.remember_comment_char(&args);
         match result {
             Ok(_) => Ok(Integration::Completed),
@@ -1005,7 +1005,9 @@ impl Repository {
                 &self
                     .git()
                     .command([
-                        OsString::from("checkout"),
+                        // Names as they are, not patterns.
+                        OsString::from("--literal-pathspecs"),
+                        "checkout".into(),
                         side.flag().into(),
                         "--".into(),
                         path.as_os_str().to_owned(),
@@ -1013,9 +1015,15 @@ impl Repository {
                     .cwd(self.root()),
             )?;
             let args: Vec<OsString> = if checkout.status.success() {
-                vec!["add".into(), "--".into(), path.as_os_str().to_owned()]
+                vec![
+                    "--literal-pathspecs".into(),
+                    "add".into(),
+                    "--".into(),
+                    path.as_os_str().to_owned(),
+                ]
             } else {
                 vec![
+                    "--literal-pathspecs".into(),
                     "rm".into(),
                     "-q".into(),
                     "--".into(),

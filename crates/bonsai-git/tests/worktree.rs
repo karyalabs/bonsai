@@ -200,7 +200,7 @@ fn restores_a_file_as_an_earlier_commit_had_it() {
 }
 
 /// Bug hunt: a path is a file's name, not a pattern. `app/[id]/page.tsx`
-/// (a Next.js or SvelteKit route) must not also name `app/i/page.tsx`.
+/// (a Next.js or `SvelteKit` route) must not also name `app/i/page.tsx`.
 #[test]
 fn discarding_a_bracketed_path_leaves_its_neighbours_alone() {
     let dir = tempfile::tempdir().unwrap();
