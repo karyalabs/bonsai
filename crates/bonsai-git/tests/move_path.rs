@@ -141,9 +141,30 @@ fn tidies_dot_parts_and_cleans_up_after_a_refusal() {
 fn moves_one_of_two_case_twins_in_the_index() {
     let (dir, repository) = fixture(&["a.txt"]);
     let root = dir.path();
-    std::fs::write(root.join("readme.md"), "lower\n").unwrap();
-    std::fs::write(root.join("README.md"), "upper\n").unwrap();
-    run(root, &["add", "."]);
+    // Both are put in the index by hand: a disk that ignores case, such as
+    // a Mac's, holds one file for the two names, and `git add` would find
+    // one of them.
+    for (path, text) in [("readme.md", "lower\n"), ("README.md", "upper\n")] {
+        std::fs::write(root.join(path), text).unwrap();
+        let blob = git()
+            .run(
+                &git()
+                    .command(["hash-object", "-w", "--stdin"])
+                    .stdin(text)
+                    .cwd(root),
+            )
+            .unwrap()
+            .stdout_lossy();
+        run(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{},{path}", blob.trim()),
+            ],
+        );
+    }
     run(root, &["commit", "-qm", "Twins"]);
     let lower = run(root, &["rev-parse", "HEAD:readme.md"]);
     run(root, &["config", "core.ignorecase", "true"]);
