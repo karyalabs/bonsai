@@ -1170,3 +1170,244 @@ fn continuing_patches_after_a_conflict_keeps_message_lines_that_start_with_a_has
     assert_eq!(resolve_and_continue(&f), Integration::Completed);
     assert_eq!(f.run(&["log", "-1", "--format=%B"]).trim_end(), message);
 }
+
+/// What the composer shows and commits from the prepared message.
+fn composer_text(f: &Fixture) -> String {
+    let comment = f.repository.comment_prefix();
+    f.repository
+        .prepared_message()
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.starts_with(&comment))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+fn terminal(f: &Fixture, args: &[&str]) {
+    let g = git();
+    let out = g
+        .run_unchecked(
+            &g.command(args.iter().copied())
+                .cwd(&f.root)
+                .env("GIT_EDITOR", "true"),
+        )
+        .unwrap();
+    assert!(out.status.success(), "{args:?} failed");
+}
+
+#[test]
+fn the_test_command_runs_with_the_users_own_comment_character() {
+    let f = Fixture::new();
+    f.commit("#6 six", "six.txt");
+    let steps = f.repository.rebase_steps(Some("HEAD~1")).unwrap();
+    // A test suite that makes commits or cleans text with Git.
+    let result = f.repository.rebase_interactive_running(
+        Some("HEAD~1"),
+        &steps,
+        Some("test -z \"$(printf '# a comment' | git stripspace -s)\""),
+    );
+    assert!(matches!(result, Ok(Integration::Completed)), "{result:?}");
+}
+
+#[test]
+fn the_composer_shows_no_conflict_list_of_a_paused_rebase() {
+    let f = Fixture::new();
+    topic_that_conflicts_with_main(&f, "Fix login");
+    f.run(&["switch", "-q", "topic"]);
+    f.commit("#124 After", "after.txt");
+    assert_eq!(f.repository.rebase("main").unwrap(), Integration::Conflicts);
+    assert_eq!(composer_text(&f), "Fix login");
+}
+
+/// Two commits on topic that both conflict on main, the first `first`.
+fn two_picks_stopped_at_the_second(f: &Fixture, first: &str, second: &str) {
+    topic_that_conflicts_with_main(f, first);
+    f.run(&["switch", "-q", "topic"]);
+    std::fs::write(f.root.join("one.txt"), "topic's second line").unwrap();
+    f.run(&["add", "."]);
+    f.repository.commit(second, false).unwrap();
+    f.run(&["switch", "-q", "main"]);
+    assert_eq!(
+        f.repository.cherry_pick(&["topic~1", "topic"]).unwrap(),
+        Integration::Conflicts
+    );
+    assert_eq!(resolve_and_continue(f), Integration::Conflicts);
+}
+
+#[test]
+fn the_composer_shows_no_conflict_list_of_a_second_cherry_pick() {
+    let f = Fixture::new();
+    two_picks_stopped_at_the_second(&f, "#123 Fix login\n\nBody", "second");
+    assert_eq!(composer_text(&f), "second");
+}
+
+#[test]
+fn a_second_cherry_pick_finished_in_a_terminal_has_no_conflict_list() {
+    let f = Fixture::new();
+    two_picks_stopped_at_the_second(&f, "#123 Fix login\n\nBody", "second");
+    std::fs::write(f.root.join("one.txt"), "third").unwrap();
+    f.run(&["add", "one.txt"]);
+    terminal(&f, &["cherry-pick", "--continue"]);
+    assert_eq!(f.run(&["log", "-1", "--format=%B"]).trim_end(), "second");
+}
+
+#[test]
+fn two_cherry_picks_in_bonsai_keep_both_messages() {
+    let f = Fixture::new();
+    two_picks_stopped_at_the_second(&f, "#123 Fix login", "#124 second\n\n; note");
+    std::fs::write(f.root.join("one.txt"), "third").unwrap();
+    f.run(&["add", "one.txt"]);
+    f.repository
+        .resolve_operation(OperationAction::Continue)
+        .unwrap();
+    assert_eq!(
+        f.run(&["log", "-1", "--format=%B"]).trim_end(),
+        "#124 second\n\n; note"
+    );
+    assert_eq!(
+        f.run(&["log", "-1", "--format=%B", "HEAD~1"]).trim_end(),
+        "#123 Fix login"
+    );
+}
+
+#[test]
+fn a_cherry_pick_with_scissors_keeps_hash_lines() {
+    let f = Fixture::new();
+    f.run(&["config", "commit.cleanup", "scissors"]);
+    topic_that_conflicts_with_main(&f, "#123 Fix login\n\nBody");
+    assert_eq!(
+        f.repository.cherry_pick(&["topic"]).unwrap(),
+        Integration::Conflicts
+    );
+    assert_eq!(resolve_and_continue(&f), Integration::Completed);
+    assert_eq!(
+        f.run(&["log", "-1", "--format=%B"]).trim_end(),
+        "#123 Fix login\n\nBody"
+    );
+}
+
+#[test]
+fn a_merge_in_a_rebase_started_outside_keeps_hash_lines() {
+    let f = Fixture::new();
+    f.run(&["switch", "-qc", "side"]);
+    std::fs::write(f.root.join("one.txt"), "side").unwrap();
+    f.run(&["commit", "-qam", "side"]);
+    f.run(&["switch", "-qc", "topic", "main"]);
+    std::fs::write(f.root.join("one.txt"), "topic").unwrap();
+    f.run(&["commit", "-qam", "topic"]);
+    let g = git();
+    let _ = g
+        .run_unchecked(&g.command(["merge", "side"]).cwd(&f.root))
+        .unwrap();
+    std::fs::write(f.root.join("one.txt"), "both").unwrap();
+    f.run(&["add", "."]);
+    f.run(&[
+        "commit",
+        "-q",
+        "--cleanup=whitespace",
+        "-m",
+        "#45 Join side\n\nBody",
+    ]);
+    f.run(&["switch", "-q", "main"]);
+    f.commit("six", "six.txt");
+    f.run(&["switch", "-q", "topic"]);
+    let _ = g
+        .run_unchecked(&g.command(["rebase", "-r", "main"]).cwd(&f.root))
+        .unwrap();
+    assert_eq!(resolve_and_continue(&f), Integration::Completed);
+    assert_eq!(
+        f.run(&["log", "-1", "--format=%B"]).trim_end(),
+        "#45 Join side\n\nBody"
+    );
+}
+
+#[test]
+fn merges_kept_in_a_rebase_bonsai_starts() {
+    let f = Fixture::new();
+    f.run(&["switch", "-qc", "side"]);
+    f.commit("#7 side", "side.txt");
+    f.run(&["switch", "-qc", "topic", "main"]);
+    f.commit("#8 topic", "topic.txt");
+    f.run(&["merge", "-q", "--no-ff", "-m", "Join", "side"]);
+    let (mut steps, merges) = f
+        .repository
+        .rebase_steps_across_merges(Some("main"))
+        .unwrap();
+    assert_eq!(merges, 1);
+    let at = steps.iter().position(|s| s.message == "#8 topic").unwrap();
+    steps[at].action = RebaseAction::Reword;
+    steps[at].new_message = Some("#9 topic".into());
+    assert_eq!(
+        f.repository
+            .rebase_interactive(Some("main"), &steps)
+            .unwrap(),
+        Integration::Completed
+    );
+    let mut subjects = f.subjects();
+    subjects.sort();
+    assert!(subjects.contains(&"#9 topic".to_owned()) && subjects.contains(&"#7 side".to_owned()));
+}
+
+#[test]
+fn signing_off_keeps_hash_lines() {
+    let f = Fixture::new();
+    std::fs::write(f.root.join("x"), "x").unwrap();
+    f.run(&["add", "."]);
+    f.repository
+        .commit("#1 x\n\n# Heading\ntext", false)
+        .unwrap();
+    f.repository.sign_off_commits_from("HEAD").unwrap();
+    let message = f.run(&["log", "-1", "--format=%B"]);
+    assert!(message.starts_with("#1 x\n\n# Heading\ntext"), "{message}");
+}
+
+#[test]
+fn a_linked_worktree_keeps_hash_lines() {
+    let f = Fixture::new();
+    topic_that_conflicts_with_main(&f, "#123 Fix login");
+    let linked = f.root.join("../linked");
+    f.run(&["worktree", "add", "-q", linked.to_str().unwrap(), "topic"]);
+    let repository = Repository::open(&git(), &linked).unwrap();
+    assert_eq!(repository.rebase("main").unwrap(), Integration::Conflicts);
+    std::fs::write(linked.join("one.txt"), "both").unwrap();
+    repository.stage(&["one.txt".into()]).unwrap();
+    assert_eq!(
+        repository
+            .resolve_operation(OperationAction::Continue)
+            .unwrap(),
+        Integration::Completed
+    );
+    assert_eq!(
+        f.run(&["log", "-1", "--format=%B", "topic"]).trim_end(),
+        "#123 Fix login"
+    );
+}
+
+#[test]
+fn every_candidate_character_used() {
+    let f = Fixture::new();
+    let message = "Fix\n\n#a\n;a\n!a\n@a\n$a\n%a\n&a\n|a\n:a\n~a\n^a\n*a\n=a\n+a";
+    topic_that_conflicts_with_main(&f, message);
+    f.run(&["switch", "-q", "topic"]);
+    assert_eq!(f.repository.rebase("main").unwrap(), Integration::Conflicts);
+    assert_eq!(resolve_and_continue(&f), Integration::Completed);
+    assert_eq!(f.run(&["log", "-1", "--format=%B"]).trim_end(), message);
+}
+
+#[test]
+fn auto_comment_character() {
+    let f = Fixture::new();
+    f.run(&["config", "core.commentChar", "auto"]);
+    topic_that_conflicts_with_main(&f, "#123 Fix login\n\nBody");
+    assert_eq!(
+        f.repository.cherry_pick(&["topic"]).unwrap(),
+        Integration::Conflicts
+    );
+    assert_eq!(resolve_and_continue(&f), Integration::Completed);
+    assert_eq!(
+        f.run(&["log", "-1", "--format=%B"]).trim_end(),
+        "#123 Fix login\n\nBody"
+    );
+}

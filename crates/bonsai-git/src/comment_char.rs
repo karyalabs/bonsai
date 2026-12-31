@@ -103,13 +103,63 @@ impl Repository {
     }
 
     /// Notes the comment character in `args`, if any, for the next steps
-    /// of the rebase it left in progress.
+    /// of the rebase it left in progress. Git's own lines in the message it
+    /// stopped with go back to the configured prefix, which the composer
+    /// and a terminal know them by.
     pub(crate) fn remember_comment_char(&self, args: &[OsString]) {
-        if let Some(comment) = comment_char_in(args)
-            && self.rebase_dir().is_dir()
-        {
+        let Some(comment) = comment_char_in(args) else {
+            return;
+        };
+        let rebasing = self.rebase_dir().is_dir();
+        if rebasing {
             let _ = std::fs::write(self.rebase_dir().join(RECORD), comment.to_string());
         }
+        let path = self.git_dir().join("MERGE_MSG");
+        let Ok(message) = std::fs::read(&path) else {
+            return;
+        };
+        let comment = comment.to_string();
+        // No line of a message in the rebase starts with the character. The
+        // next message of a cherry-pick may have one, so only its conflict
+        // list is Git's.
+        let from = if rebasing {
+            Some(0)
+        } else {
+            conflict_list(&message, comment.as_bytes())
+                .filter(|(_, with)| *with == comment.as_bytes())
+                .map(|(at, _)| at)
+        };
+        let Some(from) = from else {
+            return;
+        };
+        let prefix = self.comment_prefix();
+        let mut shown = message[..from].to_vec();
+        for line in message[from..].split_inclusive(|&b| b == b'\n') {
+            if let Some(rest) = line.strip_prefix(comment.as_bytes()) {
+                shown.extend_from_slice(prefix.as_bytes());
+                shown.extend_from_slice(rest);
+            } else {
+                shown.extend_from_slice(line);
+            }
+        }
+        if shown != message {
+            let _ = std::fs::write(&path, shown);
+        }
+    }
+
+    /// Takes the conflict list Git appended out of `MERGE_MSG`: written
+    /// with one comment character, it wouldn't be stripped with another.
+    fn drop_conflict_list(&self) -> Option<()> {
+        let path = self.git_dir().join("MERGE_MSG");
+        let Ok(message) = std::fs::read(&path) else {
+            return Some(());
+        };
+        if let Some((at, _)) = conflict_list(&message, self.comment_prefix().as_bytes()) {
+            let mut kept = message[..at].trim_ascii_end().to_vec();
+            kept.push(b'\n');
+            std::fs::write(&path, kept).ok()?;
+        }
+        Some(())
     }
 
     /// The comment character to continue or skip `operation` with.
@@ -132,19 +182,20 @@ impl Repository {
         }
         if let Ok(noted) = std::fs::read_to_string(dir.join(RECORD)) {
             let mut noted = noted.trim().chars();
-            return noted.next().filter(|_| noted.next().is_none());
+            let comment = noted.next().filter(|_| noted.next().is_none())?;
+            self.drop_conflict_list()?;
+            return Some(comment);
         }
         let prefix = self.comment_prefix();
         let read = |name: &str| {
             std::fs::read(dir.join(name))
                 .map_or_default(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         };
-        // Comments in the todo list, a squash's message so far, and a
-        // merge's conflict list were written with the configured one.
-        if self.git_dir().join("MERGE_HEAD").exists()
-            || ["git-rebase-todo", "message-squash", "message-fixup"]
-                .iter()
-                .any(|name| read(name).lines().any(|line| line.starts_with(&prefix)))
+        // Comments in the todo list and a squash's message so far were
+        // written with the configured one.
+        if ["git-rebase-todo", "message-squash", "message-fixup"]
+            .iter()
+            .any(|name| read(name).lines().any(|line| line.starts_with(&prefix)))
         {
             return None;
         }
@@ -155,6 +206,7 @@ impl Repository {
         messages.push('\n');
         messages.push_str(&read("message"));
         let comment = unused_in(&messages, &prefix)?;
+        self.drop_conflict_list()?;
         std::fs::write(dir.join(RECORD), comment.to_string()).ok()?;
         Some(comment)
     }
@@ -165,21 +217,29 @@ impl Repository {
     /// another, so the list is taken out of the message here.
     fn stopped_pick_comment_char(&self) -> Option<char> {
         let path = self.git_dir().join("MERGE_MSG");
-        let message = std::fs::read(&path).ok()?;
-        // With `commit.cleanup=scissors` Git cuts the message at a line
-        // it finds by the comment character, and strips no comments.
-        if message
-            .windows(SCISSORS.len())
-            .any(|window| window == SCISSORS)
-        {
-            return None;
-        }
+        let mut message = std::fs::read(&path).ok()?;
         let prefix = self.comment_prefix();
+        // With `commit.cleanup=scissors` the conflict list follows a line
+        // that cuts the message, which Git heeds only with an editor open.
+        // Without one it strips comments as ever, so the cut is made here.
+        let scissors = [prefix.as_bytes(), SCISSORS].concat();
+        let cut = message
+            .split_inclusive(|&b| b == b'\n')
+            .scan(0, |at, line| {
+                let start = *at;
+                *at += line.len();
+                Some((start, line))
+            })
+            .find(|(_, line)| line.trim_ascii_end() == scissors)
+            .map(|(at, _)| at);
+        if let Some(at) = cut {
+            message.truncate(at);
+        }
         let list = conflict_list(&message, prefix.as_bytes());
         let body = &message[..list.map_or(message.len(), |(at, _)| at)];
         let comment = unused_in(&String::from_utf8_lossy(body), &prefix);
         let foreign = list.is_some_and(|(_, with)| with != prefix.as_bytes());
-        if list.is_some() && (comment.is_some() || foreign) {
+        if (list.is_some() || cut.is_some()) && (comment.is_some() || foreign) {
             let mut kept = body.trim_ascii_end().to_vec();
             kept.push(b'\n');
             std::fs::write(&path, kept).ok()?;

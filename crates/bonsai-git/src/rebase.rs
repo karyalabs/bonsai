@@ -347,11 +347,12 @@ pub fn rebase_todo_running(
 /// The todo line that runs `run` after a commit, with the variables Git
 /// exports to exec lines unset: a command that runs Git in another
 /// repository, as test suites with Git fixtures do, would otherwise write
-/// into this one (`GIT_DIR` in a linked worktree).
+/// into this one (`GIT_DIR` in a linked worktree), or run with the settings
+/// Bonsai gives this rebase alone.
 fn test_line(run: &str) -> String {
     format!(
         "exec unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_EDITOR \
-         GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION; {run}\n"
+         GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION GIT_CONFIG_PARAMETERS; {run}\n"
     )
 }
 
@@ -1650,7 +1651,7 @@ mod tests {
             rebase_todo_running(Path::new("git"), &steps, dir.path(), Some(" make test ")).unwrap();
         let lines: Vec<&str> = todo.lines().collect();
         let exec = "exec unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_EDITOR \
-                    GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION; make test";
+                    GIT_SEQUENCE_EDITOR GIT_REFLOG_ACTION GIT_CONFIG_PARAMETERS; make test";
         let test = |n: usize| lines.iter().position(|l| *l == exec) == Some(n);
         // After a's fixup and new message, then after d.
         assert!(lines[4].contains("commit --amend"));
