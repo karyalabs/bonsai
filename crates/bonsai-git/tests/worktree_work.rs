@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use bonsai_git::{Git, NewWorktree, Repository, Undo, UndoStep};
+use bonsai_git::{Git, NewWorktree, Oid, Repository, Undo, UndoStep};
 
 fn git() -> Git {
     Git::locate(None).unwrap()
@@ -208,4 +208,183 @@ fn an_undo_that_meets_a_link_writes_nothing() {
         "newer work\n",
         "refused, but written over, and no redo is returned"
     );
+}
+
+fn rebase_at(w: &Path, editor: &str, args: &[&str]) {
+    let editor = format!("sequence.editor=sed -i {editor}");
+    let mut full = vec!["-c", editor.as_str(), "rebase", "-i"];
+    full.extend(args);
+    run(w, &full);
+}
+
+#[test]
+fn forgetting_a_missing_worktree_keeps_what_a_rebase_set_aside() {
+    let (d, root, r) = fixture(&["a"]);
+    let w = d.path().join("w");
+    r.add_worktree(
+        &w,
+        &NewWorktree::NewBranch {
+            name: "t".into(),
+            start: None,
+        },
+    )
+    .unwrap();
+    commit_at(&w, "one");
+    write(&w, "a", "uncommitted work\n");
+    rebase_at(&w, "-e s/^pick/edit/", &["--autostash", "HEAD^"]);
+    run(&w, &["branch", "keep"]);
+    fs::remove_dir_all(&w).unwrap();
+    r.prune_worktrees().unwrap();
+    assert_eq!(run(&root, &["show", "stash@{0}:a"]), "uncommitted work");
+    assert_eq!(run(&root, &["worktree", "list"]).lines().count(), 1);
+}
+
+#[test]
+fn a_bisect_worktree_with_skipped_edits_stays() {
+    let (d, root, r) = fixture(&["a", "local.toml"]);
+    let good = run(&root, &["rev-parse", "HEAD"]);
+    for n in 0..4 {
+        commit_at(&root, &format!("c{n}"));
+    }
+    let bad = run(&root, &["rev-parse", "HEAD"]);
+    r.bisect_start(&bad, &[&good]).unwrap();
+    let w = d.path().join("w");
+    r.move_bisect_to_worktree(&w).unwrap();
+    let there = Repository::discover(&git(), &w).unwrap();
+    write(&w, "local.toml", "mine\n");
+    there.set_skipped(&["local.toml".into()], true).unwrap();
+    assert!(r.remove_bisect_worktree(&w).is_err());
+    assert_eq!(read(&w, "local.toml"), "mine\n");
+}
+
+/// `git gc` elsewhere removed the marked commit: nothing is left to keep.
+#[test]
+fn forgets_a_missing_worktree_whose_marked_commit_is_gone() {
+    let (d, root, r) = fixture(&["a"]);
+    let good = run(&root, &["rev-parse", "HEAD"]);
+    commit_at(&root, "two");
+    commit_at(&root, "three");
+    let w = d.path().join("w");
+    r.add_worktree(&w, &NewWorktree::Detached("HEAD".into()))
+        .unwrap();
+    run(&w, &["bisect", "start"]);
+    commit_at(&w, "work");
+    run(&w, &["bisect", "bad"]);
+    run(&w, &["bisect", "good", &good]);
+    fs::remove_dir_all(&w).unwrap();
+    run(&root, &["reflog", "expire", "--expire=now", "--all"]);
+    run(
+        &root,
+        &[
+            "-c",
+            "gc.worktreePruneExpire=never",
+            "gc",
+            "-q",
+            "--prune=now",
+        ],
+    );
+    r.prune_worktrees().unwrap();
+}
+
+#[test]
+fn a_worktree_that_a_paused_rebase_moved_off_its_commits_stays() {
+    let (d, _root, r) = fixture(&["a"]);
+    let w = d.path().join("w");
+    r.add_worktree(&w, &NewWorktree::Detached("HEAD".into()))
+        .unwrap();
+    commit_at(&w, "c1");
+    commit_at(&w, "c2");
+    rebase_at(&w, "1ibreak", &["HEAD~2"]);
+    let refused = r.remove_worktree(&w, true).unwrap_err().to_string();
+    assert!(refused.contains("c2"), "{refused}");
+}
+
+#[test]
+fn a_worktree_whose_bisect_started_at_its_own_commit_stays() {
+    let (d, root, r) = fixture(&["a"]);
+    let good = run(&root, &["rev-parse", "HEAD"]);
+    for n in 0..4 {
+        commit_at(&root, &format!("c{n}"));
+    }
+    let w = d.path().join("w");
+    r.add_worktree(&w, &NewWorktree::Detached("HEAD".into()))
+        .unwrap();
+    commit_at(&w, "work");
+    run(&w, &["bisect", "start", "main", &good]);
+    let refused = r.remove_worktree(&w, true).unwrap_err().to_string();
+    assert!(refused.contains("work"), "{refused}");
+}
+
+#[test]
+fn knows_which_hidden_files_changed() {
+    let (d, root, r) = fixture(&["a", "b"]);
+    write(&root, "crlf.txt", "x\r\ny\r\n");
+    std::os::unix::fs::symlink("a", root.join("link")).unwrap();
+    run(&root, &["add", "-A"]);
+    run(&root, &["commit", "-qm", "more"]);
+    run(&root, &["config", "core.autocrlf", "true"]);
+    let w = d.path().join("w");
+    r.add_worktree(
+        &w,
+        &NewWorktree::NewBranch {
+            name: "t".into(),
+            start: None,
+        },
+    )
+    .unwrap();
+    let there = Repository::discover(&git(), &w).unwrap();
+    there
+        .set_skipped(&["a".into(), "crlf.txt".into(), "link".into()], true)
+        .unwrap();
+    assert!(!r.worktree_hides_work(&w), "nothing changed");
+    fs::remove_file(w.join("link")).unwrap();
+    std::os::unix::fs::symlink("b", w.join("link")).unwrap();
+    assert!(r.worktree_hides_work(&w), "the link points elsewhere");
+    fs::remove_file(w.join("link")).unwrap();
+    std::os::unix::fs::symlink("a", w.join("link")).unwrap();
+    run(&w, &["update-index", "--assume-unchanged", "b"]);
+    assert!(!r.worktree_hides_work(&w));
+    write(&w, "b", "mine\n");
+    assert!(r.worktree_hides_work(&w), "assumed unchanged, but changed");
+}
+
+/// The newer text of the first file stays when a later one can't go back.
+#[test]
+fn an_undo_that_meets_a_folder_or_file_writes_nothing() {
+    for folder in [true, false] {
+        let (_d, root, r) = fixture(&["a.txt"]);
+        write(&root, "a.txt", "old edit\n");
+        write(&root, "n/idea", "idea\n");
+        let files = r.back_up_files(&["a.txt".into(), "n/idea".into()]).unwrap();
+        r.discard(&["a.txt".into()]).unwrap();
+        fs::remove_dir_all(root.join("n")).unwrap();
+        write(&root, "a.txt", "newer work\n");
+        if folder {
+            write(&root, "n/idea/x", "x\n");
+        } else {
+            write(&root, "n", "a file now\n");
+        }
+        let undo = Undo {
+            name: "Discard".into(),
+            steps: vec![
+                UndoStep::SetRef {
+                    name: "refs/tags/x".into(),
+                    expect: None,
+                    target: Some(Oid::new(run(&root, &["rev-parse", "HEAD"]))),
+                },
+                UndoStep::RestoreFiles { files },
+            ],
+        };
+        assert!(r.apply_undo(&undo).is_err());
+        assert_eq!(read(&root, "a.txt"), "newer work\n");
+        assert_eq!(run(&root, &["tag"]), "", "no step ran");
+        // As the message says, then again.
+        if folder {
+            fs::remove_dir_all(root.join("n")).unwrap();
+        } else {
+            fs::remove_file(root.join("n")).unwrap();
+        }
+        r.apply_undo(&undo).unwrap();
+        assert_eq!(read(&root, "n/idea"), "idea\n");
+    }
 }

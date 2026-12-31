@@ -712,6 +712,11 @@ impl Repository {
                 }
             )));
         }
+        if self.worktree_hides_work(path) {
+            return Err(Error::Refused(
+                "It has changes to files Git skips, or changes a rebase set aside. Keep what you need, then try again.".into(),
+            ));
+        }
         // The commits the bisect tests are on a branch already. One made
         // here and marked is only in the worktree's own bisect refs.
         if let Some(commit) = self.unnamed_commit(path)? {

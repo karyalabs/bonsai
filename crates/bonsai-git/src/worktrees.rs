@@ -145,10 +145,36 @@ impl Repository {
     fn unnamed_commit_of(&self, list: &[Worktree], target: usize) -> Result<Option<String>> {
         let born = |oid: &&Oid| oid.as_str().bytes().any(|byte| byte != b'0');
         let git = self.git();
-        let mut args = vec!["rev-list".to_owned(), "--max-count=1".to_owned()];
+        let mut args = vec![
+            "rev-list".to_owned(),
+            "--max-count=1".to_owned(),
+            // A mark can outlive its commit: `git gc` in another worktree
+            // doesn't look at it. Nothing is left to save then.
+            "--ignore-missing".to_owned(),
+        ];
+        let named = args.len();
         args.extend(list[target].head.iter().filter(born).map(Oid::to_string));
         // A bisect's marks are the worktree's own refs. Git reads them from
         // its folder; with that gone, they are still files in its record.
+        let record = self.worktree_record(&list[target].path);
+        let is_oid =
+            |text: &String| text.len() >= 40 && text.bytes().all(|b| b.is_ascii_hexdigit());
+        // Where a paused rebase or a bisect started, which HEAD has left.
+        args.extend(
+            record
+                .iter()
+                .flat_map(|record| {
+                    [
+                        "rebase-merge/orig-head",
+                        "rebase-apply/orig-head",
+                        "BISECT_START",
+                    ]
+                    .map(|name| record.join(name))
+                })
+                .filter_map(|file| std::fs::read_to_string(file).ok())
+                .map(|oid| oid.trim().to_owned())
+                .filter(is_oid),
+        );
         if list[target].path.is_dir() {
             if let Ok(marks) = git.run(
                 &git.command(["for-each-ref", "--format=%(objectname)", "refs/bisect/"])
@@ -156,7 +182,7 @@ impl Repository {
             ) {
                 args.extend(marks.stdout_lossy().lines().map(str::to_owned));
             }
-        } else if let Some(record) = self.worktree_record(&list[target].path)
+        } else if let Some(record) = record
             && let Ok(marks) = std::fs::read_dir(record.join("refs").join("bisect"))
         {
             args.extend(
@@ -164,10 +190,10 @@ impl Repository {
                     .flatten()
                     .filter_map(|mark| std::fs::read_to_string(mark.path()).ok())
                     .map(|oid| oid.trim().to_owned())
-                    .filter(|oid| oid.len() >= 40 && oid.bytes().all(|b| b.is_ascii_hexdigit())),
+                    .filter(is_oid),
             );
         }
-        if args.len() == 2 {
+        if args.len() == named {
             return Ok(None);
         }
         // Bonsai keeps a ref for each pull request it fetched.
@@ -229,8 +255,8 @@ impl Repository {
     }
 
     /// Whether removing the worktree at `path` would delete work that Git
-    /// wouldn't mention: edits to files whose changes are skipped, or the
-    /// changes a paused rebase put aside.
+    /// wouldn't mention: edits to files whose changes are skipped or assumed not to
+    /// exist, or the changes a paused rebase put aside.
     #[must_use]
     pub fn worktree_hides_work(&self, path: &Path) -> bool {
         let set_aside = self.worktree_record(path).is_some_and(|record| {
@@ -252,8 +278,13 @@ impl Repository {
     pub fn remove_worktree(&self, path: &Path, force: bool) -> Result<()> {
         if let Some(commit) = self.unnamed_commit(path)? {
             return Err(crate::Error::Refused(format!(
-                "{} has commits no branch has, such as {commit}. Make a branch for them there, then remove it.",
-                path.display()
+                "{} has commits no branch has, such as {commit}. Make a branch {}, then remove it.",
+                path.display(),
+                if path.is_dir() {
+                    "for them there"
+                } else {
+                    "at that commit"
+                }
             )));
         }
         self.remove_worktree_unchecked(path, force)
@@ -384,7 +415,8 @@ impl Repository {
         Ok(())
     }
 
-    /// Forgets worktrees whose folders were deleted.
+    /// Forgets worktrees whose folders were deleted. Changes a paused
+    /// rebase set aside in one become a stash.
     ///
     /// # Errors
     /// When Git fails, or one of them has commits nothing else names: see
@@ -404,6 +436,32 @@ impl Repository {
             }
         }
         let git = self.git();
+        // What a rebase set aside there becomes a stash, which every
+        // worktree shares.
+        for worktree in list
+            .iter()
+            .filter(|worktree| worktree.prunable && worktree.locked.is_none())
+        {
+            let Some(record) = self.worktree_record(&worktree.path) else {
+                continue;
+            };
+            for file in [
+                "rebase-merge/autostash",
+                "rebase-apply/autostash",
+                "MERGE_AUTOSTASH",
+            ] {
+                let Ok(oid) = std::fs::read_to_string(record.join(file)) else {
+                    continue;
+                };
+                let message = format!("Set aside in {}", worktree.path.display());
+                git.run(
+                    &git.command(["stash", "store", "-m", message.as_str(), oid.trim()])
+                        .cwd(self.root()),
+                )?;
+                // Once, even if forgetting the worktree fails.
+                let _ = std::fs::remove_file(record.join(file));
+            }
+        }
         git.run(&git.command(["worktree", "prune"]).cwd(self.root()))?;
         Ok(())
     }
