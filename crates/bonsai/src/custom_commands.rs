@@ -158,6 +158,33 @@ pub fn capture(
     cancel: Option<&bonsai_git::CancelToken>,
 ) -> Result<Captured, String> {
     let (shell, flags) = shell();
+    capture_with(&shell, flags, name, text, env, root, limit, cancel)
+}
+
+/// [`capture`] with `shell` and its `flags`.
+#[allow(clippy::too_many_arguments)]
+fn capture_with(
+    shell: &std::ffi::OsStr,
+    flags: &[&str],
+    name: &str,
+    text: &str,
+    env: &[(&str, String)],
+    root: &Path,
+    limit: u64,
+    cancel: Option<&bonsai_git::CancelToken>,
+) -> Result<Captured, String> {
+    // An interactive shell reads the person's startup files first, and
+    // what those print (a greeting, a completion that didn't load) isn't
+    // the command's output. The command starts by printing a line only
+    // this run knows, and what's before it is left out.
+    let mark = format!(
+        "bonsai-ran-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let text = &format!("printf '\\n%s\\n' {mark}\n{text}");
     // Output goes to a file rather than a pipe: a child the command leaves
     // running would hold a pipe open, and reading it would wait for that.
     let log_path = std::env::temp_dir().join(format!(
@@ -171,7 +198,7 @@ pub fn capture(
         |error: std::io::Error| format!("Bonsai couldn't run \u{201c}{name}\u{201d}: {error}");
     let log = std::fs::File::create(&log_path).map_err(failed)?;
     let log_err = log.try_clone().map_err(failed)?;
-    let mut process = std::process::Command::new(&shell);
+    let mut process = std::process::Command::new(shell);
     process
         .args(flags)
         .arg(text)
@@ -218,7 +245,7 @@ pub fn capture(
         }
     });
     let (output, truncated) = read_tail(&log_path, limit);
-    let output = bonsai_git::plain_text(bonsai_git::without_shell_noise(&output));
+    let output = bonsai_git::plain_text(after_startup(&output, &mark));
     let _ = std::fs::remove_file(&log_path);
     if status
         .as_ref()
@@ -229,7 +256,7 @@ pub fn capture(
     let status = status.map_err(|error| {
         format!(
             "Bonsai couldn't start {} to run \u{201c}{name}\u{201d}: {error}",
-            Path::new(&shell).display(),
+            Path::new(shell).display(),
         )
     })?;
     Ok(Captured {
@@ -238,6 +265,22 @@ pub fn capture(
         output,
         truncated,
     })
+}
+
+/// What a command printed: `output` after the line holding `mark`, which
+/// the command prints as it starts. Without that line (the shell stopped
+/// in a startup file, or so much was printed that the line is gone) all
+/// of it, less what bash always says with no terminal.
+fn after_startup<'a>(output: &'a str, mark: &str) -> &'a str {
+    let line = format!("\n{mark}\n");
+    // Output cut to its end can start with the line itself.
+    if let Some(rest) = output.strip_prefix(&line[1..]) {
+        return rest;
+    }
+    output.find(&line).map_or_else(
+        || bonsai_git::without_shell_noise(output),
+        |at| &output[at + line.len()..],
+    )
 }
 
 /// The last `limit` bytes of the file at `path`, from a line start, and
@@ -351,6 +394,54 @@ mod tests {
         run(&run_it, &CommandSubject::Branch(name.clone()), dir.path()).unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), name);
         assert!(!dir.path().join("pwned").exists());
+    }
+
+    #[test]
+    fn leaves_out_what_the_shells_startup_files_print() {
+        let dir = tempfile::tempdir().unwrap();
+        let startup = dir.path().join("startup");
+        std::fs::write(
+            &startup,
+            "echo welcome\necho 'command not found: compdef' >&2\n",
+        )
+        .unwrap();
+        let ran = |text: &str| {
+            capture_with(
+                std::ffi::OsStr::new("/bin/bash"),
+                &["--rcfile", startup.to_str().unwrap(), "-i", "-c"],
+                "Check",
+                text,
+                &[],
+                dir.path(),
+                OUTPUT_BYTES,
+                None,
+            )
+            .unwrap()
+        };
+        let both = ran("echo out; echo err >&2; sh -c 'exit 3'");
+        assert_eq!(both.output, "out\nerr\n");
+        assert_eq!(both.code, Some(3));
+        assert_eq!(ran("true").output, "");
+        // A command that prints more than is kept still shows its end.
+        let long = ran("i=0; while [ $i -lt 5000 ]; do echo line; i=$((i+1)); done; echo end");
+        assert!(long.truncated);
+        assert!(long.output.ends_with("line\nend\n"), "{}", long.output);
+        assert!(!long.output.contains("bonsai-ran"), "{}", long.output);
+    }
+
+    #[test]
+    fn shows_everything_when_the_shell_stops_before_the_command() {
+        assert_eq!(after_startup("welcome\n\nmark-1\nout\n", "mark-1"), "out\n");
+        assert_eq!(after_startup("\nmark-1\n", "mark-1"), "");
+        assert_eq!(after_startup("mark-1\nout\n", "mark-1"), "out\n");
+        assert_eq!(
+            after_startup("startup: syntax error\n", "mark-1"),
+            "startup: syntax error\n"
+        );
+        assert_eq!(
+            after_startup("bash: no job control in this shell\nx\n", "mark-1"),
+            "x\n"
+        );
     }
 
     #[test]

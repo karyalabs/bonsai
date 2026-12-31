@@ -297,4 +297,15 @@ fn reads_a_prune_dry_run() {
         bonsai_git::parse_prune_dry_run("prune: 2 local objects, 2 retained, done.\n"),
         (0, 0)
     );
+    // Git LFS 3.8.1, word for word.
+    assert_eq!(
+        bonsai_git::parse_prune_dry_run(
+            "3 local objects, 1 retained, done.\n2 files would be pruned (20 KB), done.\n"
+        ),
+        (2, 20_000)
+    );
+    assert_eq!(
+        bonsai_git::parse_prune_dry_run("2 local objects, 2 retained, done.\n"),
+        (0, 0)
+    );
 }

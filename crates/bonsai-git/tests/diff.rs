@@ -571,3 +571,52 @@ fn word_diffs_keep_accented_letters_and_dashes_whole() {
         .collect();
     assert_eq!(changed, ["café", "cafè", "bien", "très"]);
 }
+
+/// Git takes its locale from the environment: none when the app starts
+/// from the Dock, UTF-8 when it starts from a terminal.
+#[test]
+fn word_diffs_read_the_same_in_the_c_locale_and_a_utf8_one() {
+    let utf8 = if cfg!(target_os = "macos") {
+        "en_US.UTF-8"
+    } else {
+        "C.UTF-8"
+    };
+    for locale in ["C", utf8] {
+        let (_dir, root, _) = fixture();
+        let repository = Repository::open(&git().with_env("LC_ALL", locale), &root).unwrap();
+        // "à" and "Å" end in bytes that are spaces in Latin-1.
+        std::fs::write(
+            root.join("keep.txt"),
+            "Le café est à Århus, puis déjà_vu ici.\n",
+        )
+        .unwrap();
+        run(&root, &["commit", "-qam", "accents"]);
+        std::fs::write(
+            root.join("keep.txt"),
+            "Le cafè est à Åre, puis déjà_lu ici.\n",
+        )
+        .unwrap();
+        let options = DiffOptions {
+            word_diff: true,
+            ..DiffOptions::default()
+        };
+        let DiffOutput::Patch(text) = repository
+            .diff(&DiffTarget::Unstaged(vec!["keep.txt".into()]), options)
+            .unwrap()
+        else {
+            panic!("too large");
+        };
+        assert!(!text.contains('\u{fffd}'), "{locale}: {text}");
+        let changed: Vec<String> = bonsai_git::parse_word_diff(&text)[0].hunks[0].lines[0]
+            .runs
+            .iter()
+            .filter(|(kind, _)| *kind != bonsai_git::WordKind::Same)
+            .map(|(_, text)| text.clone())
+            .collect();
+        assert_eq!(
+            changed,
+            ["café", "cafè", "Århus", "Åre", "déjà_vu", "déjà_lu"],
+            "{locale}"
+        );
+    }
+}

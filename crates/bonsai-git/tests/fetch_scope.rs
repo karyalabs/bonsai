@@ -135,10 +135,20 @@ fn handles_deleted_branches_followed_copies_and_odd_settings() {
     let clone = base.join("clone");
     let git = Git::locate(None).unwrap();
     let repository = Repository::open(&git, &clone).unwrap();
-    // A remote whose name starts with this one's keeps its copies.
+    // A remote whose name starts with this one's keeps its copies. Git
+    // 2.54 no longer adds one (`git remote add` refuses the name), but
+    // repositories that have one keep it, so it's written as Git wrote it.
     run(
         &clone,
-        &["remote", "add", "origin/fork", origin.to_str().unwrap()],
+        &["config", "remote.origin/fork.url", origin.to_str().unwrap()],
+    );
+    run(
+        &clone,
+        &[
+            "config",
+            "remote.origin/fork.fetch",
+            "+refs/heads/*:refs/remotes/origin/fork/*",
+        ],
     );
     run(&clone, &["fetch", "-q", "origin/fork"]);
 
