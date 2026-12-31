@@ -1427,3 +1427,23 @@ fn a_second_cherry_pick_with_scissors_leaves_no_git_lines() {
         "second\n\nbody"
     );
 }
+
+/// Newer versions of Git commit from `rebase-merge/message` and list the
+/// conflicts there too.
+#[test]
+fn a_conflict_list_in_the_rebases_own_message_goes_as_well() {
+    let f = Fixture::new();
+    let message = "#123 Fix login\n\n# Background";
+    topic_that_conflicts_with_main(&f, message);
+    f.run(&["switch", "-q", "topic"]);
+    let g = git();
+    g.run_unchecked(&g.command(["rebase", "main"]).cwd(&f.root))
+        .unwrap();
+    std::fs::write(
+        f.root.join(".git/rebase-merge/message"),
+        format!("{message}\n\n# Conflicts:\n#\tone.txt\n"),
+    )
+    .unwrap();
+    assert_eq!(resolve_and_continue(&f), Integration::Completed);
+    assert_eq!(f.run(&["log", "-1", "--format=%B"]).trim_end(), message);
+}

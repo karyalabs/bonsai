@@ -4,7 +4,10 @@
 //! a comment character no message line starts with, it keeps them, and its
 //! own comment lines still go.
 
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 use crate::{InProgress, Repository, commit::unused_comment_char};
 
@@ -114,11 +117,27 @@ impl Repository {
         if rebasing {
             let _ = std::fs::write(self.rebase_dir().join(RECORD), comment.to_string());
         }
-        let path = self.git_dir().join("MERGE_MSG");
-        let Ok(message) = std::fs::read(&path) else {
+        let comment = comment.to_string();
+        for path in self.stopped_messages() {
+            self.show_with_configured_prefix(&path, &comment, rebasing);
+        }
+    }
+
+    /// The files that hold the message Git stopped with. Newer versions of
+    /// Git commit a rebase's from its own folder, conflict list and all.
+    fn stopped_messages(&self) -> [PathBuf; 2] {
+        [
+            self.git_dir().join("MERGE_MSG"),
+            self.rebase_dir().join("message"),
+        ]
+    }
+
+    /// Writes Git's own lines in the message at `path`, which start with
+    /// `comment`, with the configured prefix.
+    fn show_with_configured_prefix(&self, path: &Path, comment: &str, rebasing: bool) {
+        let Ok(message) = std::fs::read(path) else {
             return;
         };
-        let comment = comment.to_string();
         // No line of a message in the rebase starts with the character. The
         // next message of a cherry-pick may have one, so only its conflict
         // list, and the line that cuts it off, are Git's.
@@ -145,21 +164,23 @@ impl Repository {
             }
         }
         if shown != message {
-            let _ = std::fs::write(&path, shown);
+            let _ = std::fs::write(path, shown);
         }
     }
 
-    /// Takes the conflict list Git appended out of `MERGE_MSG`: written
-    /// with one comment character, it wouldn't be stripped with another.
+    /// Takes the conflict list Git appended out of the message it stopped
+    /// with: written with one comment character, it wouldn't be stripped
+    /// with another.
     fn drop_conflict_list(&self) -> Option<()> {
-        let path = self.git_dir().join("MERGE_MSG");
-        let Ok(message) = std::fs::read(&path) else {
-            return Some(());
-        };
-        if let Some((at, _)) = conflict_list(&message, self.comment_prefix().as_bytes()) {
-            let mut kept = message[..at].trim_ascii_end().to_vec();
-            kept.push(b'\n');
-            std::fs::write(&path, kept).ok()?;
+        for path in self.stopped_messages() {
+            let Ok(message) = std::fs::read(&path) else {
+                continue;
+            };
+            if let Some((at, _)) = conflict_list(&message, self.comment_prefix().as_bytes()) {
+                let mut kept = message[..at].trim_ascii_end().to_vec();
+                kept.push(b'\n');
+                std::fs::write(&path, kept).ok()?;
+            }
         }
         Some(())
     }
