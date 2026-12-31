@@ -190,14 +190,16 @@ pub enum LfsPruneBlocker {
     NoRemote(String),
 }
 
-/// Reads `prune: 2 files would be pruned (400 KB), done.` from a dry run:
-/// the count, and the size in bytes (Git LFS counts a KB as 1000 bytes and
-/// rounds, so this is close, not exact).
+/// Reads `2 files would be pruned (400 KB), done.` from a dry run: the
+/// count, and the size in bytes (Git LFS counts a KB as 1000 bytes and
+/// rounds, so this is close, not exact). Some versions of Git LFS begin
+/// each line with `prune: `; 3.8.1 doesn't.
 #[must_use]
 pub fn parse_prune_dry_run(text: &str) -> (usize, u64) {
     text.lines()
         .find_map(|line| {
-            let rest = line.trim().strip_prefix("prune: ")?;
+            let line = line.trim();
+            let rest = line.strip_prefix("prune: ").unwrap_or(line);
             let (count, rest) = rest.split_once(' ')?;
             let rest = rest
                 .strip_prefix("files would be pruned (")
