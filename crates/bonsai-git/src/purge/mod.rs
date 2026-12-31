@@ -773,31 +773,52 @@ impl Repository {
                 continue;
             };
             let listed = String::from_utf8_lossy(&listed);
-            let noted: std::collections::HashSet<&str> = listed
+            let noted: HashMap<&str, &str> = listed
                 .lines()
                 .filter_map(|line| line.split_once(' '))
-                .map(|(_, object)| object.trim())
+                .map(|(note, object)| (object.trim(), note))
                 .collect();
             let mut input = String::new();
-            for (old, new) in rewritten.iter().filter(|(old, _)| noted.contains(old)) {
-                let _ = writeln!(input, "{old} {new}");
+            // Commits that only differed in what's gone become one, with
+            // the notes of each.
+            let mut carried: HashMap<&str, Vec<&str>> = HashMap::new();
+            let mut more: Vec<(&str, &str)> = Vec::new();
+            for &(old, new) in &rewritten {
+                let Some(&note) = noted.get(old) else {
+                    continue;
+                };
+                let there = carried.entry(new).or_default();
+                if there.is_empty() {
+                    let _ = writeln!(input, "{old} {new}");
+                } else if !there.contains(&note) {
+                    more.push((note, new));
+                }
+                there.push(note);
             }
             if input.is_empty() {
                 continue;
             }
-            let mut command = self
-                .git()
-                .command(["notes", reference.as_str(), "copy", "--force", "--stdin"])
-                .cwd(self.root())
-                .stdin(input);
-            if let Some(author) = author {
-                command = command
-                    .env("GIT_AUTHOR_NAME", &author.name)
-                    .env("GIT_AUTHOR_EMAIL", &author.email)
-                    .env("GIT_COMMITTER_NAME", &author.name)
-                    .env("GIT_COMMITTER_EMAIL", &author.email);
+            let run = |args: &[&str], stdin: String| {
+                let mut command = self
+                    .git()
+                    .command(["notes", reference.as_str()].iter().chain(args).copied())
+                    .cwd(self.root())
+                    .stdin(stdin);
+                if let Some(author) = author {
+                    command = command
+                        .env("GIT_AUTHOR_NAME", &author.name)
+                        .env("GIT_AUTHOR_EMAIL", &author.email)
+                        .env("GIT_COMMITTER_NAME", &author.name)
+                        .env("GIT_COMMITTER_EMAIL", &author.email);
+                }
+                self.git().run(&command)
+            };
+            let mut done = run(&["copy", "--force", "--stdin"], input).map(drop);
+            for (note, new) in more {
+                done =
+                    done.and_then(|()| run(&["append", "-C", note, new], String::new()).map(drop));
             }
-            if let Err(error) = self.git().run(&command) {
+            if let Err(error) = done {
                 problem.get_or_insert(error);
             }
         }

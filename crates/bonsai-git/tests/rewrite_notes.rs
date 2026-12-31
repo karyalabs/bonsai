@@ -141,3 +141,34 @@ fn a_ref_that_holds_no_notes_stops_nothing() {
         assert!(log(&root).contains("Two: Reviewed by Grace"), "{kind}");
     }
 }
+
+/// Two commits that differ only in the purged file become one.
+#[test]
+fn commits_that_become_one_keep_both_notes() {
+    let (d, root, r) = setup(true);
+    commit(&root, "a.txt", "a\n", "Start");
+    for (branch, secret, note) in [("x", "1", "Note X"), ("y", "2", "Note Y")] {
+        run(&root, &["switch", "-qc", branch, "main"]);
+        std::fs::write(root.join("secret.env"), secret).unwrap();
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        run(&root, &["add", "-A"]);
+        git()
+            .run(
+                &git()
+                    .command(["commit", "-qm", "Same"])
+                    .cwd(&root)
+                    .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+                    .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z"),
+            )
+            .unwrap();
+        run(&root, &["notes", "add", "-m", note]);
+    }
+    r.purge(
+        &[PurgeTarget::Path("secret.env".into())],
+        &d.path().join("b"),
+        &|_| {},
+    )
+    .unwrap();
+    let l = run(&root, &["log", "-1", "--format=%s: %N", "x"]);
+    assert!(l.contains("Note X") && l.contains("Note Y"), "{l}");
+}
