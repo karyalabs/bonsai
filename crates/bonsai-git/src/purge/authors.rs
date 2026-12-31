@@ -423,6 +423,14 @@ impl Repository {
             .iter()
             .map(|(old, mark)| (old.as_str(), mark_oids.get(mark).cloned()))
             .collect();
+        // Before the clean-up deletes the old commits.
+        self.carry_notes(
+            old_to_new
+                .iter()
+                .filter_map(|(old, new)| Some((*old, new.as_deref()?))),
+            Some(to),
+        )
+        .map_err(failed)?;
         self.clean_up(&[], detached_head.as_ref(), &old_to_new, &[])
             .map_err(failed)?;
 

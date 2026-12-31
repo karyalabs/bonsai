@@ -364,7 +364,12 @@ fn prune_keeps_the_lfs_file_of_a_dropped_stash() {
 
     // The server never had it, so this was the only copy.
     assert!(
-        !server.join("lfs/objects").join(&oid[..2]).join(&oid[2..4]).join(&oid).exists()
+        !server
+            .join("lfs/objects")
+            .join(&oid[..2])
+            .join(&oid[2..4])
+            .join(&oid)
+            .exists()
     );
     repository.restore_dropped_stash(&dropped[0]).unwrap();
     let popped = git().run_unchecked(&git().command(["stash", "pop", "-q"]).cwd(&root));
@@ -432,7 +437,10 @@ fn prune_keeps_the_lfs_file_of_an_unpushed_commit_on_another_ref() {
     long_ago(&["branch", "-qD", "experiment"]);
     // What `git gc` does by itself: entries older than 90 days go.
     run(&root, &["reflog", "expire", "--all"]);
-    let pointer = run(&root, &["cat-file", "blob", "refs/wip/experiment:model.bin"]);
+    let pointer = run(
+        &root,
+        &["cat-file", "blob", "refs/wip/experiment:model.bin"],
+    );
     let oid = bonsai_git::parse_lfs_pointer(&pointer).unwrap().oid;
     let object = root
         .join(".git/lfs/objects")
@@ -444,7 +452,12 @@ fn prune_keeps_the_lfs_file_of_an_unpushed_commit_on_another_ref() {
     repository.lfs_prune(None).unwrap();
 
     assert!(
-        !server.join("lfs/objects").join(&oid[..2]).join(&oid[2..4]).join(&oid).exists(),
+        !server
+            .join("lfs/objects")
+            .join(&oid[..2])
+            .join(&oid[2..4])
+            .join(&oid)
+            .exists(),
         "the server never had it"
     );
     assert!(

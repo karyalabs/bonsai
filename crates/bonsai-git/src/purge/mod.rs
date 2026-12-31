@@ -684,6 +684,14 @@ impl Repository {
                 (old.as_str(), new)
             })
             .collect();
+        // Before the clean-up deletes the old commits.
+        self.carry_notes(
+            old_to_new
+                .iter()
+                .filter_map(|(old, new)| Some((*old, new.as_deref()?))),
+            None,
+        )
+        .map_err(failed)?;
         self.clean_up(
             &filtered.emptied_refs,
             detached_head.as_ref(),
@@ -720,6 +728,55 @@ impl Repository {
             blobs_removed,
             blobs_shared,
         })
+    }
+
+    /// Copies each note on a rewritten commit to the commit that replaced
+    /// it, in every notes ref. Notes are kept by commit hash, so a rewrite
+    /// would leave them behind on the old commits. `rewritten` is old and
+    /// new hashes. `author` makes the notes commits instead of the
+    /// configured identity.
+    fn carry_notes<'a>(
+        &self,
+        rewritten: impl Iterator<Item = (&'a str, &'a str)>,
+        author: Option<&Identity>,
+    ) -> Result<()> {
+        let refs = self.git_out(["for-each-ref", "--format=%(refname)", "refs/notes/"])?;
+        let refs = String::from_utf8_lossy(&refs);
+        if refs.trim().is_empty() {
+            return Ok(());
+        }
+        let rewritten: Vec<(&str, &str)> = rewritten.filter(|(old, new)| old != new).collect();
+        for name in refs.lines().filter(|name| !name.is_empty()) {
+            let reference = format!("--ref={name}");
+            let listed = self.git_out(["notes", reference.as_str(), "list"])?;
+            let listed = String::from_utf8_lossy(&listed);
+            let noted: std::collections::HashSet<&str> = listed
+                .lines()
+                .filter_map(|line| line.split_once(' '))
+                .map(|(_, object)| object.trim())
+                .collect();
+            let mut input = String::new();
+            for (old, new) in rewritten.iter().filter(|(old, _)| noted.contains(old)) {
+                let _ = writeln!(input, "{old} {new}");
+            }
+            if input.is_empty() {
+                continue;
+            }
+            let mut command = self
+                .git()
+                .command(["notes", reference.as_str(), "copy", "--force", "--stdin"])
+                .cwd(self.root())
+                .stdin(input);
+            if let Some(author) = author {
+                command = command
+                    .env("GIT_AUTHOR_NAME", &author.name)
+                    .env("GIT_AUTHOR_EMAIL", &author.email)
+                    .env("GIT_COMMITTER_NAME", &author.name)
+                    .env("GIT_COMMITTER_EMAIL", &author.email);
+            }
+            self.git().run(&command)?;
+        }
+        Ok(())
     }
 
     fn detached_head(&self) -> Result<Option<Oid>> {

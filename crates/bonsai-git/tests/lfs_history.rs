@@ -223,3 +223,41 @@ fn refuses_before_any_backup() {
     assert!(git(&root, &["show", "HEAD:a.psd"]).starts_with("version https://git-lfs"));
     assert!(std::fs::read_to_string(&hook).unwrap().contains("npm test"));
 }
+
+/// Notes are kept by commit hash, and the move rewrites every commit, so
+/// each note is copied to the commit that replaced its own.
+#[test]
+fn notes_stay_on_their_commits_after_the_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let root = base.join("app");
+    let repository = Repository::init(&Git::locate(None).unwrap(), &root, Some("main")).unwrap();
+    if repository.lfs_version().is_none() {
+        eprintln!("Git LFS isn't installed; skipping");
+        return;
+    }
+    git(&root, &["config", "user.name", "Ada"]);
+    git(&root, &["config", "user.email", "ada@example.com"]);
+    git(&root, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(root.join("cover.psd"), noise(700_000, 1)).unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "Start"]);
+    git(&root, &["notes", "add", "-m", "Reviewed by Grace"]);
+    std::fs::write(root.join("cover.psd"), noise(600_000, 2)).unwrap();
+    git(&root, &["commit", "-qam", "Cover, take two"]);
+    git(&root, &["notes", "add", "-m", "Shipped in 1.0"]);
+    assert_eq!(
+        git(&root, &["log", "--format=%s: %N", "main"]),
+        "Cover, take two: Shipped in 1.0\n\nStart: Reviewed by Grace\n\n"
+    );
+
+    repository
+        .lfs_migrate_history(&["*.psd".into()], &base.join("backups"), &|_| {})
+        .unwrap();
+
+    assert_eq!(
+        git(&root, &["log", "--format=%s: %N", "main"]),
+        "Cover, take two: Shipped in 1.0\n\nStart: Reviewed by Grace\n\n",
+        "the notes fell off the rewritten commits"
+    );
+}
