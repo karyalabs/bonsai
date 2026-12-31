@@ -684,14 +684,16 @@ impl Repository {
                 (old.as_str(), new)
             })
             .collect();
-        // Before the clean-up deletes the old commits.
-        self.carry_notes(
+        // Before the clean-up deletes the old commits. A commit left out
+        // takes its notes with it: they aren't about its parent. When this
+        // fails, the purge still finishes, and says so at the end.
+        let notes = self.carry_notes(
             old_to_new
                 .iter()
+                .filter(|(old, _)| !filtered.left_out.contains(**old))
                 .filter_map(|(old, new)| Some((*old, new.as_deref()?))),
             None,
-        )
-        .map_err(failed)?;
+        );
         self.clean_up(
             &filtered.emptied_refs,
             detached_head.as_ref(),
@@ -707,6 +709,8 @@ impl Repository {
         let (blobs_removed, blobs_shared) = self
             .verify_purge(targets, &filtered.blobs)
             .map_err(failed)?;
+
+        notes.map_err(failed)?;
 
         let refs_after = self.refs().map_err(failed)?;
         let refs = ref_changes(&refs_before, &refs_after);
@@ -734,21 +738,40 @@ impl Repository {
     /// it, in every notes ref. Notes are kept by commit hash, so a rewrite
     /// would leave them behind on the old commits. `rewritten` is old and
     /// new hashes. `author` makes the notes commits instead of the
-    /// configured identity.
+    /// configured identity; without either, Bonsai does. An error says the
+    /// history itself is rewritten.
     fn carry_notes<'a>(
         &self,
         rewritten: impl Iterator<Item = (&'a str, &'a str)>,
         author: Option<&Identity>,
     ) -> Result<()> {
-        let refs = self.git_out(["for-each-ref", "--format=%(refname)", "refs/notes/"])?;
+        let refs = self.git_out([
+            "for-each-ref",
+            "--format=%(objecttype) %(refname)",
+            "refs/notes/",
+        ])?;
         let refs = String::from_utf8_lossy(&refs);
         if refs.trim().is_empty() {
             return Ok(());
         }
         let rewritten: Vec<(&str, &str)> = rewritten.filter(|(old, new)| old != new).collect();
-        for name in refs.lines().filter(|name| !name.is_empty()) {
+        let bonsai = Identity::new("Bonsai", "bonsai@localhost");
+        let known = |who: &str| self.git_out(["var", who]).is_ok();
+        let author = match author {
+            None if !known("GIT_AUTHOR_IDENT") || !known("GIT_COMMITTER_IDENT") => Some(&bonsai),
+            author => author,
+        };
+        let mut problem = None;
+        for line in refs.lines() {
+            // Git only writes notes on top of a commit.
+            let Some(("commit", name)) = line.split_once(' ') else {
+                continue;
+            };
             let reference = format!("--ref={name}");
-            let listed = self.git_out(["notes", reference.as_str(), "list"])?;
+            // A ref here that doesn't hold notes has none to move.
+            let Ok(listed) = self.git_out(["notes", reference.as_str(), "list"]) else {
+                continue;
+            };
             let listed = String::from_utf8_lossy(&listed);
             let noted: std::collections::HashSet<&str> = listed
                 .lines()
@@ -774,9 +797,15 @@ impl Repository {
                     .env("GIT_COMMITTER_NAME", &author.name)
                     .env("GIT_COMMITTER_EMAIL", &author.email);
             }
-            self.git().run(&command)?;
+            if let Err(error) = self.git().run(&command) {
+                problem.get_or_insert(error);
+            }
         }
-        Ok(())
+        problem.map_or(Ok(()), |error| {
+            Err(Error::Refused(format!(
+                "The history is rewritten, but its notes couldn't be moved to the new commits: {error}"
+            )))
+        })
     }
 
     fn detached_head(&self) -> Result<Option<Oid>> {

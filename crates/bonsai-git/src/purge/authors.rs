@@ -423,14 +423,14 @@ impl Repository {
             .iter()
             .map(|(old, mark)| (old.as_str(), mark_oids.get(mark).cloned()))
             .collect();
-        // Before the clean-up deletes the old commits.
-        self.carry_notes(
+        // Before the clean-up deletes the old commits. When this fails, the
+        // rest still finishes, and says so at the end.
+        let notes = self.carry_notes(
             old_to_new
                 .iter()
                 .filter_map(|(old, new)| Some((*old, new.as_deref()?))),
             Some(to),
-        )
-        .map_err(failed)?;
+        );
         self.clean_up(&[], detached_head.as_ref(), &old_to_new, &[])
             .map_err(failed)?;
 
@@ -441,6 +441,7 @@ impl Repository {
                 leftover.commits, leftover.tags
             ))));
         }
+        notes.map_err(failed)?;
         let refs_after = self.refs().map_err(failed)?;
         let commits_rewritten = old_to_new
             .iter()
