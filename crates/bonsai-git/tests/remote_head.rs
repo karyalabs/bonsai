@@ -165,6 +165,11 @@ fn a_remote_without_a_default_is_asked_once() {
     // Taken away on purpose after that: Bonsai leaves it alone.
     git(&server, &["symbolic-ref", "HEAD", "refs/heads/master"]);
     repository.fetch(None, true, None, None).unwrap();
+    // Asking again would have found master and dropped the note.
+    assert_eq!(
+        git(&work, &["config", "remote.origin.bonsaiHeadAsked"]),
+        "(none)"
+    );
     let git_bin = Git::locate(None).unwrap();
     let head = git_bin
         .run(

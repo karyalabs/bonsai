@@ -195,6 +195,7 @@ fn keeps_shared_notes_apart_and_reports_real_failures() {
         .unwrap_err()
         .to_string();
     assert!(!failed.contains("NOTES_MERGE_PARTIAL"), "{failed}");
+    assert!(failed.contains("tell me who you are"), "{failed}");
     assert!(
         !desktop.join(".git/NOTES_MERGE_REF").exists(),
         "the failed merge is cleaned up"
