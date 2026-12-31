@@ -198,3 +198,40 @@ fn never_writes_through_a_planted_link_and_lists_untracked_rules() {
     );
     assert_eq!(rules.left_out, vec!["sub/drafts/a.md"]);
 }
+
+/// Adding and removing a rule keep the other lines of `.gitattributes`
+/// byte for byte, also when the file isn't UTF-8 (a Latin-1 file name).
+#[test]
+fn keeps_lines_that_are_not_utf8_as_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = Repository::init(&git(), root, Some("main")).unwrap();
+    let file = root.join(".gitattributes");
+    // "café" in Latin-1, as the files are named on disk.
+    let theirs: &[u8] = b"caf\xe9.dat binary\ncaf\xe9.log\texport-ignore -text\r\n";
+    std::fs::write(&file, theirs).unwrap();
+    repository
+        .add_export_rule("/docs", ExportRuleKind::LeaveOut)
+        .unwrap();
+    let added = [theirs, b"/docs export-ignore\r\n"].concat();
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        added,
+        "{:?}",
+        String::from_utf8_lossy(&std::fs::read(&file).unwrap())
+    );
+
+    let rules = repository.export_rules().unwrap().rules;
+    assert_eq!(rules.len(), 2);
+    // A rule on a line of its own: the line goes, the rest stays.
+    let docs = rules.iter().find(|rule| rule.pattern == "/docs").unwrap();
+    repository.remove_export_rule(docs).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), theirs);
+    // A rule on the line that isn't UTF-8: only the attribute goes.
+    let log = rules.iter().find(|rule| rule.line == 2).unwrap();
+    repository.remove_export_rule(log).unwrap();
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        b"caf\xe9.dat binary\ncaf\xe9.log -text\r\n"
+    );
+}
