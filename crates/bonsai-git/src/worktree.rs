@@ -367,7 +367,12 @@ impl Repository {
 
     /// Throws away work tree changes to these tracked paths, restoring the
     /// staged version (or the committed one when nothing is staged).
+    ///
+    /// # Errors
+    /// When Git fails, or something untracked stands where one of them goes:
+    /// Git would delete it.
     pub fn discard(&self, paths: &[PathBuf]) -> Result<()> {
+        self.refuse_covering(paths, None)?;
         self.run_with_files(&["restore", "--worktree"], paths)
     }
 
@@ -375,8 +380,64 @@ impl Repository {
     /// leaving the index alone, so Changes shows the difference as
     /// unstaged edits.
     pub fn restore_from(&self, revision: &str, paths: &[PathBuf]) -> Result<()> {
+        self.refuse_covering(paths, Some(revision))?;
         let source = format!("--source={revision}");
         self.run_with_files(&["restore", source.as_str(), "--worktree"], paths)
+    }
+
+    /// [`Self::discard`] for `tracked` files and [`Self::delete_untracked`]
+    /// for `untracked` ones, some of which may stand where a tracked one
+    /// goes.
+    ///
+    /// # Errors
+    /// As those two.
+    pub fn discard_all(&self, tracked: &[PathBuf], untracked: &[PathBuf]) -> Result<()> {
+        let (covered, clear): (Vec<PathBuf>, Vec<PathBuf>) = tracked
+            .iter()
+            .cloned()
+            .partition(|path| self.blocked_by(path).is_some() || self.root().join(path).is_dir());
+        self.discard(&clear)?;
+        self.delete_untracked(untracked)?;
+        self.discard(&covered)
+    }
+
+    /// Refuses to write `paths`, as the index or `revision` has them, over
+    /// a file or link where a folder of theirs goes, or over a folder with
+    /// files where a file goes.
+    pub(crate) fn refuse_covering(&self, paths: &[PathBuf], revision: Option<&str>) -> Result<()> {
+        for path in paths {
+            self.refuse_inside_other(path, "try again")?;
+            let full = self.root().join(path);
+            if !full.symlink_metadata().is_ok_and(|m| m.is_dir()) || !holds_files(&full) {
+                continue;
+            }
+            let mut args: Vec<OsString> = match revision {
+                Some(revision) => vec!["ls-tree".into(), "-z".into(), revision.into()],
+                None => vec![
+                    "--literal-pathspecs".into(),
+                    "ls-files".into(),
+                    "-s".into(),
+                    "-z".into(),
+                ],
+            };
+            args.extend(["--".into(), path.as_os_str().to_owned()]);
+            let listed = self.git().run(&self.git().command(args).cwd(self.root()))?;
+            // A folder or a submodule belongs there; a file doesn't.
+            let file = listed.stdout_lossy().split('\0').any(|entry| {
+                entry.starts_with('1')
+                    && !entry.starts_with("160000")
+                    && entry
+                        .split_once('\t')
+                        .is_some_and(|(_, name)| Path::new(name) == path)
+            });
+            if file {
+                return Err(Error::Refused(format!(
+                    "{0} is a folder now, so the file can't be put back. Move the folder {0} away, then try again.",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Deletes these untracked files from disk.
@@ -434,6 +495,15 @@ impl Repository {
         )?;
         Ok(!output.status.success())
     }
+}
+
+/// Whether there is anything but folders in `folder`.
+fn holds_files(folder: &Path) -> bool {
+    std::fs::read_dir(folder).map_or(true, |entries| {
+        entries.flatten().any(|entry| {
+            !entry.file_type().is_ok_and(|kind| kind.is_dir()) || holds_files(&entry.path())
+        })
+    })
 }
 
 /// Appends `pattern` to the ignore file at `path`, creating it if needed.

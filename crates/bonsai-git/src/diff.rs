@@ -498,12 +498,12 @@ impl Repository {
         let mut differ_exit_ok = false;
         match target {
             DiffTarget::Unstaged(list) => {
-                push(&mut args, &["diff"]);
+                push(&mut args, &["--literal-pathspecs", "diff"]);
                 common(&mut args);
                 paths(&mut args, list);
             }
             DiffTarget::Staged(list) => {
-                push(&mut args, &["diff", "--cached"]);
+                push(&mut args, &["--literal-pathspecs", "diff", "--cached"]);
                 common(&mut args);
                 paths(&mut args, list);
             }
@@ -532,7 +532,7 @@ impl Repository {
                 args.push(to.as_str().into());
             }
             DiffTarget::WorkTreeSince { from, paths: list } => {
-                push(&mut args, &["diff"]);
+                push(&mut args, &["--literal-pathspecs", "diff"]);
                 common(&mut args);
                 args.push(from.as_str().into());
                 paths(&mut args, list);

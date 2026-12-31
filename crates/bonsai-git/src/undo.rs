@@ -668,7 +668,11 @@ impl Repository {
     /// Refuses when one of `files` can't be written back, so that none is.
     fn check_restore(&self, files: &[FileBackup]) -> Result<()> {
         for file in files {
-            self.refuse_blocked_path(&file.path)?;
+            // One that didn't exist isn't there either when its folder is
+            // gone.
+            if file.blob.is_some() || self.blocked_by(&file.path).is_none() {
+                self.refuse_blocked_path(&file.path)?;
+            }
         }
         let mut stdin = String::new();
         for blob in files.iter().filter_map(|file| file.blob.as_ref()) {
@@ -710,28 +714,40 @@ impl Repository {
                 path.display()
             )));
         }
+        self.refuse_inside_other(path, "undo again")
+    }
+
+    /// What stands where a folder of `path` should be, a file or a link,
+    /// and whether it is a link.
+    pub(crate) fn blocked_by(&self, path: &Path) -> Option<(PathBuf, bool)> {
         let mut folder = self.root().to_path_buf();
         for part in path.parent().into_iter().flat_map(Path::components) {
             folder.push(part);
-            let Ok(metadata) = folder.symlink_metadata() else {
-                break;
-            };
-            if metadata.is_dir() {
-                continue;
+            let metadata = folder.symlink_metadata().ok()?;
+            if !metadata.is_dir() {
+                let shown = folder.strip_prefix(self.root()).unwrap_or(&folder);
+                return Some((shown.to_path_buf(), metadata.is_symlink()));
             }
-            let shown = folder.strip_prefix(self.root()).unwrap_or(&folder);
-            let (shown, path) = (shown.display(), path.display());
-            return Err(Error::Refused(if metadata.is_symlink() {
-                format!(
-                    "{shown} is a link now, so {path} can't be put back inside it. Delete the link {shown}, then undo again."
-                )
-            } else {
-                format!(
-                    "{shown} is a file now, so {path} can't be put back inside it. Move the file {shown} away, then undo again."
-                )
-            }));
         }
-        Ok(())
+        None
+    }
+
+    /// Refuses a path inside something that isn't a folder now. `then` is
+    /// what to do once that is out of the way.
+    pub(crate) fn refuse_inside_other(&self, path: &Path, then: &str) -> Result<()> {
+        let Some((blocker, link)) = self.blocked_by(path) else {
+            return Ok(());
+        };
+        let (shown, path) = (blocker.display(), path.display());
+        Err(Error::Refused(if link {
+            format!(
+                "{shown} is a link now, so {path} can't be put back inside it. Delete the link {shown}, then {then}."
+            )
+        } else {
+            format!(
+                "{shown} is a file now, so {path} can't be put back inside it. Move the file {shown} away, then {then}."
+            )
+        }))
     }
 
     fn restore_file(&self, file: &FileBackup) -> Result<()> {
@@ -753,6 +769,7 @@ impl Repository {
                 std::fs::write(&full, bytes).map_err(io)?;
                 set_executable(&full, file.executable).map_err(io)?;
             }
+            None if self.blocked_by(&file.path).is_some() => {}
             None => match std::fs::remove_file(&full) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     return Err(io(error));
