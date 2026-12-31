@@ -16,7 +16,8 @@ fn run(p: &Path, a: &[&str]) -> String {
         .stdout_lossy()
 }
 
-fn setup() -> (tempfile::TempDir, PathBuf, Repository) {
+/// `None` where Git LFS isn't installed, as in the other LFS tests.
+fn setup() -> Option<(tempfile::TempDir, PathBuf, Repository)> {
     let d = tempfile::tempdir().unwrap();
     run(d.path(), &["init", "-q", "--bare", "server.git"]);
     let root = d.path().join("work");
@@ -29,6 +30,7 @@ fn setup() -> (tempfile::TempDir, PathBuf, Repository) {
     ] {
         run(&root, &["config", k, v]);
     }
+    r.lfs_version()?;
     r.lfs_track("*.bin").unwrap();
     run(&root, &["commit", "-qm", "lfs"]);
     std::fs::write(root.join("m.bin"), "one\n".repeat(1000)).unwrap();
@@ -37,7 +39,7 @@ fn setup() -> (tempfile::TempDir, PathBuf, Repository) {
     let url = format!("file://{}", d.path().join("server.git").display());
     run(&root, &["remote", "add", "origin", &url]);
     run(&root, &["push", "-q", "origin", "main"]);
-    (d, root, r)
+    Some((d, root, r))
 }
 
 fn obj(root: &Path, rev: &str) -> PathBuf {
@@ -67,7 +69,9 @@ fn drop_stash(root: &Path, r: &Repository, untracked: bool) -> PathBuf {
 
 #[test]
 fn keeps_a_dropped_stashs_untracked_file() {
-    let (_d, root, r) = setup();
+    let Some((_d, root, r)) = setup() else {
+        return;
+    };
     let o = drop_stash(&root, &r, true);
     r.lfs_prune(None).unwrap();
     assert!(o.is_file());
@@ -75,7 +79,9 @@ fn keeps_a_dropped_stashs_untracked_file() {
 
 #[test]
 fn keeps_what_another_worktree_needs() {
-    let (d, root, r) = setup();
+    let Some((d, root, r)) = setup() else {
+        return;
+    };
     let wt = d.path().join("wt");
     run(
         &root,
@@ -107,7 +113,9 @@ fn keeps_what_another_worktree_needs() {
 /// a short list, which must not be taken for the whole one.
 #[test]
 fn frees_nothing_when_git_cant_list_what_is_lost() {
-    let (_d, root, r) = setup();
+    let Some((_d, root, r)) = setup() else {
+        return;
+    };
     let o = drop_stash(&root, &r, false);
     // A commit only the reflog has, with its folder's tree missing.
     std::fs::create_dir(root.join("d")).unwrap();
@@ -139,7 +147,9 @@ fn frees_nothing_when_git_cant_list_what_is_lost() {
 /// must still offer it.
 #[test]
 fn staged_files_dont_hide_what_a_prune_frees() {
-    let (_d, root, r) = setup();
+    let Some((_d, root, r)) = setup() else {
+        return;
+    };
     let old = |a: &[&str]| {
         git()
             .run(
