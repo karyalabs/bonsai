@@ -158,15 +158,29 @@ fn removes_an_ignored_folder_with_a_bracketed_name() {
     assert!(!root.join("out [1]").exists() && root.join("out 1/x").exists());
 }
 
-/// Hard links stand in for one file on a disk that ignores case.
+/// `readme.md` and `README.md` in the index, and one file for both and for
+/// `Readme.md`, as on a disk that ignores case. On one that doesn't, hard
+/// links stand in for it.
+fn twins(text: &str) -> (tempfile::TempDir, PathBuf, Repository) {
+    let (d, root, r) = fixture(&["readme.md"]);
+    write(&root, "other", "the other file\n");
+    let other = run(&root, &["hash-object", "-w", "other"]);
+    fs::remove_file(root.join("other")).unwrap();
+    let entry = format!("100644,{other},README.md");
+    run(&root, &["update-index", "--add", "--cacheinfo", &entry]);
+    run(&root, &["config", "core.ignorecase", "true"]);
+    write(&root, "readme.md", text);
+    for name in ["README.md", "Readme.md"] {
+        if !root.join(name).exists() {
+            fs::hard_link(root.join("readme.md"), root.join(name)).unwrap();
+        }
+    }
+    (d, root, r)
+}
+
 #[test]
 fn renaming_a_case_twin_keeps_uncommitted_edits() {
-    let (_d, root, r) = fixture(&["readme.md", "README.md"]);
-    run(&root, &["config", "core.ignorecase", "true"]);
-    fs::remove_file(root.join("README.md")).unwrap();
-    write(&root, "readme.md", "uncommitted edits\n");
-    fs::hard_link(root.join("readme.md"), root.join("README.md")).unwrap();
-    fs::hard_link(root.join("readme.md"), root.join("Readme.md")).unwrap();
+    let (_d, root, r) = twins("uncommitted edits\n");
     r.move_path("readme.md".as_ref(), "Readme.md".as_ref())
         .unwrap();
     assert_eq!(read(&root, "Readme.md"), "uncommitted edits\n");
@@ -174,12 +188,7 @@ fn renaming_a_case_twin_keeps_uncommitted_edits() {
 
 #[test]
 fn renaming_a_case_twin_onto_the_other_is_refused() {
-    let (_d, root, r) = fixture(&["readme.md"]);
-    write(&root, "README.md", "the other file\n");
-    run(&root, &["add", "-A"]);
-    run(&root, &["config", "core.ignorecase", "true"]);
-    fs::remove_file(root.join("README.md")).unwrap();
-    fs::hard_link(root.join("readme.md"), root.join("README.md")).unwrap();
+    let (_d, root, r) = twins("base\n");
     assert!(
         r.move_path("readme.md".as_ref(), "README.md".as_ref())
             .is_err()
