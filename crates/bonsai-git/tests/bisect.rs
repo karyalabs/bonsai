@@ -541,3 +541,40 @@ fn removes_a_bisect_worktree_over_commits_no_branch_has() {
     repository.remove_bisect_worktree(&path).unwrap();
     assert!(!path.exists());
 }
+
+/// A commit made in the bisect worktree (say, a fix to make a commit
+/// testable) and then marked is held only by that worktree's own
+/// `refs/bisect/*` and reflog, which go with the worktree.
+#[test]
+fn keeps_a_bisect_worktree_whose_marked_commit_no_branch_has() {
+    let (dir, repository, commits) = fixture();
+    let root = dir.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let path = elsewhere.path().join("bisect");
+    repository.bisect_start("main", &[&commits[0]]).unwrap();
+    repository.move_bisect_to_worktree(&path).unwrap();
+    let worktree = Repository::discover(&git(), &path).unwrap();
+
+    std::fs::write(path.join("fix.txt"), "work done while testing\n").unwrap();
+    run(&path, &["add", "fix.txt"]);
+    run(&path, &["commit", "-qm", "Work done while testing"]);
+    let work = run(&path, &["rev-parse", "HEAD"]);
+    // Tested, marked: the bisect goes on to the next commit.
+    worktree.bisect_mark(BisectVerdict::Bad).unwrap();
+    assert_ne!(run(&path, &["rev-parse", "HEAD"]), work);
+    assert_eq!(run(&path, &["status", "--porcelain"]), "");
+
+    let removed = repository.remove_bisect_worktree(&path);
+    let kept = run(root, &["rev-list", "--all", "--reflog"])
+        .lines()
+        .any(|oid| oid == work);
+    assert!(
+        removed.is_err() || kept,
+        "the worktree was removed and nothing names commit {work} any more"
+    );
+    let refused = removed.unwrap_err().to_string();
+    assert!(refused.contains("Work done while testing"), "{refused}");
+    run(&path, &["branch", "kept", &work]);
+    repository.remove_bisect_worktree(&path).unwrap();
+    assert!(!path.exists());
+}

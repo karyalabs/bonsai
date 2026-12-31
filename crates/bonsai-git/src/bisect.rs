@@ -670,7 +670,8 @@ impl Repository {
 
     /// Removes the worktree at `path` that Bonsai made to bisect in, with
     /// its bisect, unless something there would be lost: changed or new
-    /// files, or commits made there that no branch or tag has.
+    /// files, or commits made there that no branch or tag has, marked in
+    /// the bisect or not.
     ///
     /// # Errors
     /// When the worktree has such work, saying what, or Git fails.
@@ -711,36 +712,12 @@ impl Repository {
                 }
             )));
         }
-        // The commits the bisect tests are in its own refs, or where it
-        // started, even when no branch has them.
-        let mut keep = vec![
-            "rev-list".to_owned(),
-            "--max-count=1".to_owned(),
-            "HEAD".to_owned(),
-            "--not".to_owned(),
-            "--glob=refs/bisect/*".to_owned(),
-            "--branches".to_owned(),
-            "--tags".to_owned(),
-            "--remotes".to_owned(),
-        ];
-        if let Ok(start) = there(&[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "BISECT_START",
-        ]) && let Ok(start) = std::fs::read_to_string(start.trim())
-            && start.trim().len() >= 40
-            && start.trim().chars().all(|c| c.is_ascii_hexdigit())
-        {
-            keep.push(start.trim().to_owned());
-        }
-        let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
-        let unsaved = there(&keep)?;
-        if !unsaved.trim().is_empty() {
-            return Err(Error::Refused(
-                "It has commits no branch has. Make a branch for them there, then try again."
-                    .to_owned(),
-            ));
+        // The commits the bisect tests are on a branch already. One made
+        // here and marked is only in the worktree's own bisect refs.
+        if let Some(commit) = self.unnamed_commit(path)? {
+            return Err(Error::Refused(format!(
+                "It has commits no branch has, such as {commit}. Make a branch for them there, then try again."
+            )));
         }
         // Checked above; `--force` also lets Git remove one with
         // submodules, which it refuses otherwise.
