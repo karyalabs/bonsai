@@ -738,11 +738,14 @@ impl Repository {
             let dry = self.git().run(&command)?;
             let (count, size) = parse_prune_dry_run(&dry.stdout_lossy());
             // Git LFS counts files a prune sets aside and keeps. It leaves
-            // out some of them itself, such as a stash's, so this can come
-            // out lower than what a prune frees, never higher.
+            // staged ones out itself, and some others, such as a stash's,
+            // so this can come out lower than what a prune frees, never
+            // higher.
+            let staged = self.staged_lfs_oids(cancel.clone())?;
             let (kept, kept_bytes) = self
                 .set_aside_lfs_oids(cancel)?
                 .iter()
+                .filter(|oid| staged.binary_search(oid).is_err())
                 .filter_map(|oid| std::fs::metadata(object_path(&media, oid)).ok())
                 .fold((0, 0), |(n, bytes), meta| (n + 1, bytes + meta.len()));
             (
@@ -786,26 +789,7 @@ impl Repository {
     /// which Git itself keeps for a while. Lists more, at worst, never
     /// fewer, and fails rather than return a short list.
     fn set_aside_lfs_oids(&self, cancel: Option<crate::CancelToken>) -> Result<Vec<String>> {
-        let command = |args: &[&str], stdin: Option<Vec<u8>>| {
-            // A partial clone mustn't download what it left on the server.
-            let mut command = self
-                .git()
-                .command(args.iter().copied())
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .cwd(self.root());
-            if let Some(stdin) = stdin {
-                command = command.stdin(stdin);
-            }
-            if let Some(cancel) = cancel.clone() {
-                command = command.cancel(cancel);
-            }
-            command
-        };
-        let run = |args: &[&str], stdin: Option<Vec<u8>>| {
-            self.git()
-                .run(&command(args, stdin))
-                .map(|output| output.stdout)
-        };
+        let run = |args: &[&str]| self.local_git(args, None, cancel.clone());
         let mut args = vec![
             "rev-list",
             "--objects",
@@ -817,27 +801,31 @@ impl Repository {
             "--indexed-objects",
         ];
         // Not on a branch yet, there's no HEAD to start from.
-        if run(&["rev-parse", "-q", "--verify", "HEAD^{commit}"], None).is_ok() {
+        if run(&["rev-parse", "-q", "--verify", "HEAD^{commit}"]).is_ok() {
             args.push("HEAD");
         }
         args.extend(["--not", "--branches", "--tags", "--remotes"]);
-        let mut objects = run(&args, None)?;
-        // Objects nothing points to. A damaged repository makes fsck fail,
-        // but it still lists what it found.
+        let mut objects = run(&args)?;
+        // Objects nothing points to. In a damaged repository fsck fails,
+        // but it still lists them all unless it had to stop.
         let fsck = self.git().run_unchecked(
-            &command(
-                &[
-                    "fsck",
-                    "--unreachable",
-                    "--connectivity-only",
-                    "--no-progress",
-                ],
-                None,
-            )
-            .env("LC_ALL", "C")
-            .env("LANGUAGE", "C"),
+            &self
+                .local_command(
+                    &[
+                        "fsck",
+                        "--unreachable",
+                        "--connectivity-only",
+                        "--no-progress",
+                    ],
+                    None,
+                    cancel.clone(),
+                )
+                .env("LC_ALL", "C")
+                .env("LANGUAGE", "C"),
         )?;
-        if !fsck.status.success() && fsck.stdout.is_empty() {
+        if !fsck.status.success()
+            && (fsck.stdout.is_empty() || fsck.status.code().is_none_or(|code| code >= 128))
+        {
             return Err(Error::Refused(format!(
                 "Git couldn't list the objects nothing points to: {}",
                 String::from_utf8_lossy(&fsck.stderr).trim()
@@ -849,6 +837,68 @@ impl Repository {
                 objects.push(b'\n');
             }
         }
+        self.lfs_oids_in(objects, cancel)
+    }
+
+    /// The LFS files the index of this and every other worktree uses,
+    /// sorted.
+    fn staged_lfs_oids(&self, cancel: Option<crate::CancelToken>) -> Result<Vec<String>> {
+        let objects = self.local_git(
+            &[
+                "rev-list",
+                "--objects",
+                "--no-object-names",
+                "--missing=allow-any",
+                "--filter=blob:limit=1025",
+                "--indexed-objects",
+            ],
+            None,
+            cancel.clone(),
+        )?;
+        self.lfs_oids_in(objects, cancel)
+    }
+
+    /// A Git command that reads only this computer: a partial clone mustn't
+    /// download what it left on the server.
+    fn local_command(
+        &self,
+        args: &[&str],
+        stdin: Option<Vec<u8>>,
+        cancel: Option<crate::CancelToken>,
+    ) -> crate::GitCommand {
+        let mut command = self
+            .git()
+            .command(args.iter().copied())
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .cwd(self.root());
+        if let Some(stdin) = stdin {
+            command = command.stdin(stdin);
+        }
+        if let Some(cancel) = cancel {
+            command = command.cancel(cancel);
+        }
+        command
+    }
+
+    fn local_git(
+        &self,
+        args: &[&str],
+        stdin: Option<Vec<u8>>,
+        cancel: Option<crate::CancelToken>,
+    ) -> Result<Vec<u8>> {
+        self.git()
+            .run(&self.local_command(args, stdin, cancel))
+            .map(|output| output.stdout)
+    }
+
+    /// The LFS files the pointers among `objects` (one id a line) stand
+    /// for, sorted.
+    fn lfs_oids_in(
+        &self,
+        objects: Vec<u8>,
+        cancel: Option<crate::CancelToken>,
+    ) -> Result<Vec<String>> {
+        let run = |args: &[&str], stdin: Vec<u8>| self.local_git(args, Some(stdin), cancel.clone());
         if objects.trim_ascii().is_empty() {
             return Ok(Vec::new());
         }
@@ -857,7 +907,7 @@ impl Repository {
                 "cat-file",
                 "--batch-check=%(objectname) %(objecttype) %(objectsize)",
             ],
-            Some(objects),
+            objects,
         )?;
         // Pointers are small blobs: read only those.
         let mut small = String::new();
@@ -873,7 +923,7 @@ impl Repository {
         if small.is_empty() {
             return Ok(Vec::new());
         }
-        let blobs = run(&["cat-file", "--batch"], Some(small.into_bytes()))?;
+        let blobs = run(&["cat-file", "--batch"], small.into_bytes())?;
         let mut oids = Vec::new();
         let mut rest = blobs.as_slice();
         while let Some(end) = rest.iter().position(|&b| b == b'\n') {
