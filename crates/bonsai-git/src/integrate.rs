@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{Error, GitVersion, InProgress, Repository, Result};
+use crate::{Error, GitVersion, InProgress, Repository, Result, comment_char::with_comment_char};
 
 /// Since when `git rebase --update-refs` moves branches stacked on the
 /// commits it replays.
@@ -165,7 +165,7 @@ impl Repository {
     ) -> Result<Integration> {
         let mut command = self
             .git()
-            .command(args)
+            .command(args.clone())
             .cwd(self.root())
             // Accept Git's prepared messages instead of opening an editor.
             .env("GIT_EDITOR", "true")
@@ -176,7 +176,11 @@ impl Repository {
         if english {
             command = command.env("LC_MESSAGES", "C").env("LANGUAGE", "C");
         }
-        match self.git().run(&command) {
+        let result = self.git().run(&command);
+        // A rebase it left in progress goes on with the same comment
+        // character.
+        self.remember_comment_char(&args);
+        match result {
             Ok(_) => Ok(Integration::Completed),
             Err(error @ Error::Failed { .. }) => {
                 if self.in_progress().is_some() && self.has_conflicts()? {
@@ -397,7 +401,8 @@ impl Repository {
             args.extend(["--reapply-cherry-picks".into(), "--empty=drop".into()]);
         }
         args.push(onto.into());
-        self.integrate(args)
+        let comment = self.rebase_comment_char(&[&format!("{onto}..HEAD")]);
+        self.integrate(with_comment_char(args, comment))
     }
 
     /// When `onto` was rewritten since the current branch started from it
@@ -522,7 +527,8 @@ impl Repository {
             ]
         };
         args.extend(["--onto".into(), onto.into(), fork_point.into()]);
-        self.integrate(args)
+        let comment = self.rebase_comment_char(&[&format!("{fork_point}..HEAD")]);
+        self.integrate(with_comment_char(args, comment))
     }
 
     /// The merges among the current branch's own commits, the ones a rebase
@@ -941,7 +947,19 @@ impl Repository {
             OperationAction::Skip => "--skip",
             OperationAction::Abort => "--abort",
         };
-        let result = self.integrate(vec![command.into(), flag.into()]);
+        // Message lines that start with the comment character, such as
+        // `#123 Fix login`, stay in the commit this makes.
+        let comment = match action {
+            OperationAction::Continue => self.continue_comment_char(operation),
+            OperationAction::Skip if operation == InProgress::Rebase => {
+                self.continue_comment_char(operation)
+            }
+            _ => None,
+        };
+        let result = self.integrate(with_comment_char(
+            vec![command.into(), flag.into()],
+            comment,
+        ));
         if action == OperationAction::Abort {
             return result;
         }

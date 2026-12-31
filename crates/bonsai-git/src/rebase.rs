@@ -3,7 +3,7 @@
 
 use std::{ffi::OsString, fmt::Write as _, path::Path};
 
-use crate::{Error, Integration, Oid, Repository, Result};
+use crate::{Error, Integration, Oid, Repository, Result, comment_char::with_comment_char};
 
 /// What happens to one commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,6 +295,12 @@ pub fn amended_message(message: &str) -> Option<String> {
     }
     let rest = rest.trim();
     (!rest.is_empty()).then(|| rest.to_owned())
+}
+
+/// The commits after `base` (`None`: all of them) up to HEAD, as Git
+/// names them.
+fn range_of(base: Option<&str>) -> String {
+    base.map_or_else(|| "HEAD".to_owned(), |base| format!("{base}..HEAD"))
 }
 
 /// Single-quotes `value` for the shell Git runs `exec` lines and editors in.
@@ -800,7 +806,7 @@ impl Repository {
             None => args.push("--root".into()),
         }
         self.integrate_with(
-            args,
+            with_comment_char(args, self.rebase_comment_char(&[&range_of(base)])),
             &format!("cp {}", quote(&todo_file.to_string_lossy())),
             reflog_action,
         )
@@ -937,6 +943,7 @@ END { if (bad) exit 5; if (used != want) exit 3 }
             quote(&test_file.to_string_lossy()),
             quote(&script_file.to_string_lossy())
         );
+        let args = with_comment_char(args, self.rebase_comment_char(&[&range_of(base)]));
         match self.integrate_in(args, &editor, reflog_action, true) {
             Err(Error::Failed { record })
                 if self.in_progress().is_none()

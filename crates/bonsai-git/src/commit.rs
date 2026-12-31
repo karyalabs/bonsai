@@ -313,7 +313,7 @@ impl Repository {
 
 /// A comment character no line of `message` starts with, so Git treats
 /// none of them as comments.
-fn unused_comment_char(message: &str) -> char {
+pub(crate) fn unused_comment_char(message: &str) -> char {
     "#;!@$%&|:~^*=+"
         .chars()
         .find(|c| !message.lines().any(|line| line.starts_with(*c)))
