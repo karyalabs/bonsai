@@ -96,6 +96,9 @@ fn a_purge_keeps_notes_without_a_git_identity() {
 #[test]
 fn a_move_to_lfs_keeps_notes_without_a_git_identity() {
     let (d, root, r) = setup(false);
+    if r.lfs_version().is_none() {
+        return;
+    }
     commit(&root, "big.bin", &"x\n".repeat(4000), "Start");
     run(&root, &["notes", "add", "-m", "Reviewed by Grace"]);
     r.lfs_migrate_history(&["*.bin".into()], &d.path().join("b"), &|_| {})
