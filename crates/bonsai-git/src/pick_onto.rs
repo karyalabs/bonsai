@@ -182,6 +182,16 @@ impl Repository {
         if self.is_ancestor(&base, &old) {
             return Ok(RebasedElsewhere::UpToDate);
         }
+        let git = self.git();
+        let shared = git.run_unchecked(
+            &git.command(["merge-base", base.as_str(), old.as_str()])
+                .cwd(self.root()),
+        )?;
+        if !shared.status.success() {
+            return Err(Error::Refused(format!(
+                "Switch to {branch} to rebase it, since it shares no history with {onto}."
+            )));
+        }
         // `=` marks a commit `onto` has a copy of, `>` one it lacks.
         let listed = self.text(&[
             "rev-list",
@@ -192,21 +202,32 @@ impl Repository {
             "--cherry-mark",
             &format!("{base}...{old}"),
         ])?;
-        let (copies, own): (Vec<&str>, Vec<&str>) =
-            listed.lines().partition(|line| line.starts_with('='));
-        let ids = |marked: Vec<&str>| -> Vec<String> {
-            marked
-                .into_iter()
-                .map(|line| line.trim_start_matches(['=', '>', '+']).to_owned())
-                .collect()
-        };
-        let (copies, oids) = (ids(copies), ids(own));
+        let (mut copies, mut oids) = (Vec::new(), Vec::new());
+        let mut left_out = 0;
+        for line in listed.lines() {
+            let oid = line.trim_start_matches(['=', '>', '+']).to_owned();
+            // Empty commits all look like copies of each other.
+            let copy = line.starts_with('=')
+                && self.text(&["rev-parse", &format!("{oid}^{{tree}}")])?
+                    != self.text(&["rev-parse", &format!("{oid}^^{{tree}}")])?;
+            if copy {
+                copies.push(oid.clone());
+            }
+            // One after a commit of the branch's own is replayed in its
+            // place, and left out there if it changes nothing: it may put
+            // back what that commit took away.
+            if copy && oids.is_empty() {
+                left_out += 1;
+            } else {
+                oids.push(oid);
+            }
+        }
         if let Some(changed) = self.changed_copy(&base, &copies)? {
             let summary =
                 self.text(&["log", "-1", "--no-show-signature", "--format=%s", &changed])?;
             let onto = onto.trim_start_matches("refs/heads/");
             return Err(Error::Refused(format!(
-                "{onto} has a copy of “{summary}” but changed or undid it since, so leaving it out could lose it. {branch} didn't change: switch to it and rebase there to choose."
+                "{onto} has a copy of “{summary}” but may have changed or undone it since, so leaving it out could lose it. {branch} didn't change: switch to it and rebase there to choose."
             )));
         }
         let root =
@@ -246,7 +267,7 @@ impl Repository {
                 }
                 Ok(RebasedElsewhere::Done {
                     copied,
-                    skipped: skipped + copies.len(),
+                    skipped: skipped + left_out,
                 })
             }
         }

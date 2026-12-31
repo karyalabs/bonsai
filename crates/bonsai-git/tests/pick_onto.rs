@@ -405,3 +405,63 @@ fn a_line_the_target_moved_isnt_added_twice() {
     let text = run(root, &["show", "feature:a"]);
     assert_eq!(text.matches("added").count(), 1, "{text}");
 }
+
+/// main took "Add f", which the branch then undid and did again.
+#[test]
+fn a_change_put_back_after_its_revert_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = repo(root);
+    commit(root, "a", "one\n", "start");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "f", "work\n", "Add f");
+    run(root, &["revert", "--no-edit", "HEAD"]);
+    commit(root, "f", "work\n", "Add f again");
+    run(root, &["switch", "-q", "main"]);
+    commit(root, "b", "more\n", "Other work");
+    run(root, &["cherry-pick", "feature~2"]);
+    repository.rebase_elsewhere("feature", "main").unwrap();
+    assert_eq!(run(root, &["show", "feature:f"]).trim(), "work");
+}
+
+#[test]
+fn an_empty_commit_isnt_a_copy_of_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = repo(root);
+    commit(root, "a", "one\n", "start");
+    run(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "f", "work\n", "Add f");
+    run(
+        root,
+        &["commit", "-q", "--allow-empty", "-m", "Release notes"],
+    );
+    run(root, &["switch", "-q", "main"]);
+    run(
+        root,
+        &["commit", "-q", "--allow-empty", "-m", "Run CI again"],
+    );
+    assert_eq!(
+        repository.rebase_elsewhere("feature", "main").unwrap(),
+        RebasedElsewhere::Done {
+            copied: 2,
+            skipped: 0
+        }
+    );
+}
+
+#[test]
+fn says_when_a_branch_shares_no_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repository = repo(root);
+    commit(root, "a", "one\n", "start");
+    run(root, &["switch", "-q", "--orphan", "feature"]);
+    commit(root, "a", "one\n", "start again");
+    run(root, &["switch", "-q", "main"]);
+    let refused = repository
+        .rebase_elsewhere("feature", "main")
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("shares no history"), "{refused}");
+}
