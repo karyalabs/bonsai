@@ -1,8 +1,9 @@
 #!/bin/bash
 # Temporary: old, new, old, back to back on one machine. Removed after one run.
 set -uo pipefail
-new=$(git rev-parse HEAD); old=bf18570
-git fetch -q origin "$old" claude/project-thread-sb76bz || true
+main() {
+new=$(git rev-parse HEAD); old=bf18570740da2ab48359ea6c8e19732e6a886d1e
+git fetch -q --depth 1 origin "$old"
 uname -s; getconf _NPROCESSORS_ONLN; uptime
 for turn in old new old new; do
   commit=${!turn}
@@ -17,3 +18,5 @@ for turn in old new old new; do
 done
 git checkout -q -f "$new"
 exit 1
+}
+main "$@"
