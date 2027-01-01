@@ -29,8 +29,8 @@ debug = 1
 # Drawing windows with unoptimized code took most of the app tests' time.
 # Optimizing what lays out, shapes and paints them makes the slow tests over
 # twice as fast. Debug assertions and overflow checks stay on. Optimizing
-# every dependency ("*") gains a little more, but a build from nothing then
-# took over 17 minutes in CI.
+# every dependency ("*") gains a little more, but building from nothing then
+# took 15 minutes in CI.
 [profile.dev.package]
 cosmic-text.opt-level = 1
 fontdb.opt-level = 1
