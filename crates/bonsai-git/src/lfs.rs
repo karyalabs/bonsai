@@ -383,7 +383,7 @@ impl Repository {
     pub fn lfs_tracked(&self) -> Result<Vec<String>> {
         let path = self.root().join(".gitattributes");
         match std::fs::read_to_string(&path) {
-            Ok(text) => Ok(lfs_patterns(&text).into_iter().skip(1).collect()),
+            Ok(text) => Ok(lfs_patterns(&text)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(source) => Err(Error::Io { path, source }),
         }
