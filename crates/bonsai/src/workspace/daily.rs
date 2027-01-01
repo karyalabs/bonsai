@@ -28,6 +28,15 @@ pub(super) fn hidden_operations(
         .map(|(id, _)| id)
 }
 
+/// Whether the keyboard is in a dialog over the view, such as the command
+/// palette: a shortcut for the view behind it isn't meant then.
+fn in_dialog(window: &Window) -> bool {
+    window
+        .context_stack()
+        .iter()
+        .any(|c| c.contains("GpuicnDismiss"))
+}
+
 impl Workspace {
     /// A note that a command had nothing to do, rather than silence.
     pub(super) fn say_nothing_to_do(&self, text: &'static str, cx: &mut Context<Self>) {
@@ -43,20 +52,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Not from a dialog over the view, such as the command palette.
-        if window
-            .context_stack()
-            .iter()
-            .any(|c| c.contains("GpuicnDismiss"))
-        {
-            cx.propagate();
-            return;
+        if in_dialog(window) {
+            return cx.propagate();
         }
         if let Some(tab) = self.tabs.get(self.active).filter(|_| !self.welcome) {
             match self.section {
                 Section::Changes => {
                     let changes = tab.changes.clone();
-                    return changes.update(cx, |view, cx| view.focus_search(window, cx));
+                    if changes.update(cx, |view, cx| view.focus_search(window, cx)) {
+                        return;
+                    }
                 }
                 Section::History => {
                     let history = tab.history.clone();
@@ -67,7 +72,10 @@ impl Workspace {
                     return files.update(cx, |view, cx| view.focus_search(window, cx));
                 }
                 Section::PullRequests | Section::Issues => {
-                    if let Some(view) = self.hosted_view() {
+                    // Signed out, connecting an account takes the list's place.
+                    if self.account_needed(self.active_snapshot(cx)).is_none()
+                        && let Some(view) = self.hosted_view()
+                    {
                         return view.update(cx, |view, cx| view.focus_search(window, cx));
                     }
                 }
@@ -97,25 +105,51 @@ impl Workspace {
         Some(changes)
     }
 
+    /// The same, for what acts on every change listed: coming from another
+    /// screen, a filter left behind there doesn't narrow it unseen.
+    fn show_every_change(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Entity<ChangesView>> {
+        let elsewhere = self.section != Section::Changes;
+        let changes = self.show_active_changes(cx)?;
+        if elsewhere {
+            changes.update(cx, |changes, cx| changes.clear_filter(window, cx));
+        }
+        Some(changes)
+    }
+
     pub(super) fn on_stage_all(
         &mut self,
         _: &commands::StageAll,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(changes) = self.show_active_changes(cx)
+        if in_dialog(window) {
+            return cx.propagate();
+        }
+        if let Some(changes) = self.show_every_change(window, cx)
             && !changes.update(cx, ChangesView::stage_listed)
         {
-            self.say_nothing_to_do("Nothing to stage", cx);
+            let text = if changes.read(cx).is_filtered() {
+                "Nothing to stage matches the filter"
+            } else {
+                "Nothing to stage"
+            };
+            self.say_nothing_to_do(text, cx);
         }
     }
 
     pub(super) fn on_unstage_all(
         &mut self,
         _: &commands::UnstageAll,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if in_dialog(window) {
+            return cx.propagate();
+        }
         let Some(changes) = self.show_active_changes(cx) else {
             return;
         };
@@ -135,10 +169,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(changes) = self.show_active_changes(cx)
+        if in_dialog(window) {
+            return cx.propagate();
+        }
+        if let Some(changes) = self.show_every_change(window, cx)
             && !changes.update(cx, |changes, cx| changes.ask_discard_listed(window, cx))
         {
-            self.say_nothing_to_do("Nothing to discard", cx);
+            let text = if changes.read(cx).is_filtered() {
+                "Nothing to discard matches the filter"
+            } else {
+                "Nothing to discard"
+            };
+            self.say_nothing_to_do(text, cx);
         }
     }
 
@@ -148,6 +190,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if in_dialog(window) {
+            return cx.propagate();
+        }
         if self
             .active_snapshot(cx)
             .is_none_or(|s| matches!(s.head, Head::Branch { oid: None, .. }))
@@ -159,7 +204,10 @@ impl Workspace {
         }
         if let Some(changes) = self.show_active_changes(cx) {
             let composer = changes.update(cx, |changes, cx| changes.ensure_composer(window, cx));
-            composer.update(cx, |composer, cx| composer.set_amend(true, window, cx));
+            composer.update(cx, |composer, cx| {
+                composer.set_amend(true, window, cx);
+                composer.focus_summary_soon(window);
+            });
         }
     }
 
@@ -169,6 +217,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if in_dialog(window) {
+            return cx.propagate();
+        }
         self.show_branch_picker(BranchPurpose::Merge, window, cx);
     }
 
@@ -178,15 +229,21 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if in_dialog(window) {
+            return cx.propagate();
+        }
         self.show_branch_picker(BranchPurpose::Rebase, window, cx);
     }
 
     pub(super) fn on_new_tag(
         &mut self,
         _: &commands::NewTag,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if in_dialog(window) {
+            return cx.propagate();
+        }
         if let Some(refs) = self.active_refs() {
             refs.update(cx, |refs, cx| {
                 refs.show(RefDialog::CreateTag { target: None }, cx);
@@ -197,9 +254,12 @@ impl Workspace {
     pub(super) fn on_add_remote(
         &mut self,
         _: &commands::AddRemote,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if in_dialog(window) {
+            return cx.propagate();
+        }
         if let Some(refs) = self.active_refs() {
             refs.update(cx, |refs, cx| refs.show(RefDialog::AddRemote, cx));
         }
@@ -208,9 +268,12 @@ impl Workspace {
     pub(super) fn on_apply_latest_stash(
         &mut self,
         _: &commands::ApplyLatestStash,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if in_dialog(window) {
+            return cx.propagate();
+        }
         let Some(refs) = self.active_refs() else {
             return;
         };
@@ -243,27 +306,36 @@ impl Workspace {
     pub(super) fn on_continue_operation(
         &mut self,
         _: &commands::ContinueOperation,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if in_dialog(window) {
+            return cx.propagate();
+        }
         self.resolve_operation(OperationAction::Continue, cx);
     }
 
     pub(super) fn on_skip_operation(
         &mut self,
         _: &commands::SkipOperation,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if in_dialog(window) {
+            return cx.propagate();
+        }
         self.resolve_operation(OperationAction::Skip, cx);
     }
 
     pub(super) fn on_abort_operation(
         &mut self,
         _: &commands::AbortOperation,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if in_dialog(window) {
+            return cx.propagate();
+        }
         self.resolve_operation(OperationAction::Abort, cx);
     }
 

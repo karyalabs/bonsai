@@ -275,19 +275,23 @@ impl CommandState {
         if self.filter && !query.is_empty() {
             // Bonsai: while searching, one list of the best matches first,
             // instead of every group in its own order.
-            let mut ranked: Vec<(u8, usize)> = self
+            let mut ranked: Vec<(u8, bool, usize)> = self
                 .items
                 .iter()
                 .enumerate()
-                .filter_map(|(index, item)| match_rank(item, query).map(|rank| (rank, index)))
+                .filter_map(|(index, item)| {
+                    // The whole label typed is that item, not a longer one.
+                    let longer = item.label.to_lowercase() != query;
+                    match_rank(item, query).map(|rank| (rank, longer, index))
+                })
                 .collect();
-            ranked.sort_by_key(|(rank, index)| (*rank, *index));
+            ranked.sort_unstable();
             // A suggestion and the command it runs share a label: keep one.
             let mut seen = std::collections::HashSet::new();
             self.rows = ranked
                 .into_iter()
-                .filter(|(_, index)| seen.insert(self.items[*index].label.to_lowercase()))
-                .map(|(_, index)| Row::Item(index))
+                .filter(|(_, _, index)| seen.insert(self.items[*index].label.to_lowercase()))
+                .map(|(_, _, index)| Row::Item(index))
                 .collect();
             let first = self.enabled_items().next();
             self.highlighted = first;

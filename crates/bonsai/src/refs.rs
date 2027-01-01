@@ -859,6 +859,8 @@ pub struct RefsPanel {
     dialog: Option<RefDialog>,
     /// Set when a dialog should open on the next render.
     open_requested: bool,
+    /// The sidebar is closed: only the dialogs are drawn.
+    only_dialogs: bool,
     /// A follow-up dialog an operation asks for (unmerged delete, blocked
     /// switch), picked up when the operation finishes.
     follow_up: Arc<Mutex<Option<RefDialog>>>,
@@ -1068,6 +1070,7 @@ impl RefsPanel {
             handle: DialogHandle::new(false),
             dialog: None,
             open_requested: false,
+            only_dialogs: false,
             follow_up: Arc::new(Mutex::new(None)),
             open_after: Arc::new(Mutex::new(None)),
             pull_after: None,
@@ -6881,6 +6884,13 @@ impl RefsPanel {
     }
 }
 
+impl RefsPanel {
+    /// Draws only the dialogs, for commands while the sidebar is closed.
+    pub(crate) fn set_only_dialogs(&mut self, only: bool) {
+        self.only_dialogs = only;
+    }
+}
+
 impl Render for RefsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(window, cx);
@@ -6888,6 +6898,9 @@ impl Render for RefsPanel {
             self.open_requested = false;
             self.prepare_inputs(window, cx);
             self.handle.open(window, cx);
+        }
+        if self.only_dialogs {
+            return div().child(self.render_dialog(window, cx));
         }
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;

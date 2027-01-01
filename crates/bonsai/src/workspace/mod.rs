@@ -7860,6 +7860,13 @@ impl Render for Workspace {
         // Whether the section's list gives way to something else: the
         // repository isn't read yet, or its host needs an account.
         let mut list_undrawn = false;
+        // The branch, tag, remote and stash dialogs belong to the sidebar's
+        // panel, and their commands work with the sidebar closed too.
+        let sidebar_open = self.session.sidebar_open;
+        let sidebar_dialogs = self.active_refs().and_then(|refs| {
+            refs.update(cx, |refs, _| refs.set_only_dialogs(!sidebar_open));
+            (!sidebar_open).then_some(refs)
+        });
         let body = match model {
             None => self.render_welcome(cx).into_any_element(),
             Some(model) => {
@@ -8081,6 +8088,7 @@ impl Render for Workspace {
             .when(self.tabs.len() > 1, |this| this.child(self.render_tabs(cx)))
             .children(bisect_bar)
             .child(div().flex_1().min_h_0().child(body))
+            .children(sidebar_dialogs)
             .child(self.render_palette(window, cx))
             .child(self.render_clone(window, cx))
             .child(self.render_new_repo(window, cx))

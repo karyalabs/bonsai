@@ -174,6 +174,8 @@ fn stages_unstages_discards_and_amends_from_anywhere(cx: &mut TestAppContext) {
         assert!(changes.is_asking_to_discard());
         assert!(changes.rows().iter().all(|r| r.group != Group::Staged));
     });
+    cx.simulate_keystrokes("escape");
+    settle(cx);
 
     cx.dispatch_action(commands::AmendLastCommit);
     settle(cx);
@@ -355,6 +357,215 @@ fn shortcuts_work_after_escape_closes_a_picker(cx: &mut TestAppContext) {
         settle(cx);
         workspace.read_with(cx, |w, _| assert_eq!(w.section(), Section::History));
         // The field left with Changes: the keyboard isn't lost with it.
-        cx.update(|window, _| assert!(!window.context_stack().is_empty()));
+        cx.update(|window, _| {
+            assert!(
+                window
+                    .context_stack()
+                    .iter()
+                    .any(|c| c.contains("Workspace"))
+            );
+        });
     }
+}
+
+fn toggle_sidebar_closed(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    if workspace.read_with(cx, |w, _| w.session.sidebar_open) {
+        cx.dispatch_action(commands::ToggleSidebar);
+        settle(cx);
+    }
+}
+
+/// The dialogs are the sidebar's, which used to draw them: with it closed
+/// these commands did nothing.
+#[gpui_kit::test]
+fn branch_and_tag_dialogs_open_with_the_sidebar_closed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    let (workspace, cx) = open(cx, &root);
+    toggle_sidebar_closed(&workspace, cx);
+    cx.dispatch_action(commands::NewTag);
+    settle(cx);
+    cx.simulate_input("v1");
+    settle(cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(git(&root, &["tag", "--points-at", "HEAD"]), "v1");
+
+    cx.dispatch_action(commands::MergeBranch);
+    settle(cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    let refs = workspace.read_with(cx, |w, _| w.active_refs().unwrap());
+    refs.read_with(cx, |refs, _| assert!(refs.dialog().is_some()));
+    // Open for real: Escape closes it.
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    refs.read_with(cx, |refs, _| assert_eq!(refs.dialog(), None));
+}
+
+/// The box used to fill with the message last read, another branch's.
+#[gpui_kit::test]
+fn amend_fills_in_the_message_of_the_commit_checked_out(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    std::fs::write(root.join("new.txt"), "x").unwrap();
+    let (workspace, cx) = open(cx, &root);
+    let composer = workspace.read_with(cx, |w, cx| {
+        let changes = w.tabs[w.active].changes.read(cx);
+        changes.composer().cloned().unwrap()
+    });
+    let message = |cx: &mut VisualTestContext| {
+        composer.read_with(cx, crate::composer::CommitComposer::message)
+    };
+
+    // Switched in a terminal, and not read yet.
+    git(&root, &["switch", "-q", "topic"]);
+    cx.dispatch_action(commands::AmendLastCommit);
+    settle(cx);
+    assert_eq!(message(cx), "on topic");
+    // The keyboard is in the summary.
+    cx.simulate_keystrokes("end");
+    cx.simulate_input("!");
+    settle(cx);
+    assert_eq!(message(cx), "on topic!");
+
+    // An edited message stays; one as filled in follows the commit.
+    git(&root, &["switch", "-q", "main"]);
+    cx.dispatch_action(commands::Refresh);
+    settle(cx);
+    assert_eq!(message(cx), "on topic!");
+    composer.update_in(cx, |c, window, cx| {
+        c.set_message("", window, cx);
+        c.set_amend(true, window, cx);
+    });
+    settle(cx);
+    assert_eq!(message(cx), "on main");
+    git(&root, &["switch", "-q", "topic"]);
+    cx.dispatch_action(commands::Refresh);
+    settle(cx);
+    assert_eq!(message(cx), "on topic");
+    composer.update_in(cx, |c, window, cx| c.set_amend(false, window, cx));
+    settle(cx);
+    assert_eq!(message(cx), "");
+}
+
+#[gpui_kit::test]
+fn amends_from_a_screen_opened_before_changes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    let (workspace, cx) = setup(cx, Session::default(), None);
+    workspace.update(cx, |workspace, cx| {
+        workspace.open_path(&root, true, cx).unwrap();
+        workspace.set_section(Section::History, cx);
+    });
+    settle(cx);
+    cx.dispatch_action(commands::AmendLastCommit);
+    settle(cx);
+    workspace.read_with(cx, |w, cx| {
+        let composer = w.tabs[w.active].changes.read(cx).composer().unwrap();
+        assert_eq!(composer.read(cx).message(cx), "on main");
+    });
+}
+
+/// A second Skip before the first is done would drop a commit unseen.
+#[gpui_kit::test]
+fn skips_one_commit_at_a_time(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), true);
+    for text in ["main 2\n", "main 3\n"] {
+        std::fs::write(root.join("a.txt"), text).unwrap();
+        git(&root, &["commit", "-qam", text.trim()]);
+    }
+    let program = bonsai_git::Git::locate(None).unwrap();
+    assert!(
+        program
+            .run(&program.command(["rebase", "topic"]).cwd(&root))
+            .is_err()
+    );
+    let (workspace, cx) = open(cx, &root);
+    cx.update(|window, cx| {
+        window.dispatch_action(Box::new(commands::SkipOperation), cx);
+        window.dispatch_action(Box::new(commands::SkipOperation), cx);
+    });
+    settle(cx);
+    assert!(said(&workspace, cx));
+    let done = std::fs::read_to_string(root.join(".git/rebase-merge/msgnum")).unwrap();
+    assert_eq!(done.trim(), "2");
+}
+
+#[gpui_kit::test]
+fn stage_all_waits_for_the_dialog_over_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    std::fs::write(root.join("new.txt"), "x").unwrap();
+    let (_, cx) = open(cx, &root);
+    cx.dispatch_action(commands::NewTag);
+    settle(cx);
+    cx.simulate_keystrokes(STAGE_ALL);
+    settle(cx);
+    assert_eq!(git(&root, &["diff", "--cached", "--name-only"]), "");
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    cx.simulate_keystrokes(STAGE_ALL);
+    settle(cx);
+    assert_eq!(git(&root, &["diff", "--cached", "--name-only"]), "new.txt");
+}
+
+#[gpui_kit::test]
+fn a_filter_left_in_changes_does_not_narrow_stage_all(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    std::fs::write(root.join("new.txt"), "x").unwrap();
+    std::fs::write(root.join("other.txt"), "x").unwrap();
+    let (workspace, cx) = open(cx, &root);
+    find(cx);
+    cx.simulate_input("new");
+    settle(cx);
+    // On Changes the filter is there to see, and holds.
+    cx.dispatch_action(commands::StageAll);
+    settle(cx);
+    assert_eq!(git(&root, &["diff", "--cached", "--name-only"]), "new.txt");
+    cx.dispatch_action(commands::ShowHistory);
+    settle(cx);
+    cx.dispatch_action(commands::StageAll);
+    settle(cx);
+    assert_eq!(
+        git(&root, &["diff", "--cached", "--name-only"]),
+        "new.txt\nother.txt"
+    );
+    workspace.read_with(cx, |w, cx| {
+        assert!(!w.tabs[w.active].changes.read(cx).is_filtered());
+    });
+}
+
+#[gpui_kit::test]
+fn the_palette_puts_the_command_typed_in_full_first(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    let (workspace, cx) = open(cx, &root);
+    cx.dispatch_action(commands::ShowCommandPalette);
+    settle(cx);
+    cx.simulate_input("find");
+    settle(cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    // Find ran, not Find Secrets: a clean Changes has nothing to search.
+    assert!(said(&workspace, cx));
+}
+
+#[gpui_kit::test]
+fn a_bisect_is_left_to_its_own_bar(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    git(&root, &["bisect", "start"]);
+    let (workspace, cx) = open(cx, &root);
+    workspace.read_with(cx, |w, cx| {
+        let snapshot = w.active_model().unwrap().read(cx).snapshot().unwrap();
+        assert_eq!(snapshot.operation, Some(InProgress::Bisect));
+        let changes = w.tabs[w.active].changes.read(cx);
+        assert_eq!(
+            super::super::daily::hidden_operations(changes, cx).count(),
+            3
+        );
+    });
 }

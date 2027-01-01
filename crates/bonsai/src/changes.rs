@@ -685,13 +685,41 @@ impl ChangesView {
         &self.list
     }
 
-    /// Puts the keyboard in the filter box, its text selected.
-    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Puts the keyboard in the filter box, its text selected. Returns
+    /// whether there is one: not without changes to filter.
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self
+            .model
+            .read(cx)
+            .snapshot()
+            .is_none_or(|s| s.changes.is_empty())
+        {
+            return false;
+        }
         let input = self.ensure_filter(window, cx);
         input.update(cx, |input, cx| {
             input.focus(window, cx);
             input.select_all(window, cx);
         });
+        true
+    }
+
+    /// Whether a filter narrows what's listed.
+    #[must_use]
+    pub fn is_filtered(&self) -> bool {
+        !self.filter_text.trim().is_empty()
+    }
+
+    /// Lists every change again.
+    pub fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.filter_text.is_empty() {
+            return;
+        }
+        if let Some((input, _)) = &self.filter {
+            let input = input.clone();
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.set_filter("", cx);
     }
 
     fn ensure_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
@@ -1532,7 +1560,8 @@ impl ChangesView {
     }
 
     /// Whether `action` can be taken now: Continue waits for the conflicts
-    /// to be resolved.
+    /// to be resolved, and each waits for the one before it to finish. A
+    /// bisect has its own bar and commands.
     #[must_use]
     pub fn can_resolve(&self, action: OperationAction, cx: &gpui_kit::App) -> bool {
         let Some(snapshot) = self.model.read(cx).snapshot() else {
@@ -1540,7 +1569,8 @@ impl ChangesView {
         };
         snapshot
             .operation
-            .is_some_and(|operation| self.offers(action, operation))
+            .is_some_and(|o| o != InProgress::Bisect && self.offers(action, o))
+            && !self.is_resolving(cx)
             && !(action == OperationAction::Continue
                 && snapshot
                     .changes
@@ -1548,8 +1578,21 @@ impl ChangesView {
                     .any(|c| matches!(c.kind, ChangeKind::Conflicted(_))))
     }
 
+    /// Whether a Continue, Skip or Abort is running or about to.
+    fn is_resolving(&self, cx: &gpui_kit::App) -> bool {
+        let model = self.model.read(cx);
+        ["Continue", "Skip", "Abort"]
+            .iter()
+            .any(|name| model.is_pending(name))
+    }
+
     /// Continues, skips or aborts the merge, rebase or pick in progress.
+    /// Not while an earlier one runs: a second Skip would drop the next
+    /// commit before anyone saw it.
     pub fn resolve_operation(&mut self, action: OperationAction, cx: &mut Context<Self>) {
+        if self.is_resolving(cx) {
+            return;
+        }
         let name = match action {
             OperationAction::Continue => "Continue",
             OperationAction::Skip => "Skip",

@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use bonsai_git::{AbsorbPlan, CommitOptions, CommitWarning, Head, Signing, TrailerKind};
+use bonsai_git::{AbsorbPlan, CommitOptions, CommitWarning, Head, Oid, Signing, TrailerKind};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -267,8 +267,14 @@ pub struct CommitComposer {
     summary: Entity<InputState>,
     body: Entity<TextareaState>,
     amend: bool,
+    /// The message filled in for Amend, and its reading.
+    amended: Option<String>,
+    amend_task: Option<Task<()>>,
     signing: Option<Signing>,
     recent: Vec<String>,
+    /// The commit `recent` was read at, and that reading.
+    recent_head: Option<Oid>,
+    recent_task: Option<Task<()>>,
     recent_menu: Entity<MenuState>,
     /// The `commit.template` text each new message starts from.
     template: Option<String>,
@@ -387,6 +393,7 @@ impl CommitComposer {
                     match error {
                         None => {
                             this.amend = false;
+                            this.amended = None;
                             this.empty = false;
                             this.empty_head = None;
                             if this.skip_hooks {
@@ -427,6 +434,7 @@ impl CommitComposer {
                         }
                     }
                     this.load_prepared(window, cx);
+                    this.follow_head(window, cx);
                     cx.notify();
                 }
                 RepositoryEvent::FilesEdited => {}
@@ -437,8 +445,12 @@ impl CommitComposer {
             summary,
             body,
             amend: false,
+            amended: None,
+            amend_task: None,
             signing: None,
             recent: Vec::new(),
+            recent_head: None,
+            recent_task: None,
             recent_menu,
             template: None,
             comment: "#".to_owned(),
@@ -615,12 +627,17 @@ impl CommitComposer {
         self.set_amend(false, window, cx);
         self.empty = true;
         self.error = None;
-        // The composer is drawn from the next frame on.
+        self.focus_summary_soon(window);
+        cx.notify();
+    }
+
+    /// Puts the keyboard in the summary, which is drawn from the next
+    /// frame on.
+    pub(crate) fn focus_summary_soon(&self, window: &Window) {
         let summary = self.summary.clone();
         window.on_next_frame(move |window, cx| {
             summary.update(cx, |input, cx| input.focus(window, cx));
         });
-        cx.notify();
     }
 
     pub fn set_message(&mut self, message: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -735,8 +752,79 @@ impl CommitComposer {
         cx.notify();
     }
 
+    /// The commit checked out, as last read.
+    fn head(&self, cx: &gpui_kit::App) -> Option<Oid> {
+        match &self.model.read(cx).snapshot()?.head {
+            Head::Branch { oid, .. } => oid.clone(),
+            Head::Detached { oid } => Some(oid.clone()),
+        }
+    }
+
+    /// Reads the recent messages again once another commit is checked out,
+    /// and the one being amended unless it was edited.
+    fn follow_head(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let head = self.head(cx);
+        if head == self.recent_head {
+            return;
+        }
+        self.recent_head = head;
+        if self.amend {
+            self.fill_amended(window, cx);
+        }
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn(async move {
+            repository
+                .recent_messages(RECENT_MESSAGES)
+                .unwrap_or_default()
+        });
+        self.recent_task = Some(cx.spawn(async move |this, cx| {
+            let recent = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.recent != recent {
+                    this.recent = recent;
+                    this.conventional = uses_conventional_commits(&this.recent);
+                    this.rebuild_recent_menu(cx);
+                    this.rebuild_types_menu(cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Fills the box with the message of the commit being amended, read
+    /// now: another branch may have been checked out since the last look.
+    /// Leaves a message the user wrote.
+    fn fill_amended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_untouched(cx) && !self.is_amended_message(cx) {
+            return;
+        }
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn(async move { repository.commit_message("HEAD") });
+        self.amend_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let Ok(message) = task.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.amend && (this.is_untouched(cx) || this.is_amended_message(cx)) {
+                    this.set_message(&message, window, cx);
+                    // As the box holds it, to tell whether it was edited.
+                    this.amended = Some(this.message(cx));
+                }
+            });
+        }));
+    }
+
+    /// Whether the box holds the amended commit's message as filled in.
+    fn is_amended_message(&self, cx: &gpui_kit::App) -> bool {
+        self.amended
+            .as_deref()
+            .is_some_and(|amended| self.message(cx) == amended)
+    }
+
     /// Reads signing settings and recent messages in the background.
     fn load_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recent_head = self.head(cx);
+        self.recent_task = None;
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn(async move {
             (
@@ -1393,17 +1481,14 @@ impl CommitComposer {
         self.amend = amend;
         if amend {
             self.empty = false;
-        }
-        let last = self.recent.first().cloned();
-        if amend {
             // Prefill the last message unless the user already wrote one.
-            if self.is_untouched(cx)
-                && let Some(last) = last
-            {
-                self.set_message(&last, window, cx);
+            self.fill_amended(window, cx);
+        } else {
+            self.amend_task = None;
+            if self.is_amended_message(cx) {
+                self.reset_message(window, cx);
             }
-        } else if last.is_some_and(|last| self.message(cx) == last) {
-            self.reset_message(window, cx);
+            self.amended = None;
         }
         cx.notify();
     }
@@ -2538,6 +2623,7 @@ mod tests {
         composer.update_in(cx, |composer, window, cx| {
             composer.set_amend(true, window, cx);
         });
+        cx.run_until_parked();
         composer.read_with(cx, |composer, cx| {
             assert_eq!(composer.message(cx), "Add a\n\nFirst file.");
         });
