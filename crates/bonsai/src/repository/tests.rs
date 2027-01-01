@@ -80,7 +80,7 @@ fn operations_run_in_order_and_refresh(cx: &mut TestAppContext) {
                 assert!(error.is_none());
                 Some(name.to_string())
             }
-            RepositoryEvent::SnapshotChanged => None,
+            RepositoryEvent::SnapshotChanged | RepositoryEvent::FilesEdited => None,
         })
         .collect();
     assert_eq!(finished, ["one", "two", "three"]);

@@ -390,6 +390,12 @@ pub struct DiffPane {
     whitespace: Whitespace,
     /// The patch on screen, for building partial patches from a selection.
     patch: Option<String>,
+    /// The diff was asked for whatever its size.
+    any_size: bool,
+    /// The next load leaves the pane as it is when it reads the same diff.
+    keep_same: bool,
+    /// What the last load read is on screen.
+    loaded: bool,
     /// The shown commit's message, people and signature.
     details: Option<CommitDetails>,
     discard: DialogHandle,
@@ -592,7 +598,7 @@ impl DiffPane {
             // Work tree diffs follow the files; commit diffs change only
             // when a shallow clone gains the parents they compare with.
             let reload = match event {
-                RepositoryEvent::SnapshotChanged => matches!(
+                RepositoryEvent::SnapshotChanged | RepositoryEvent::FilesEdited => matches!(
                     this.target,
                     Some(
                         DiffTarget::Unstaged(_)
@@ -621,7 +627,10 @@ impl DiffPane {
                 RepositoryEvent::OperationFinished { .. } => false,
             };
             if reload {
-                this.load(false, cx);
+                // Another file's edit leaves this diff, and what's selected
+                // in it, alone.
+                this.keep_same = matches!(event, RepositoryEvent::FilesEdited);
+                this.load(this.any_size, cx);
             }
             if matches!(event, RepositoryEvent::SnapshotChanged) && this.resolution {
                 this.follow_resolution(cx);
@@ -652,6 +661,9 @@ impl DiffPane {
             pattern_editor: None,
             pattern_error: None,
             loaded_remerge: false,
+            any_size: false,
+            keep_same: false,
+            loaded: false,
             model,
             state,
             target: None,
@@ -1256,6 +1268,9 @@ impl DiffPane {
     }
 
     fn load(&mut self, any_size: bool, cx: &mut Context<Self>) {
+        let loaded = std::mem::take(&mut self.loaded);
+        let keep_same = std::mem::take(&mut self.keep_same) && loaded;
+        self.any_size = any_size;
         self.generation += 1;
         let generation = self.generation;
         if let Some(DiffTarget::Commit(oid)) = self.target.clone() {
@@ -1387,16 +1402,15 @@ impl DiffPane {
                             Vec::new()
                         };
                         // Git converts each side by its own path.
-                        let mut paths: Vec<PathBuf> = Vec::new();
-                        for file in &files {
-                            let new = PathBuf::from(file.path().as_ref());
-                            let old = file.original_path().map(|p| PathBuf::from(p.as_ref()));
-                            for path in std::iter::once(new).chain(old) {
-                                if !paths.contains(&path) {
-                                    paths.push(path);
-                                }
-                            }
-                        }
+                        let mut seen = HashSet::new();
+                        let paths: Vec<PathBuf> = files
+                            .iter()
+                            .flat_map(|file| {
+                                std::iter::once(file.path()).chain(file.original_path())
+                            })
+                            .filter(|path| seen.insert(path.to_string()))
+                            .map(|path| PathBuf::from(path.as_ref()))
+                            .collect();
                         // Unsure means converted: a converted patch can't
                         // be applied back.
                         let converted =
@@ -1456,6 +1470,14 @@ impl DiffPane {
             let (details, stash_time) = details.await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
+                    return;
+                }
+                this.loaded = true;
+                if keep_same
+                    && this.status == PaneStatus::Ready
+                    && let Ok(Ok((_, patch, _))) = &result
+                    && this.patch.as_ref() == Some(patch)
+                {
                     return;
                 }
                 this.details = details;
@@ -6437,6 +6459,74 @@ index 0000000..2222222
         pane.update_in(cx, |pane, window, cx| pane.act(&intent(4), window, cx));
         cx.run_until_parked();
         assert_eq!(error.borrow().as_deref(), Some(REVERT_CONFLICT));
+    }
+
+    #[gpui_kit::test]
+    fn follows_a_changed_file_as_it_is_edited_and_staged_again(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            git.run(&git.command(args.iter().copied()).cwd(dir.path()))
+                .unwrap();
+        };
+        run(&["config", "user.name", "Ada"]);
+        run(&["config", "user.email", "ada@example.com"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        write("f.txt", "a\n");
+        write("g.txt", "a\n");
+        run(&["add", "."]);
+        run(&["commit", "-qm", "base"]);
+        write("f.txt", "a\nfirst\n");
+        write("g.txt", "a\nfirst\n");
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (pane, cx) = cx.add_window_view(|_, cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["f.txt".into()])),
+                "f.txt".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let refresh = |cx: &mut gpui_kit::VisualTestContext| {
+            model.update(cx, RepositoryModel::refresh);
+            cx.run_until_parked();
+            pane.read_with(cx, |pane, _| pane.patch.clone().unwrap_or_default())
+        };
+        assert!(refresh(cx).contains("+first"));
+
+        // Still one modified file, so the status is the same.
+        write("f.txt", "a\nsecond try\n");
+        assert!(refresh(cx).contains("+second try"));
+
+        // Another file's edit leaves the files on screen as they are.
+        let state = pane.read_with(cx, |pane, _| pane.state.clone());
+        let loads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _sets = cx.update({
+            let loads = loads.clone();
+            |_, cx| cx.observe(&state, move |_, _| loads.set(loads.get() + 1))
+        });
+        write("g.txt", "a\nsecond try\n");
+        let patch = refresh(cx);
+        assert!(patch.contains("+second try") && !patch.contains("g.txt"));
+        assert_eq!(loads.get(), 0);
+
+        // Staged, edited, staged again: each time only the index differs.
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Staged(vec!["f.txt".into()])),
+                "f.txt".into(),
+                cx,
+            );
+        });
+        run(&["add", "f.txt"]);
+        assert!(refresh(cx).contains("+second try"));
+        write("f.txt", "a\nthird\n");
+        run(&["add", "f.txt"]);
+        assert!(refresh(cx).contains("+third"));
     }
 
     #[gpui_kit::test]

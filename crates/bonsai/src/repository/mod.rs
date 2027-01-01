@@ -92,6 +92,9 @@ pub const BACKGROUND_FETCH: &str = "Fetch in the background";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RepositoryEvent {
     SnapshotChanged,
+    /// Nothing in the snapshot changed but what some changed files hold:
+    /// one was edited, or staged, again.
+    FilesEdited,
     OperationFinished {
         name: SharedString,
         /// The error message when the operation failed.
@@ -671,6 +674,9 @@ impl RepositoryModel {
         match result {
             Ok(snapshot) => {
                 self.snapshot_error = None;
+                let edited = self.snapshot.as_mut().is_some_and(|before| {
+                    std::mem::replace(&mut before.edits, snapshot.edits) != snapshot.edits
+                });
                 if self.snapshot.as_ref() != Some(&snapshot) {
                     let status_changed = !snapshot.changes.is_empty()
                         && self
@@ -680,6 +686,8 @@ impl RepositoryModel {
                     self.snapshot = Some(snapshot);
                     cx.emit(RepositoryEvent::SnapshotChanged);
                     self.note_status_changed(status_changed, cx);
+                } else if edited {
+                    cx.emit(RepositoryEvent::FilesEdited);
                 }
             }
             Err(error) => self.snapshot_error = Some(error.to_string().into()),

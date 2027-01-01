@@ -429,6 +429,7 @@ impl CommitComposer {
                     this.load_prepared(window, cx);
                     cx.notify();
                 }
+                RepositoryEvent::FilesEdited => {}
             }),
         ];
         let mut this = Self {

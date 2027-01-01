@@ -7537,6 +7537,7 @@ mod tests {
             hidden: hidden.iter().map(|r| (*r).to_owned()).collect(),
             skipped: Vec::new(),
             aliases: std::collections::BTreeMap::new(),
+            edits: 0,
         }
     }
 

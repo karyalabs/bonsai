@@ -265,7 +265,7 @@ impl SyncBar {
                         }
                     }
                 }
-                RepositoryEvent::OperationFinished { .. } => {}
+                RepositoryEvent::FilesEdited | RepositoryEvent::OperationFinished { .. } => {}
             }
             cx.notify();
         });
@@ -1720,6 +1720,7 @@ mod tests {
             hidden: Vec::new(),
             skipped: Vec::new(),
             aliases: std::collections::BTreeMap::new(),
+            edits: 0,
         }
     }
 

@@ -481,6 +481,12 @@ pub fn parse_syntax(path: &Path, lines: &[SharedString]) -> Option<Syntax> {
 impl FilesView {
     pub fn new(model: Entity<RepositoryModel>, cx: &mut Context<Self>) -> Self {
         let events = cx.subscribe(&model, |this, _, event: &RepositoryEvent, cx| {
+            if matches!(event, RepositoryEvent::FilesEdited)
+                && this.status != ListStatus::Idle
+                && this.revision.is_none()
+            {
+                this.reload_content(cx);
+            }
             if !matches!(event, RepositoryEvent::SnapshotChanged) {
                 return;
             }

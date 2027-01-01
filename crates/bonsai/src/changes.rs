@@ -592,6 +592,8 @@ impl ChangesView {
                 this.read_stopped_to_edit(cx);
                 this.load_nested(cx);
                 this.sync(cx);
+            } else if matches!(event, RepositoryEvent::FilesEdited) {
+                this.load_counts(cx);
             }
         });
         let mut this = Self {

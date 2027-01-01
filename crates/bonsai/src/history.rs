@@ -967,7 +967,7 @@ impl HistoryView {
                     {
                         this.read_ci(true, cx);
                     }
-                    RepositoryEvent::OperationFinished { .. } => {}
+                    RepositoryEvent::FilesEdited | RepositoryEvent::OperationFinished { .. } => {}
                 }
             }),
         ];
@@ -3853,6 +3853,7 @@ mod tests {
             hidden: Vec::new(),
             skipped: Vec::new(),
             aliases: std::collections::BTreeMap::new(),
+            edits: 0,
         };
         let mut found: Vec<_> = unpushed(&snapshot, &commits)
             .into_iter()
@@ -3900,6 +3901,7 @@ mod tests {
             hidden: Vec::new(),
             skipped: Vec::new(),
             aliases: std::collections::BTreeMap::new(),
+            edits: 0,
         }
     }
 
@@ -3983,6 +3985,7 @@ mod tests {
             hidden: Vec::new(),
             skipped: Vec::new(),
             aliases: std::collections::BTreeMap::new(),
+            edits: 0,
         };
         let refs = |list: &[&str]| LogScope::Refs(list.iter().map(|r| (*r).to_owned()).collect());
         assert_eq!(HistoryScope::All.log_scope(Some(&snapshot)), LogScope::All);

@@ -88,6 +88,9 @@ pub struct Snapshot {
     pub skipped: Vec<PathBuf>,
     /// Git aliases (`alias.<name>` in any config Git reads), by name.
     pub aliases: BTreeMap<String, String>,
+    /// Differs when a changed file was edited again, or staged again, which
+    /// leaves everything else here as it was.
+    pub edits: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -468,9 +471,11 @@ impl Repository {
                 branch.push = None;
             }
         }
+        let mut edits = 0;
         let head = match status.transpose()? {
             Some(output) => {
                 let status = status::parse(&output.stdout)?;
+                edits = edit_stamp(root, &output.stdout, &status.changes);
                 let head = match (status.head, status.oid) {
                     (Some(name), oid) => Head::Branch { name, oid },
                     (None, Some(oid)) => Head::Detached { oid },
@@ -485,6 +490,7 @@ impl Repository {
         Ok(Snapshot {
             head: head.0,
             changes: head.1,
+            edits,
             branches: refs.branches,
             remote_branches: refs.remote_branches,
             remote_heads: refs.remote_heads,
@@ -583,6 +589,26 @@ impl Repository {
             None
         }
     }
+}
+
+/// A number for what `changes` hold: status names each staged version, and
+/// a file in the work tree is told by its size and when it was written.
+fn edit_stamp(root: &std::path::Path, status: &[u8], changes: &[Change]) -> u64 {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let mut stamp = DefaultHasher::new();
+    status.hash(&mut stamp);
+    for change in changes {
+        let on_disk = match change.kind {
+            ChangeKind::Tracked { work_tree, .. } => work_tree.is_some(),
+            ChangeKind::Untracked | ChangeKind::Conflicted(_) => true,
+            ChangeKind::Ignored => false,
+        };
+        if on_disk && let Ok(metadata) = root.join(&change.path).symlink_metadata() {
+            metadata.len().hash(&mut stamp);
+            metadata.modified().ok().hash(&mut stamp);
+        }
+    }
+    stamp.finish()
 }
 
 /// `git config -z --get-regexp` prints `key\nvalue\0` per entry.

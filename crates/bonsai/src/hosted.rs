@@ -1481,6 +1481,7 @@ mod tests {
             hidden: Vec::new(),
             skipped: Vec::new(),
             aliases: std::collections::BTreeMap::new(),
+            edits: 0,
         }
     }
 
