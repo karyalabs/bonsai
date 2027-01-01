@@ -600,9 +600,17 @@ impl RepositoryModel {
                     files
                 }
             });
-            let after = before.as_ref().and_then(|_| repository.ref_state().ok());
+            // Both only read what the operation left, so they go at once.
+            let (after, snapshot) = std::thread::scope(|scope| {
+                let after = scope.spawn(|| {
+                    before.as_ref()?;
+                    repository.ref_state().ok()
+                });
+                let snapshot = repository.snapshot();
+                (after.join().unwrap_or_default(), snapshot)
+            });
             let states = before.zip(after).map(|states| (states, files));
-            (result, repository.snapshot(), states)
+            (result, snapshot, states)
         });
         let name = operation.name;
         let quiet = operation.quiet;
