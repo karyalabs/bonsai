@@ -123,6 +123,8 @@ the two columns rather than read either as what a Mac takes.
 | Snapshot of a repository with 300 branches, each thousands of commits behind its upstream | 427 ms | 47 ms; 245 ms the first time |
 | Refresh with 10,000 changes (budget 150 ms) | 80 to 82 ms | 92 to 94 ms (see "Edits are noticed") |
 | Stage one file, until it shows (60 times; p50, p95) | 167 to 168 ms, 172 to 174 ms | 151 to 153 ms, 160 to 161 ms |
+| Check for secrets, large files and conflict markers before a commit: one file (p50, p95) | 99 to 101 ms, 102 to 103 ms | 39 to 40 ms, 41 to 43 ms |
+| The same with 2,000 files staged | 297 to 301 ms, 301 to 305 ms | 177 to 178 ms, 181 to 183 ms |
 
 - **Waiting for Git follows how long it has run.** Bonsai looked every
   5 ms whether a command had ended, so one that took 1 ms took 5. It now
@@ -135,6 +137,8 @@ the two columns rather than read either as what a Mac takes.
   `git status`.
 - **Undo reads the refs at once.** Five commands ran one after another,
   before and again after every operation.
+- **The check before a commit runs its three diffs at once.** The commit
+  waits for it, and the diffs only read.
 - **After an operation, the refs and the snapshot are read at once.** They
   were read one after the other, though both only read.
 - **One refresh at a time.** Each file event started a new read and dropped
