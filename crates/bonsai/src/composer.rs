@@ -414,7 +414,14 @@ impl CommitComposer {
                 // again; the reset leaves the undone commit in ORIG_HEAD.
                 RepositoryEvent::OperationFinished {
                     name, error: None, ..
-                } if name.as_ref() == "Undo Commit" && this.is_untouched(cx) => {
+                } if name.as_ref() == "Undo Commit"
+                    && (this.is_untouched(cx) || this.amend && this.is_amended_message(cx)) =>
+                {
+                    // What was undone is to be committed again, not added to
+                    // the commit before it.
+                    if this.amend {
+                        this.set_amend(false, window, cx);
+                    }
                     this.restore_undone_message(window, cx);
                 }
                 // A merge, squash merge or cherry-pick (stopped on conflicts
@@ -825,6 +832,7 @@ impl CommitComposer {
     fn load_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.recent_head = self.head(cx);
         self.recent_task = None;
+        let head = self.recent_head.clone();
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn(async move {
             (
@@ -851,7 +859,10 @@ impl CommitComposer {
                     this.sign_off = sign_off;
                     this.rebuild_commit_menu(cx);
                 }
-                this.recent = recent;
+                // Another commit checked out meanwhile has its own reading.
+                if this.recent_head == head {
+                    this.recent = recent;
+                }
                 this.authors = authors;
                 this.trailers = trailers;
                 // A new template fills an untouched message box.
@@ -859,8 +870,11 @@ impl CommitComposer {
                 this.template = template;
                 this.comment = comment;
                 this.prepared = prepared;
-                if untouched && !this.amend {
+                if untouched {
                     this.reset_message(window, cx);
+                    if this.amend {
+                        this.fill_amended(window, cx);
+                    }
                 }
                 this.conventional = uses_conventional_commits(&this.recent);
                 this.rebuild_recent_menu(cx);

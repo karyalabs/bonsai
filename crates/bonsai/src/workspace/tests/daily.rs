@@ -401,6 +401,18 @@ fn branch_and_tag_dialogs_open_with_the_sidebar_closed(cx: &mut TestAppContext) 
     cx.simulate_keystrokes("escape");
     settle(cx);
     refs.read_with(cx, |refs, _| assert_eq!(refs.dialog(), None));
+
+    // Opening the sidebar meanwhile leaves the dialog, and its field, be.
+    cx.dispatch_action(commands::NewTag);
+    settle(cx);
+    cx.simulate_input("v");
+    cx.dispatch_action(commands::ToggleSidebar);
+    settle(cx);
+    cx.simulate_input("2");
+    settle(cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(git(&root, &["tag", "--points-at", "HEAD"]), "v1\nv2");
 }
 
 /// The box used to fill with the message last read, another branch's.
@@ -567,5 +579,57 @@ fn a_bisect_is_left_to_its_own_bar(cx: &mut TestAppContext) {
             super::super::daily::hidden_operations(changes, cx).count(),
             3
         );
+    });
+}
+
+/// A splitter takes the keyboard when dragged, and has a dialog's key
+/// context.
+#[gpui_kit::test]
+fn stage_all_works_after_dragging_a_splitter(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    std::fs::write(root.join("new.txt"), "x").unwrap();
+    let (workspace, cx) = open(cx, &root);
+    let width = workspace.read_with(cx, |w, _| w.session.sidebar_width);
+    let at = gpui_kit::point(gpui_kit::px(width), gpui_kit::px(400.));
+    cx.simulate_click(at, gpui_kit::Modifiers::default());
+    settle(cx);
+    cx.update(|window, _| {
+        let context = window.context_stack();
+        assert!(context.iter().any(|c| c.contains("GpuicnDismiss")));
+    });
+    cx.simulate_keystrokes(STAGE_ALL);
+    settle(cx);
+    assert_eq!(git(&root, &["diff", "--cached", "--name-only"]), "new.txt");
+}
+
+/// The undone message used to be lost to the commit before it.
+#[gpui_kit::test]
+fn undoing_a_commit_ends_amending_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    std::fs::write(root.join("a.txt"), "edited\n").unwrap();
+    let (workspace, cx) = open(cx, &root);
+    let composer = workspace.read_with(cx, |w, cx| {
+        let changes = w.tabs[w.active].changes.read(cx);
+        changes.composer().cloned().unwrap()
+    });
+    composer.update_in(cx, |c, window, cx| {
+        c.set_message("edit it", window, cx);
+        c.commit(cx);
+    });
+    settle(cx);
+    assert_eq!(git(&root, &["log", "-1", "--format=%s"]), "edit it");
+    cx.dispatch_action(commands::AmendLastCommit);
+    settle(cx);
+    composer.read_with(cx, |c, cx| assert_eq!(c.message(cx), "edit it"));
+    cx.dispatch_action(commands::Undo);
+    settle(cx);
+    settle(cx);
+    assert_eq!(git(&root, &["log", "-1", "--format=%s"]), "on main");
+    workspace.read_with(cx, |w, cx| {
+        let composer = w.tabs[w.active].changes.read(cx).composer().unwrap();
+        assert!(!composer.read(cx).is_amending());
+        assert_eq!(composer.read(cx).message(cx), "edit it");
     });
 }

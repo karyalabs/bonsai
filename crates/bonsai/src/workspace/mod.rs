@@ -96,7 +96,7 @@ use crate::{
     purge_sheet::{PurgeEvent, PurgeSheet, backup_dir},
     rebase_sheet::{RebaseEvent, RebaseSheet},
     reflog_view::{ReflogEvent, ReflogView},
-    refs::{RefDialog, RefsEvent, RefsPanel},
+    refs::{RefDialog, RefsDialogs, RefsEvent, RefsPanel},
     release_sheet::{ReleaseEvent, ReleaseSheet},
     releases_view::{ReleasesEvent, ReleasesView},
     remote_browser::{RemoteBrowser, RemoteBrowserEvent},
@@ -196,6 +196,7 @@ struct RepositoryTab {
     /// The current branch's open pull request, for the title bar.
     branch_pull: Entity<BranchPull>,
     refs: Entity<RefsPanel>,
+    refs_dialogs: Entity<RefsDialogs>,
     sync: Entity<SyncBar>,
     bisect: Entity<BisectBar>,
     activity: Entity<ActivityPanel>,
@@ -845,6 +846,7 @@ impl Workspace {
             });
             let refs = cx.new(|cx| RefsPanel::new(model.clone(), cx));
             refs.update(cx, |refs, cx| refs.set_pulls(branch_pull.clone(), cx));
+            let refs_dialogs = cx.new(|cx| RefsDialogs::new(refs.clone(), cx));
             let sync = cx.new(|cx| SyncBar::new(model.clone(), cx));
             let bisect = cx.new(|cx| BisectBar::new(model.clone(), cx));
             let diff_target = diff.downgrade();
@@ -1213,6 +1215,7 @@ impl Workspace {
                 diff,
                 branch_pull,
                 refs,
+                refs_dialogs,
                 sync,
                 bisect,
                 activity,
@@ -7860,13 +7863,11 @@ impl Render for Workspace {
         // Whether the section's list gives way to something else: the
         // repository isn't read yet, or its host needs an account.
         let mut list_undrawn = false;
-        // The branch, tag, remote and stash dialogs belong to the sidebar's
-        // panel, and their commands work with the sidebar closed too.
-        let sidebar_open = self.session.sidebar_open;
-        let sidebar_dialogs = self.active_refs().and_then(|refs| {
-            refs.update(cx, |refs, _| refs.set_only_dialogs(!sidebar_open));
-            (!sidebar_open).then_some(refs)
-        });
+        let refs_dialogs = self
+            .tabs
+            .get(self.active)
+            .filter(|_| !self.welcome)
+            .map(|tab| tab.refs_dialogs.clone());
         let body = match model {
             None => self.render_welcome(cx).into_any_element(),
             Some(model) => {
@@ -8088,7 +8089,7 @@ impl Render for Workspace {
             .when(self.tabs.len() > 1, |this| this.child(self.render_tabs(cx)))
             .children(bisect_bar)
             .child(div().flex_1().min_h_0().child(body))
-            .children(sidebar_dialogs)
+            .children(refs_dialogs)
             .child(self.render_palette(window, cx))
             .child(self.render_clone(window, cx))
             .child(self.render_new_repo(window, cx))

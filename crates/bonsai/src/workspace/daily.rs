@@ -1,7 +1,7 @@
 //! The daily loop's own buttons as commands: what Changes, the sidebar and
 //! the merge banner offer, from the keyboard, the menu bar and the palette.
 
-use bonsai_git::{Head, OperationAction, Snapshot};
+use bonsai_git::{Head, InProgress, OperationAction, Snapshot};
 use gpui_kit::{Context, Window};
 
 use super::{Section, Workspace};
@@ -30,11 +30,14 @@ pub(super) fn hidden_operations(
 
 /// Whether the keyboard is in a dialog over the view, such as the command
 /// palette: a shortcut for the view behind it isn't meant then.
-fn in_dialog(window: &Window) -> bool {
+fn in_dialog(window: &Window, cx: &gpui_kit::App) -> bool {
+    // Pane splitters and popover buttons share a dialog's key context, but
+    // only a dialog takes Cancel.
     window
         .context_stack()
         .iter()
         .any(|c| c.contains("GpuicnDismiss"))
+        && window.is_action_available(&gpui_kit::base::actions::Cancel, cx)
 }
 
 impl Workspace {
@@ -52,7 +55,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if in_dialog(window) {
+        if in_dialog(window, cx) {
             return cx.propagate();
         }
         if let Some(tab) = self.tabs.get(self.active).filter(|_| !self.welcome) {
@@ -126,7 +129,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if in_dialog(window) {
+        if in_dialog(window, cx) {
             return cx.propagate();
         }
         if let Some(changes) = self.show_every_change(window, cx)
@@ -147,7 +150,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if in_dialog(window) {
+        if in_dialog(window, cx) {
             return cx.propagate();
         }
         let Some(changes) = self.show_active_changes(cx) else {
@@ -169,7 +172,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if in_dialog(window) {
+        if in_dialog(window, cx) {
             return cx.propagate();
         }
         if let Some(changes) = self.show_every_change(window, cx)
@@ -190,7 +193,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if in_dialog(window) {
+        if in_dialog(window, cx) {
             return cx.propagate();
         }
         if self
@@ -217,7 +220,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if in_dialog(window) {
+        if in_dialog(window, cx) {
             return cx.propagate();
         }
         self.show_branch_picker(BranchPurpose::Merge, window, cx);
@@ -229,7 +232,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if in_dialog(window) {
+        if in_dialog(window, cx) {
             return cx.propagate();
         }
         self.show_branch_picker(BranchPurpose::Rebase, window, cx);
@@ -241,7 +244,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if in_dialog(window) {
+        if in_dialog(window, cx) {
             return cx.propagate();
         }
         if let Some(refs) = self.active_refs() {
@@ -257,7 +260,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if in_dialog(window) {
+        if in_dialog(window, cx) {
             return cx.propagate();
         }
         if let Some(refs) = self.active_refs() {
@@ -271,7 +274,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if in_dialog(window) {
+        if in_dialog(window, cx) {
             return cx.propagate();
         }
         let Some(refs) = self.active_refs() else {
@@ -297,7 +300,15 @@ impl Workspace {
             .active_snapshot(cx)
             .is_some_and(|s| s.operation.is_some())
         {
-            self.say_nothing_to_do("That can't be done yet. Changes says what's left", cx);
+            let bisecting = self
+                .active_snapshot(cx)
+                .is_some_and(|s| s.operation == Some(InProgress::Bisect));
+            let text = if bisecting {
+                "End the bisect from its bar"
+            } else {
+                "That can't be done yet. Changes says what's left"
+            };
+            self.say_nothing_to_do(text, cx);
         } else {
             self.say_nothing_to_do("No merge or rebase is in progress", cx);
         }
@@ -309,7 +320,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if in_dialog(window) {
+        if in_dialog(window, cx) {
             return cx.propagate();
         }
         self.resolve_operation(OperationAction::Continue, cx);
@@ -321,7 +332,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if in_dialog(window) {
+        if in_dialog(window, cx) {
             return cx.propagate();
         }
         self.resolve_operation(OperationAction::Skip, cx);
@@ -333,7 +344,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if in_dialog(window) {
+        if in_dialog(window, cx) {
             return cx.propagate();
         }
         self.resolve_operation(OperationAction::Abort, cx);

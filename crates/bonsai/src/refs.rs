@@ -859,8 +859,8 @@ pub struct RefsPanel {
     dialog: Option<RefDialog>,
     /// Set when a dialog should open on the next render.
     open_requested: bool,
-    /// The sidebar is closed: only the dialogs are drawn.
-    only_dialogs: bool,
+    /// The window draws the dialogs, through [`RefsDialogs`].
+    dialogs_apart: bool,
     /// A follow-up dialog an operation asks for (unmerged delete, blocked
     /// switch), picked up when the operation finishes.
     follow_up: Arc<Mutex<Option<RefDialog>>>,
@@ -1070,7 +1070,7 @@ impl RefsPanel {
             handle: DialogHandle::new(false),
             dialog: None,
             open_requested: false,
-            only_dialogs: false,
+            dialogs_apart: false,
             follow_up: Arc::new(Mutex::new(None)),
             open_after: Arc::new(Mutex::new(None)),
             pull_after: None,
@@ -6884,24 +6884,46 @@ impl RefsPanel {
     }
 }
 
-impl RefsPanel {
-    /// Draws only the dialogs, for commands while the sidebar is closed.
-    pub(crate) fn set_only_dialogs(&mut self, only: bool) {
-        self.only_dialogs = only;
+/// A panel's dialogs, drawn by the window rather than in the sidebar: their
+/// commands work with it closed, and a dialog stays as it is while the
+/// sidebar opens or closes.
+pub(crate) struct RefsDialogs(Entity<RefsPanel>);
+
+impl RefsDialogs {
+    pub(crate) fn new(panel: Entity<RefsPanel>, cx: &mut Context<Self>) -> Self {
+        panel.update(cx, |panel, _| panel.dialogs_apart = true);
+        cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+        Self(panel)
     }
 }
 
-impl Render for RefsPanel {
+impl Render for RefsDialogs {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.0.update(cx, |panel, cx| {
+            panel.render_open_dialog(window, cx).into_any_element()
+        })
+    }
+}
+
+impl RefsPanel {
+    /// The dialog, opened first if it was asked for.
+    fn render_open_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         self.ensure_inputs(window, cx);
         if self.open_requested {
             self.open_requested = false;
             self.prepare_inputs(window, cx);
             self.handle.open(window, cx);
         }
-        if self.only_dialogs {
-            return div().child(self.render_dialog(window, cx));
-        }
+        self.render_dialog(window, cx)
+    }
+}
+
+impl Render for RefsPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let icon = |name: LucideIcon| lucide(name).size(px(16.)).text_color(c.sidebar_foreground);
@@ -7411,7 +7433,7 @@ impl Render for RefsPanel {
             .child(list);
         div()
             .child(context_menu(&self.menu, "Branch actions", list))
-            .child(self.render_dialog(window, cx))
+            .children((!self.dialogs_apart).then(|| self.render_open_dialog(window, cx)))
     }
 }
 
