@@ -98,16 +98,34 @@ mod worktree;
 mod worktree_work;
 mod worktrees;
 
+/// Each file has a plain `mod` line, with no `cfg` or comment that could
+/// leave it out, and no folder hides files from this check.
 #[test]
 fn every_file_is_in_the_suite() {
-    let suite = include_str!("main.rs");
+    let (_, rest) = include_str!("main.rs").split_once("\nmod ").unwrap();
+    let (mods, _) = rest.split_once("\n\n").unwrap();
+    let mods = mods
+        .lines()
+        .map(|line| line.trim_start_matches("mod ").trim_end_matches(';'))
+        .collect::<std::collections::BTreeSet<_>>();
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/suite");
-    for entry in std::fs::read_dir(folder).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path.file_stem().unwrap().to_str().unwrap().to_owned();
-        assert!(
-            name == "main" || suite.lines().any(|line| line == format!("mod {name};")),
-            "tests/suite/{name} has no `mod {name};` line in main.rs, so its tests never run"
-        );
-    }
+    let files = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .inspect(|path| {
+            let name = path.file_name().unwrap();
+            assert!(path.is_file(), "{name:?} is a folder");
+        })
+        .map(|path| path.file_stem().unwrap().to_str().unwrap().to_owned())
+        .filter(|name| name != "main")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        mods.into_iter().collect::<Vec<_>>(),
+        {
+            let mut files = files;
+            files.sort();
+            files
+        },
+        "a file in tests/suite has no `mod` line in main.rs, so its tests never run"
+    );
 }
