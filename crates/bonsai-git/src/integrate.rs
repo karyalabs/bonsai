@@ -1002,13 +1002,17 @@ impl Repository {
             }
             _ => None,
         };
+        if action == OperationAction::Abort {
+            // Git refuses over edits it would lose, with the conflicts still
+            // there: that isn't an abort that stopped.
+            self.git()
+                .run(&self.git().command([command, flag]).cwd(self.root()))?;
+            return Ok(Integration::Completed);
+        }
         let result = self.integrate(with_comment_char(
             vec![command.into(), flag.into()],
             comment,
         ));
-        if action == OperationAction::Abort {
-            return result;
-        }
         match result {
             // Continuing a sequence can stop at the next conflict.
             Ok(Integration::Completed) if self.in_progress().is_some() => {

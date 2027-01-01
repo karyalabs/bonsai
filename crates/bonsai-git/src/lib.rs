@@ -256,7 +256,7 @@ pub use trailers::{TRAILER_KINDS, TRAILER_VALUES, TrailerKind};
 pub use undo::{
     FileBackup, FileConflict, HeadRef, RefState, Undo, UndoProgress, UndoReset, UndoStep, plan_undo,
 };
-pub use undo_abort::{SavedOperation, undo_abort};
+pub use undo_abort::SavedOperation;
 pub use version::GitVersion;
 pub use word_diff::{WordFile, WordHunk, WordKind, WordLine, parse_word_diff};
 pub use worktree::{IgnoreRule, case_collisions, move_problem};

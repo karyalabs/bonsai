@@ -1,8 +1,14 @@
 //! Undoing Abort: the merge, cherry-pick, revert or rebase it ended comes
 //! back as it was, conflicts and resolutions included.
+//!
+//! It comes back whole or not at all. The files in the way are set aside
+//! rather than written over, and Git works on a copy of the index that
+//! takes the real one's place at the very end, so that taking everything
+//! back needs no help from Git.
 
 use std::{
-    collections::HashSet,
+    collections::BTreeSet,
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -18,24 +24,32 @@ use crate::{
 const STATE_FILES: [&str; 3] = ["MERGE_MODE", "MERGE_MSG", "MERGE_HEAD"];
 /// Folders with the steps of a sequence.
 const STATE_FOLDERS: [&str; 2] = ["sequencer", "rebase-merge"];
-/// Commits Git keeps as references, which needn't be files.
-const STATE_REFS: [&str; 3] = ["REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
+/// Objects Git keeps as references, which needn't be files.
+const STATE_REFS: [&str; 4] = [
+    "AUTO_MERGE",
+    "REBASE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+];
+/// The mode of a submodule in a tree or the index.
+const SUBMODULE: &str = "160000";
 
 /// An operation in progress, saved before it was aborted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedOperation {
     /// What was checked out while it was in progress.
     head: HeadRef,
-    /// A tree of that commit with `files` as Git would commit them, for Git
-    /// to check out.
+    /// A tree of that commit and what the operation staged, without
+    /// `files`, for Git to check out.
     tree: Oid,
-    /// The files the abort puts back, as they were on disk, byte for byte.
+    /// The files Git can't check out again, as they were on disk.
     files: Vec<FileBackup>,
-    /// Paths whose entries in the index the abort changes.
-    paths: Vec<PathBuf>,
-    /// Input for `git update-index --index-info` that brings those back,
-    /// each side of a conflict included.
+    /// Input for `git update-index --index-info` for the index entries
+    /// `tree` doesn't have, each side of a conflict included.
     entries: Vec<u8>,
+    /// Files that were only announced with `git add --intent-to-add`, each
+    /// name followed by a NUL.
+    announced: Vec<u8>,
     /// Paths in the Git folder and what they held.
     state: Vec<(PathBuf, Vec<u8>)>,
     refs: Vec<(String, Oid)>,
@@ -45,34 +59,22 @@ impl Repository {
     /// Saves the operation in progress, to bring back when its abort is
     /// undone with [`UndoStep::ResumeOperation`]. `None` when it couldn't
     /// come back whole: a bisect or patches being applied, set aside
-    /// changes, a rebase that runs commands or remakes merges, or a sparse
-    /// checkout. The files an abort would throw away are saved all the
-    /// same, for Recover Lost Files.
+    /// changes, a rebase that runs commands or remakes merges, a sparse
+    /// checkout, or files Git was told not to look at. The files an abort
+    /// would throw away are saved all the same, for Recover Lost Files.
     ///
     /// # Errors
     /// When Git can't read or store the files.
     pub fn save_operation(&self) -> Result<Option<SavedOperation>> {
-        let Some(operation) = self.in_progress() else {
+        let Some(operation) = self.in_progress().filter(|o| *o != InProgress::Bisect) else {
             return Ok(None);
         };
-        if operation == InProgress::Bisect {
-            return Ok(None);
-        }
         let head = self.ref_state()?.head;
         let Some(commit) = head.oid().cloned() else {
             return Ok(None);
         };
-        let listed = self.run_git([
-            "diff",
-            "--cached",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            "--no-ext-diff",
-            commit.as_str(),
-            "--",
-        ])?;
-        let mut paths: Vec<PathBuf> = split(&listed.stdout).map(path_from_bytes).collect();
+        let staged = |args: &[&str]| self.differing_paths(&[&["--cached"], args].concat());
+        let mut paths = staged(&[commit.as_str()])?;
         // A rebase's abort is a hard reset: edits that aren't staged go too.
         if operation == InProgress::Rebase {
             let target = self.git_dir().join("rebase-merge/orig-head");
@@ -80,34 +82,100 @@ impl Repository {
                 paths.extend(self.files_lost_by_hard_reset(target.trim())?);
             }
         }
-        paths.sort();
-        paths.dedup();
-        // The names go to Git and back as text.
-        if paths.iter().any(|path| path.to_str().is_none()) {
-            return Ok(None);
-        }
-        // A folder there is a submodule, which the abort leaves alone, or
-        // has files of its own in the list.
-        let on_disk: Vec<PathBuf> = paths
+
+        let index = self.run_git(["ls-files", "-s", "-z"])?.stdout;
+        let committed = self
+            .run_git(["ls-tree", "-r", "-z", commit.as_str()])?
+            .stdout;
+        // Where a submodule is checked out is left alone, so its entry goes
+        // straight to the index, unless Git has its folder to make.
+        let submodules_in = |list: &[u8]| -> BTreeSet<PathBuf> {
+            entries_of(list)
+                .filter(|(_, entry)| entry.starts_with(SUBMODULE.as_bytes()))
+                .map(|(path, _)| path)
+                .collect()
+        };
+        let known = submodules_in(&committed);
+        let mut submodules = &known | &submodules_in(&index);
+        submodules.extend(
+            paths
+                .iter()
+                .filter(|path| self.is_checked_out_submodule(path))
+                .cloned(),
+        );
+        // What came from the other side as it is, and is still so, Git can
+        // check out again. Everything else is kept as on disk: line endings
+        // or a filter could make it come back different.
+        let edited = self.differing_paths(&["--ignore-submodules=all"])?;
+        let not_theirs = match self.other_side()? {
+            Some(other) => staged(&[other.as_str()])?,
+            None => paths.clone(),
+        };
+        let own: Vec<PathBuf> = paths
             .iter()
-            .filter(|path| !self.root().join(path).is_dir() || self.root().join(path).is_symlink())
+            .filter(|path| !submodules.contains(*path))
+            .filter(|path| edited.contains(*path) || not_theirs.contains(*path))
+            .cloned()
+            .collect();
+        // Inside a link that took a folder's place, there is nothing of its
+        // own to save.
+        let on_disk: Vec<PathBuf> = own
+            .iter()
+            .filter(|path| self.blocked_by(path).is_none())
             .cloned()
             .collect();
         let files = self.back_up_files(&on_disk)?;
-        if !self.can_resume(operation)? {
+        // The names go to Git and back as text.
+        if paths.iter().any(|path| path.to_str().is_none())
+            || !self.flagged_paths()?.is_disjoint(&paths)
+            || !self.can_resume(operation)?
+        {
             return Ok(None);
         }
-        let tree = self.tree_of_files(&commit, &on_disk)?;
-        let (paths, entries) = self.index_entries(paths, commit.as_str().len())?;
+
+        let own: BTreeSet<PathBuf> = own.into_iter().collect();
+        let theirs = &(&paths - &own) - &known;
+        let tree = self.tree_to_check_out(&commit, &committed, &index, &own, &theirs)?;
+        let visible = staged(&["--ita-visible-in-index", commit.as_str()])?;
+        let invisible = staged(&["--ita-invisible-in-index", commit.as_str()])?;
+        let announced: BTreeSet<PathBuf> = visible.difference(&invisible).cloned().collect();
+        let entries = self.index_info(
+            &own | &(&submodules & &paths),
+            &index,
+            commit.as_str().len(),
+            &announced,
+        )?;
         Ok(Some(SavedOperation {
             head,
             tree,
             files,
-            paths,
             entries,
+            announced: listed(announced.iter().filter(|path| paths.contains(*path))),
             state: self.operation_state()?,
             refs: self.operation_refs(operation)?,
         }))
+    }
+
+    /// The step that brings `saved` back, after the abort left `after`.
+    /// `None` when something is still in progress.
+    #[must_use]
+    pub fn undo_abort(&self, saved: SavedOperation, after: &RefState) -> Option<UndoStep> {
+        // A cherry-pick's abort goes back on the same branch; a rebase's goes
+        // from a detached commit to the branch.
+        let same = match &saved.head {
+            HeadRef::Branch(name, _) => after.head.branch() == Some(name),
+            HeadRef::Detached(_) => true,
+        };
+        (same && !after.busy && !self.has_sequence()).then(|| UndoStep::ResumeOperation {
+            saved: Box::new(saved),
+            expect: after.head.clone(),
+        })
+    }
+
+    fn has_sequence(&self) -> bool {
+        STATE_FOLDERS
+            .iter()
+            .any(|folder| self.git_dir().join(folder).exists())
     }
 
     /// Whether `operation` can go on after it was aborted and put back.
@@ -144,82 +212,128 @@ impl Repository {
         Ok(sparse.stdout_lossy().trim() != "true")
     }
 
-    /// What `git update-index --index-info` needs to bring the entries of
-    /// `paths` back, and those of conflicts marked resolved, which Git can
-    /// then still open again. With all the paths it covers. `width` is how long
-    /// the repository's object names are.
-    fn index_entries(
+    /// Paths `git diff` with `args` lists, whatever the settings for
+    /// submodules say.
+    fn differing_paths(&self, args: &[&str]) -> Result<BTreeSet<PathBuf>> {
+        let mut full = vec![
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-relative",
+            "--ignore-submodules=none",
+        ];
+        full.extend_from_slice(args);
+        full.push("--");
+        let output = self.run_git(full)?;
+        Ok(split(&output.stdout).map(path_from_bytes).collect())
+    }
+
+    /// Files marked assume-unchanged or skip-worktree, whose edits Git
+    /// doesn't see.
+    fn flagged_paths(&self) -> Result<BTreeSet<PathBuf>> {
+        let output = self.run_git(["ls-files", "-v", "-z"])?;
+        Ok(split(&output.stdout)
+            .filter(|entry| entry[0].is_ascii_lowercase() || entry[0] == b'S')
+            .filter_map(|entry| Some(path_from_bytes(entry.get(2..)?)))
+            .collect())
+    }
+
+    /// The commit whose files the operation brings in.
+    fn other_side(&self) -> Result<Option<Oid>> {
+        for name in [
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD^",
+            "REBASE_HEAD",
+        ] {
+            let name = format!("{name}^{{commit}}");
+            let output = self.run_git_unchecked(["rev-parse", "-q", "--verify", name.as_str()])?;
+            if output.status.success() {
+                return Ok(Some(Oid::new(output.stdout_lossy().trim())));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The tree of `commit`, whose files `committed` lists, without `own`
+    /// and with `theirs` as they are in `index`.
+    fn tree_to_check_out(
         &self,
-        mut paths: Vec<PathBuf>,
+        commit: &Oid,
+        committed: &[u8],
+        index: &[u8],
+        own: &BTreeSet<PathBuf>,
+        theirs: &BTreeSet<PathBuf>,
+    ) -> Result<Oid> {
+        let scratch = Scratch(self.git_dir().join(scratch_name("bonsai-abort-index")));
+        let mut info = Vec::new();
+        for (path, _) in entries_of(committed) {
+            if own.contains(&path) || theirs.contains(&path) {
+                remove_entry(&mut info, &path, commit.as_str().len());
+            }
+        }
+        for (path, entry) in entries_of(index) {
+            if theirs.contains(&path) && is_settled(entry) {
+                info.extend_from_slice(entry);
+            }
+        }
+        self.with_index(&scratch.0, &["read-tree", commit.as_str()], Vec::new())?;
+        self.with_index(
+            &scratch.0,
+            &["update-index", "--replace", "-z", "--index-info"],
+            info,
+        )?;
+        let tree = self.with_index(&scratch.0, &["write-tree"], Vec::new())?;
+        Ok(Oid::new(tree.trim()))
+    }
+
+    /// Runs Git with another index file, whole in itself.
+    fn with_index(&self, index: &Path, args: &[&str], stdin: Vec<u8>) -> Result<String> {
+        let mut full = vec!["-c", "core.splitIndex=false"];
+        full.extend_from_slice(args);
+        let output = self.git().run(
+            &self
+                .git()
+                .command(full)
+                .cwd(self.root())
+                .env("GIT_INDEX_FILE", index.as_os_str())
+                .stdin(stdin),
+        )?;
+        Ok(output.stdout_lossy())
+    }
+
+    /// What `git update-index --index-info` needs to bring back the entries
+    /// of `paths`, and those of conflicts marked resolved, which Git can then
+    /// still open again.
+    fn index_info(
+        &self,
+        mut paths: BTreeSet<PathBuf>,
+        index: &[u8],
         width: usize,
-    ) -> Result<(Vec<PathBuf>, Vec<u8>)> {
+        announced: &BTreeSet<PathBuf>,
+    ) -> Result<Vec<u8>> {
         let resolved = self.run_git(["ls-files", "--resolve-undo", "-z"])?.stdout;
-        let resolved_paths: HashSet<PathBuf> =
+        let resolved_paths: BTreeSet<PathBuf> =
             entries_of(&resolved).map(|(path, _)| path).collect();
         paths.extend(resolved_paths.iter().cloned());
-        paths.sort();
-        paths.dedup();
-        let wanted: HashSet<&PathBuf> = paths.iter().collect();
-        let staged = self.run_git(["ls-files", "-s", "-z"])?.stdout;
 
         let mut info = Vec::new();
-        let zero = "0".repeat(width);
-        let remove = |info: &mut Vec<u8>, path: &Path| {
-            info.extend_from_slice(format!("0 {zero}\t").as_bytes());
-            info.extend_from_slice(path.as_os_str().as_encoded_bytes());
-            info.push(0);
-        };
         for path in &paths {
-            remove(&mut info, path);
+            remove_entry(&mut info, path, width);
         }
         // Git notes what a conflict was when its entries are taken out.
         info.extend_from_slice(&resolved);
         for path in &resolved_paths {
-            remove(&mut info, path);
+            remove_entry(&mut info, path, width);
         }
-        for (path, entry) in entries_of(&staged) {
-            if wanted.contains(&path) {
+        for (path, entry) in entries_of(index) {
+            if paths.contains(&path) && !announced.contains(&path) {
                 info.extend_from_slice(entry);
             }
         }
-        Ok((paths, info))
-    }
-
-    /// `commit`'s tree with `paths` as on disk.
-    fn tree_of_files(&self, commit: &Oid, paths: &[PathBuf]) -> Result<Oid> {
-        let index = self.git_dir().join(scratch_name("bonsai-abort-index"));
-        let _scratch = Scratch(index.clone());
-        let git = |args: &[&str], stdin: &[u8]| {
-            let mut full = vec!["-c", "core.splitIndex=false"];
-            full.extend_from_slice(args);
-            self.git().run(
-                &self
-                    .git()
-                    .command(full)
-                    .cwd(self.root())
-                    .env("GIT_INDEX_FILE", index.as_os_str())
-                    .stdin(stdin),
-            )
-        };
-        let mut list = Vec::new();
-        for path in paths {
-            list.extend_from_slice(path.as_os_str().as_encoded_bytes());
-            list.push(0);
-        }
-        git(&["read-tree", commit.as_str()], b"")?;
-        git(
-            &[
-                "update-index",
-                "--add",
-                "--remove",
-                "--replace",
-                "-z",
-                "--stdin",
-            ],
-            &list,
-        )?;
-        let tree = git(&["write-tree"], b"")?;
-        Ok(Oid::new(tree.stdout_lossy().trim()))
+        Ok(info)
     }
 
     fn operation_state(&self) -> Result<Vec<(PathBuf, Vec<u8>)>> {
@@ -228,11 +342,8 @@ impl Repository {
         for folder in STATE_FOLDERS {
             let mut folders = vec![PathBuf::from(folder)];
             while let Some(folder) = folders.pop() {
-                for entry in std::fs::read_dir(dir.join(&folder))
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                {
+                let entries = std::fs::read_dir(dir.join(&folder));
+                for entry in entries.into_iter().flatten().flatten() {
                     let name = folder.join(entry.file_name());
                     if dir.join(&name).is_dir() {
                         folders.push(name);
@@ -288,55 +399,40 @@ impl Repository {
                 "Another commit was checked out since the abort, so it can't be undone.".into(),
             );
         };
-        if STATE_FOLDERS
-            .iter()
-            .any(|folder| self.git_dir().join(folder).exists())
-        {
+        if self.has_sequence() {
             return refuse("Finish the operation in progress before undoing.".into());
         }
-        // Staged or edited since. Git's own check covers only the files it
-        // would write, and not their index entries.
-        let changed = |args: &[&str]| -> Result<HashSet<PathBuf>> {
-            let mut full = vec!["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff"];
-            full.extend_from_slice(args);
-            full.extend_from_slice(&[now.as_str(), "--"]);
-            let output = self.run_git(full)?;
-            Ok(split(&output.stdout).map(path_from_bytes).collect())
-        };
-        let staged = changed(&["--cached"])?;
-        let edited = changed(&["--ignore-submodules=all"])?;
-        if let Some(path) = saved
-            .paths
-            .iter()
-            .find(|path| staged.contains(*path))
-            .or_else(|| {
-                let mut files = saved.files.iter().map(|file| &file.path);
-                files.find(|path| edited.contains(*path))
-            })
-        {
+        // Git starts a merge only with nothing staged: it would go into the
+        // merge's commit.
+        let staged = self.differing_paths(&["--cached", now.as_str()])?;
+        if let Some(path) = staged.first() {
+            return refuse(format!(
+                "{} was staged since the abort, and would become part of what comes back. Commit, stash or unstage it, then undo again.",
+                path.display()
+            ));
+        }
+        let plan = self.resume_plan(saved, now)?;
+        let mut edited = self.differing_paths(&["--ignore-submodules=all", now.as_str()])?;
+        edited.extend(self.flagged_paths()?);
+        if let Some(path) = plan.old.iter().find(|path| edited.contains(*path)) {
             return refuse(format!(
                 "{0} was changed since the abort, and undoing would replace it. Commit or stash your changes, then undo again.",
                 path.display()
             ));
         }
-        // Git would write over an ignored file without a word.
-        let new = self.run_git([
-            "diff-tree",
-            "-r",
-            "-z",
-            "--name-only",
-            "--no-renames",
-            "--diff-filter=A",
-            now.as_str(),
-            saved.tree.as_str(),
-        ])?;
-        for path in split(&new.stdout).map(path_from_bytes) {
-            self.refuse_inside_other(&path, "undo again")?;
-            if self.root().join(&path).symlink_metadata().is_ok() {
-                return refuse(format!(
-                    "{0} was made since the abort, and undoing would replace it. Move {0} away, then undo again.",
-                    path.display()
-                ));
+        // The rebase moves these when it ends.
+        for (name, bytes) in &saved.state {
+            if name == Path::new("rebase-merge/update-refs") {
+                for name in String::from_utf8_lossy(bytes).lines() {
+                    if let Some(branch) = name.strip_prefix("refs/heads/")
+                        && Some(branch) != state.head.branch()
+                        && let Some(place) = self.branch_in_use(name)?
+                    {
+                        return refuse(format!(
+                            "Bonsai can't undo this because the rebase would move {branch}, which is {place}."
+                        ));
+                    }
+                }
             }
         }
         self.check_saved_objects(saved)
@@ -344,7 +440,7 @@ impl Repository {
 
     /// Refuses when Git has cleaned up something `saved` needs.
     fn check_saved_objects(&self, saved: &SavedOperation) -> Result<()> {
-        let mut names: Vec<String> = vec![saved.tree.to_string()];
+        let mut names: BTreeSet<String> = BTreeSet::from([saved.tree.to_string()]);
         names.extend(saved.head.oid().map(ToString::to_string));
         names.extend(saved.refs.iter().map(|(_, oid)| oid.to_string()));
         names.extend(
@@ -359,22 +455,20 @@ impl Repository {
             }
         }
         for (_, entry) in entries_of(&saved.entries) {
-            let entry = String::from_utf8_lossy(entry);
-            let mut fields = entry.split([' ', '\t']);
             // Not the commit of a submodule, nor a line that removes one.
-            if let (Some(mode), Some(oid)) = (fields.next(), fields.next())
-                && mode.starts_with('1')
-                && mode != "160000"
+            if let Some((mode, oid, _)) = entry_fields(entry)
+                && mode != SUBMODULE
             {
-                names.push(oid.to_owned());
+                names.insert(oid);
             }
         }
+        let names: String = names.into_iter().map(|name| name + "\n").collect();
         let found = self.git().run(
             &self
                 .git()
                 .command(["cat-file", "--batch-check"])
                 .cwd(self.root())
-                .stdin(names.join("\n") + "\n"),
+                .stdin(names),
         )?;
         if found
             .stdout_lossy()
@@ -388,67 +482,153 @@ impl Repository {
         Ok(())
     }
 
+    /// Which files bringing `saved` back replaces and makes.
+    fn resume_plan(&self, saved: &SavedOperation, now: &Oid) -> Result<Plan> {
+        let differ = self.run_git([
+            "diff-tree",
+            "-r",
+            "-z",
+            "--raw",
+            "--no-renames",
+            now.as_str(),
+            saved.tree.as_str(),
+        ])?;
+        let mut plan = Plan::default();
+        let mut fields = split(&differ.stdout);
+        // `:<mode> <mode> <object> <object> <status>`, then the path.
+        while let (Some(modes), Some(path)) = (fields.next(), fields.next()) {
+            let modes = String::from_utf8_lossy(modes).into_owned();
+            let mut modes = modes.trim_start_matches(':').split(' ');
+            let is_file = |mode: Option<&str>| {
+                mode.is_some_and(|mode| mode != SUBMODULE && !mode.starts_with("000000"))
+            };
+            let path = path_from_bytes(path);
+            if is_file(modes.next()) {
+                plan.old.insert(path.clone());
+            }
+            if is_file(modes.next()) {
+                plan.new.insert(path);
+            }
+        }
+        plan.new.extend(
+            saved
+                .files
+                .iter()
+                .filter(|file| file.blob.is_some())
+                .map(|file| file.path.clone()),
+        );
+        Ok(plan)
+    }
+
     /// Puts the operation back in progress, after [`Self::check_resume`].
-    /// Git writes the files, and refuses before the first when one holds
-    /// other work. When a later step fails, all of it is taken back.
+    /// When a step fails, or something is in the way, all of it is taken
+    /// back.
     pub(crate) fn resume_operation(&self, saved: &SavedOperation, expect: &HeadRef) -> Result<()> {
         let (Some(now), Some(target)) = (expect.oid(), saved.head.oid()) else {
             return Err(Error::Refused("There's no commit to go back to.".into()));
         };
+        let plan = self.resume_plan(saved, now)?;
+        // No other Git changes the index until this is dropped.
+        let _lock = self.lock_index()?;
         // What needs room on the disk comes first.
-        let staging = self.git_dir().join(scratch_name("bonsai-resume"));
-        let _scratch = Scratch(staging.clone());
+        let staging = Scratch(self.git_dir().join(scratch_name("bonsai-resume")));
         for (name, bytes) in &saved.state {
-            let path = staging.join(name);
-            let io = |source| Error::Io {
-                path: path.clone(),
-                source,
-            };
-            if let Some(folder) = path.parent() {
-                std::fs::create_dir_all(folder).map_err(io)?;
-            }
-            std::fs::write(&path, bytes).map_err(io)?;
+            let path = staging.0.join("state").join(name);
+            make_parent(&path)?;
+            std::fs::write(&path, bytes).map_err(at(&path))?;
         }
-        self.run_git_unchecked(["update-index", "-q", "--refresh"])?;
-        self.run_git(["read-tree", "-m", "-u", now.as_str(), saved.tree.as_str()])?;
-        let resumed = self.resume_rest(saved, expect, now, target, &staging);
-        if resumed.is_err() {
-            self.take_back_resume(saved, expect, now, target);
+        let index = staging.0.join("index");
+        make_parent(&index)?;
+        std::fs::copy(self.git_dir().join("index"), &index).map_err(at(&index))?;
+
+        let mut done = Done::default();
+        let resumed = self.resume_in(saved, expect, (now, target), &plan, &staging.0, &mut done);
+        if let Err(error) = resumed {
+            return Err(match self.take_back(saved, expect, now, &plan, &done) {
+                Ok(()) => error,
+                // Whatever couldn't go back stays where it was set aside.
+                Err(also) => {
+                    let kept = staging.keep();
+                    Error::Refused(format!(
+                        "{error}\n\nPutting the files back failed too: {also}\n\nThey are in {}.",
+                        kept.display()
+                    ))
+                }
+            });
         }
-        resumed
+        Ok(())
     }
 
-    /// Everything after the files are on disk.
-    fn resume_rest(
+    fn resume_in(
         &self,
         saved: &SavedOperation,
         expect: &HeadRef,
-        now: &Oid,
-        target: &Oid,
+        (now, target): (&Oid, &Oid),
+        plan: &Plan,
         staging: &Path,
+        done: &mut Done,
     ) -> Result<()> {
-        // Checking out converts line endings and runs filters: what was on
-        // disk may have been different.
-        let paths: Vec<PathBuf> = saved.files.iter().map(|file| file.path.clone()).collect();
-        let written = self.back_up_files(&paths)?;
-        for file in saved.files.iter().filter(|file| file.blob.is_some()) {
-            let same = written.iter().any(|now| {
-                now.path == file.path
-                    && now.blob == file.blob
-                    && now.executable == file.executable
-                    && now.link == file.link
-            });
-            if !same {
-                self.restore_file(file)?;
+        for path in &plan.old {
+            let (from, to) = (self.root().join(path), staging.join("files").join(path));
+            if from.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+                move_file(&from, &to)?;
+                done.set_aside.push((from.clone(), to));
+                self.remove_empty_parents(&from);
             }
         }
-        self.git().run(
-            &self
-                .git()
-                .command(["update-index", "-z", "--index-info"])
-                .cwd(self.root())
-                .stdin(saved.entries.clone()),
+        // What is there now isn't Git's: an ignored or untracked file.
+        for path in &plan.new {
+            let full = self.root().join(path);
+            match full.symlink_metadata() {
+                Ok(metadata) if metadata.is_dir() => {
+                    // Git removes an empty folder, as this does.
+                    if std::fs::remove_dir(&full).is_err() {
+                        return Err(Error::Refused(format!(
+                            "{0} is a folder now, so the file can't be put back. Move the folder {0} away, then undo again.",
+                            path.display()
+                        )));
+                    }
+                }
+                Ok(_) => {
+                    return Err(Error::Refused(format!(
+                        "{0} was made since the abort, and undoing would replace it. Move {0} away, then undo again.",
+                        path.display()
+                    )));
+                }
+                Err(_) => self.refuse_inside_other(path, "undo again")?,
+            }
+        }
+
+        done.writing = true;
+        let index = staging.join("index");
+        let git = |args: &[&str], stdin: Vec<u8>| self.with_index(&index, args, stdin).map(|_| ());
+        git(
+            &["read-tree", "-m", "-u", now.as_str(), saved.tree.as_str()],
+            Vec::new(),
         )?;
+        self.restore_files(&saved.files)?;
+        git(
+            &["update-index", "--replace", "-z", "--index-info"],
+            saved.entries.clone(),
+        )?;
+        if !saved.announced.is_empty() {
+            git(
+                &[
+                    "--literal-pathspecs",
+                    "add",
+                    "--force",
+                    "--intent-to-add",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ],
+                saved.announced.clone(),
+            )?;
+        }
+        // Git reads the files again, or they would look changed. It fails
+        // over conflicts, which are meant to be there.
+        let _ = git(&["update-index", "-q", "--refresh"], Vec::new());
+
+        done.state = true;
         let reason = "bonsai: undo abort";
         let (now, target) = (now.as_str(), target.as_str());
         if matches!(saved.head, HeadRef::Detached(_)) {
@@ -461,87 +641,206 @@ impl Repository {
         }
         // Whole folders at once, so that Git never sees half of one.
         for name in STATE_FOLDERS.iter().chain(&STATE_FILES) {
-            let (from, to) = (staging.join(name), self.git_dir().join(name));
+            let from = staging.join("state").join(name);
             if from.exists() {
-                std::fs::rename(&from, &to).map_err(|source| Error::Io { path: to, source })?;
+                let to = self.git_dir().join(name);
+                std::fs::rename(&from, &to).map_err(at(&to))?;
             }
         }
-        // Git reads the files again, or they would look changed.
-        self.run_git_unchecked(["update-index", "-q", "--refresh"])?;
+        let real = self.git_dir().join("index");
+        std::fs::rename(&index, &real).map_err(at(&real))
+    }
+
+    /// Writes files back, reading some at a time: starting Git for each
+    /// would take long after a large merge.
+    fn restore_files(&self, files: &[FileBackup]) -> Result<()> {
+        let files: Vec<(&FileBackup, &Oid)> = files
+            .iter()
+            .filter_map(|file| Some((file, file.blob.as_ref()?)))
+            .collect();
+        for files in files.chunks(50) {
+            let names: String = files.iter().map(|(_, blob)| format!("{blob}\n")).collect();
+            let output = self.git().run(
+                &self
+                    .git()
+                    .command(["cat-file", "--batch"])
+                    .cwd(self.root())
+                    .stdin(names),
+            )?;
+            // `<object> blob <size>`, then that many bytes and a line end.
+            let mut rest = output.stdout.as_slice();
+            for (file, _) in files {
+                let found = rest.iter().position(|byte| *byte == b'\n').and_then(|end| {
+                    let header = String::from_utf8_lossy(&rest[..end]);
+                    let size: usize = header.split(' ').nth(2)?.parse().ok()?;
+                    let bytes = rest.get(end + 1..end + 1 + size)?;
+                    Some((bytes, end + size + 2))
+                });
+                let Some((bytes, read)) = found else {
+                    return Err(Error::Refused(
+                        "Bonsai can't undo this because its copy of a file is gone.".into(),
+                    ));
+                };
+                self.write_restored(file, bytes)?;
+                rest = rest.get(read..).unwrap_or_default();
+            }
+        }
         Ok(())
     }
 
-    /// Goes back to how the abort left things, as far as that works: Git
-    /// keeps a file that isn't as it was written.
-    fn take_back_resume(&self, saved: &SavedOperation, expect: &HeadRef, now: &Oid, target: &Oid) {
-        for (name, _) in &saved.state {
-            let first = name
-                .components()
-                .next()
-                .map(|part| self.git_dir().join(part));
-            if let Some(path) = first {
-                let _ = std::fs::remove_dir_all(&path);
-                let _ = std::fs::remove_file(&path);
+    /// Goes back to how the abort left things. The index was never touched.
+    fn take_back(
+        &self,
+        saved: &SavedOperation,
+        expect: &HeadRef,
+        now: &Oid,
+        plan: &Plan,
+        done: &Done,
+    ) -> Result<()> {
+        if done.state {
+            for name in STATE_FILES.iter().rev().chain(&STATE_FOLDERS) {
+                let path = self.git_dir().join(name);
+                if saved.state.iter().any(|(saved, _)| saved.starts_with(name)) {
+                    drop(Scratch(path));
+                }
             }
-        }
-        for (name, _) in &saved.refs {
-            let _ = self.run_git(["update-ref", "--no-deref", "-d", name.as_str()]);
-        }
-        let reason = "bonsai: undo abort failed";
-        let _ = match (&saved.head, expect) {
-            (HeadRef::Detached(_), HeadRef::Branch(name, _)) => {
+            for (name, _) in &saved.refs {
+                let _ = self.run_git(["update-ref", "--no-deref", "-d", name.as_str()]);
+            }
+            let reason = "bonsai: undo abort failed";
+            if let (HeadRef::Detached(_), HeadRef::Branch(name, _)) = (&saved.head, expect) {
                 let name = format!("refs/heads/{name}");
-                self.run_git(["symbolic-ref", "-m", reason, "HEAD", name.as_str()])
+                // Still on the branch when this is what failed.
+                if self.run_git(["symbolic-ref", "-q", "HEAD"]).is_err() {
+                    self.run_git(["symbolic-ref", "-m", reason, "HEAD", name.as_str()])?;
+                }
+            } else if self.ref_state()?.head != *expect {
+                self.run_git(["update-ref", "-m", reason, "HEAD", now.as_str()])?;
             }
-            _ => self.run_git([
-                "update-ref",
-                "-m",
-                reason,
-                "HEAD",
-                now.as_str(),
-                target.as_str(),
-            ]),
-        };
-        let _ = self
-            .run_git(["read-tree", saved.tree.as_str()])
-            .and_then(|_| self.run_git_unchecked(["update-index", "-q", "--refresh"]))
-            .and_then(|_| {
-                self.run_git(["read-tree", "-m", "-u", saved.tree.as_str(), now.as_str()])
-            });
+        }
+        if done.writing {
+            // All of these were checked not to be there before.
+            for path in &plan.new {
+                let full = self.root().join(path);
+                if self.blocked_by(path).is_none()
+                    && full.symlink_metadata().is_ok_and(|m| !m.is_dir())
+                {
+                    std::fs::remove_file(&full).map_err(at(&full))?;
+                    self.remove_empty_parents(&full);
+                }
+            }
+        }
+        for (from, aside) in done.set_aside.iter().rev() {
+            move_file(aside, from)?;
+        }
+        Ok(())
     }
+
+    /// Removes the folders above `file` that are empty now, as Git does.
+    fn remove_empty_parents(&self, file: &Path) {
+        for folder in file.ancestors().skip(1) {
+            if folder == self.root() || std::fs::remove_dir(folder).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Takes Git's lock on the index.
+    fn lock_index(&self) -> Result<Scratch> {
+        let path = self.git_dir().join("index.lock");
+        match std::fs::File::create_new(&path) {
+            Ok(_) => Ok(Scratch(path)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(Error::Refused(
+                "Another Git command is at work in this repository. Undo again once it's done."
+                    .into(),
+            )),
+            Err(source) => Err(Error::Io { path, source }),
+        }
+    }
+}
+
+/// What bringing an operation back does to the work tree.
+#[derive(Default)]
+struct Plan {
+    /// Files of the commit checked out now that are replaced or go.
+    old: BTreeSet<PathBuf>,
+    /// Files that are written.
+    new: BTreeSet<PathBuf>,
+}
+
+/// How far bringing an operation back got.
+#[derive(Default)]
+struct Done {
+    /// Where files were and where they are now.
+    set_aside: Vec<(PathBuf, PathBuf)>,
+    /// New files may have been written.
+    writing: bool,
+    /// HEAD and the state in the Git folder may have been.
+    state: bool,
 }
 
 /// A temporary file or folder, deleted when dropped.
 struct Scratch(PathBuf);
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_dir_all(&self.0);
+impl Scratch {
+    fn keep(self) -> PathBuf {
+        std::mem::ManuallyDrop::new(self).0.clone()
     }
 }
 
-/// The step that brings `saved` back, after the abort left `after`.
-#[must_use]
-pub fn undo_abort(saved: SavedOperation, after: &RefState) -> Option<UndoStep> {
-    if after.busy {
-        return None;
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if std::fs::remove_file(&self.0).is_err() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
-    // A cherry-pick's abort goes back on the same branch; a rebase's goes
-    // from a detached commit to the branch.
-    let same = match &saved.head {
-        HeadRef::Branch(name, _) => after.head.branch() == Some(name),
-        HeadRef::Detached(_) => true,
-    };
-    same.then(|| UndoStep::ResumeOperation {
-        saved: Box::new(saved),
-        expect: after.head.clone(),
-    })
+}
+
+fn at(path: &Path) -> impl FnOnce(std::io::Error) -> Error + use<> {
+    let path = path.to_path_buf();
+    move |source| Error::Io { path, source }
+}
+
+fn make_parent(path: &Path) -> Result<()> {
+    path.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .map_err(at(path))
+}
+
+/// Moves a file or link, to another disk too: a Git folder needn't be on
+/// the one its work tree is on.
+fn move_file(from: &Path, to: &Path) -> Result<()> {
+    make_parent(to)?;
+    match std::fs::rename(from, to) {
+        Err(error) if error.kind() == ErrorKind::CrossesDevices => {}
+        moved => return moved.map_err(at(from)),
+    }
+    #[cfg(unix)]
+    if from.is_symlink() {
+        let target = std::fs::read_link(from).map_err(at(from))?;
+        std::os::unix::fs::symlink(target, to).map_err(at(to))?;
+        return std::fs::remove_file(from).map_err(at(from));
+    }
+    std::fs::copy(from, to).map_err(at(from))?;
+    std::fs::remove_file(from).map_err(at(from))
 }
 
 fn split(list: &[u8]) -> impl Iterator<Item = &[u8]> {
     list.split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
+}
+
+fn listed<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Vec<u8> {
+    paths
+        .flat_map(|path| [path.as_os_str().as_encoded_bytes(), b"\0"].concat())
+        .collect()
+}
+
+/// Adds the line that takes `path` out of the index.
+fn remove_entry(info: &mut Vec<u8>, path: &Path, width: usize) {
+    info.extend_from_slice(format!("0 {}\t", "0".repeat(width)).as_bytes());
+    info.extend_from_slice(path.as_os_str().as_encoded_bytes());
+    info.push(0);
 }
 
 /// Each `<mode> <object> <stage>\t<path>` of `list`, which ends in a NUL,
@@ -551,4 +850,17 @@ fn entries_of(list: &[u8]) -> impl Iterator<Item = (PathBuf, &[u8])> {
         let tab = entry.iter().position(|byte| *byte == b'\t')?;
         Some((path_from_bytes(&entry[tab + 1..entry.len() - 1]), entry))
     })
+}
+
+/// Whether an entry of the index is no side of a conflict.
+fn is_settled(entry: &[u8]) -> bool {
+    entry_fields(entry).is_some_and(|(_, _, stage)| stage == "0")
+}
+
+/// An entry's mode, object and stage; `None` for a line that removes one.
+fn entry_fields(entry: &[u8]) -> Option<(String, String, String)> {
+    let tab = entry.iter().position(|byte| *byte == b'\t')?;
+    let text = String::from_utf8_lossy(&entry[..tab]).into_owned();
+    let mut fields = text.split(' ').map(str::to_owned);
+    Some((fields.next()?, fields.next()?, fields.next()?))
 }

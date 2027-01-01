@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use bonsai_git::{Git, HeadRef, InProgress, OperationAction, Repository, Undo, undo_abort};
+use bonsai_git::{Git, HeadRef, InProgress, OperationAction, Repository, Undo};
 
 fn run(root: &Path, args: &[&str]) -> bonsai_git::Result<String> {
     let git = Git::locate(None).unwrap();
@@ -120,7 +120,7 @@ fn abort(repository: &Repository) -> Undo {
     let after = repository.ref_state().unwrap();
     Undo {
         name: "Abort".into(),
-        steps: vec![undo_abort(saved, &after).unwrap()],
+        steps: vec![repository.undo_abort(saved, &after).unwrap()],
     }
 }
 
@@ -363,7 +363,12 @@ fn later_work_is_never_written_over() {
     // Staged, then back as it was on disk.
     git(&root, &["add", "a.txt"]);
     write(&root, "a.txt", "main\n");
-    refused(&root, &repository, &undo, "a.txt was changed since");
+    refused(&root, &repository, &undo, "a.txt was staged since");
+    git(&root, &["reset", "-q", "--hard"]);
+    // It would become part of the merge.
+    write(&root, "o.txt", "for another commit\n");
+    git(&root, &["add", "o.txt"]);
+    refused(&root, &repository, &undo, "o.txt was staged since");
     git(&root, &["reset", "-q", "--hard"]);
 
     write(&root, "deep/new.txt", "made since\n");
@@ -511,8 +516,565 @@ fn nothing_to_undo_when_another_branch_is_out() {
     stop(&root, &["merge", "topic"]);
     let saved = repository.save_operation().unwrap().unwrap();
     let mut after = repository.ref_state().unwrap();
-    assert_eq!(undo_abort(saved.clone(), &after), None, "still in progress");
+    assert_eq!(
+        repository.undo_abort(saved.clone(), &after),
+        None,
+        "still in progress"
+    );
     after.busy = false;
     after.head = HeadRef::Branch("topic".into(), None);
-    assert_eq!(undo_abort(saved, &after), None);
+    assert_eq!(repository.undo_abort(saved, &after), None);
+}
+
+fn exec(root: &Path, name: &str, script: &str) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = root.join(".git").join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+/// `dir/f` becomes `dir`, a link to `to`, on topic.
+fn folder_to_link(to: &str) -> (tempfile::TempDir, PathBuf, Repository) {
+    let (dir, root, repository) = repo();
+    commit(&root, &[("dir/f", "f\n")], "dir on main");
+    git(&root, &["switch", "-qc", "linked"]);
+    std::fs::remove_dir_all(root.join("dir")).unwrap();
+    std::os::unix::fs::symlink(to, root.join("dir")).unwrap();
+    commit(&root, &[("a.txt", "linked\n")], "link");
+    git(&root, &["switch", "-q", "main"]);
+    commit(&root, &[("a.txt", "main again\n")], "main again");
+    (dir, root, repository)
+}
+
+#[test]
+fn folder_replaced_by_link_merge() {
+    let (_d, root, repository) = folder_to_link("elsewhere");
+    stop(&root, &["merge", "linked"]);
+    abort_and_back(&root, &repository);
+}
+
+#[test]
+fn folder_replaced_by_file_merge() {
+    let (_d, root, repository) = repo();
+    commit(&root, &[("dir/f", "f\n")], "dir on main");
+    git(&root, &["switch", "-qc", "filed"]);
+    std::fs::remove_dir_all(root.join("dir")).unwrap();
+    commit(&root, &[("a.txt", "x\n"), ("dir", "file\n")], "file");
+    git(&root, &["switch", "-q", "main"]);
+    commit(&root, &[("a.txt", "main again\n")], "main again");
+    stop(&root, &["merge", "filed"]);
+    abort_and_back(&root, &repository);
+}
+
+#[test]
+fn file_replaced_by_folder_merge() {
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-qc", "foldered"]);
+    std::fs::remove_file(root.join("c.txt")).unwrap();
+    commit(&root, &[("a.txt", "x\n"), ("c.txt/in", "in\n")], "folder");
+    git(&root, &["switch", "-q", "main"]);
+    commit(&root, &[("a.txt", "main again\n")], "main again");
+    stop(&root, &["merge", "foldered"]);
+    abort_and_back(&root, &repository);
+}
+
+#[test]
+fn file_replaced_by_folder_rebase() {
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-qc", "foldered"]);
+    std::fs::remove_file(root.join("c.txt")).unwrap();
+    commit(&root, &[("c.txt/in", "in\n")], "folder");
+    commit(&root, &[("a.txt", "x\n")], "a");
+    git(&root, &["switch", "-q", "main"]);
+    commit(&root, &[("a.txt", "main again\n")], "main again");
+    git(&root, &["switch", "-q", "foldered"]);
+    // Only the folder's commit is done and a's stops.
+    stop(&root, &["rebase", "main"]);
+    abort_and_back(&root, &repository);
+}
+
+#[test]
+fn directory_file_conflict() {
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-qc", "foldered"]);
+    commit(&root, &[("n/in", "in\n")], "folder");
+    git(&root, &["switch", "-q", "main"]);
+    commit(&root, &[("n", "a file\n")], "file");
+    stop(&root, &["merge", "foldered"]);
+    abort_and_back(&root, &repository);
+}
+
+#[test]
+fn rename_conflict() {
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-qc", "r1"]);
+    git(&root, &["mv", "c.txt", "r1.txt"]);
+    git(&root, &["commit", "-qm", "r1"]);
+    git(&root, &["switch", "-q", "main"]);
+    git(&root, &["mv", "c.txt", "r2.txt"]);
+    git(&root, &["commit", "-qm", "r2"]);
+    stop(&root, &["merge", "r1"]);
+    abort_and_back(&root, &repository);
+}
+
+/// A filter that fails while files are written, as Git LFS does over a file
+/// it no longer has, leaves nothing half done.
+#[test]
+fn smudge_fails_halfway() {
+    let (_d, root, repository) = repo();
+    let smudge = exec(
+        &root,
+        "smudge",
+        "[ -e \"$(dirname \"$0\")/broken\" ] && exit 1; cat",
+    );
+    git(&root, &["config", "filter.f.clean", "cat"]);
+    git(&root, &["config", "filter.f.smudge", &smudge]);
+    git(&root, &["config", "filter.f.required", "true"]);
+    write(&root, ".git/info/attributes", "deep/* filter=f\n");
+    stop(&root, &["merge", "topic"]);
+    write(&root, "a.txt", "by hand\n");
+    let before = look(&root, &repository);
+    let undo = abort(&repository);
+    write(&root, ".git/broken", "");
+    refused(&root, &repository, &undo, "");
+    std::fs::remove_file(root.join(".git/broken")).unwrap();
+    repository.apply_undo(&undo).unwrap();
+    assert_eq!(look(&root, &repository), before);
+}
+
+#[test]
+fn intent_to_add_rebase() {
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-q", "topic"]);
+    stop(&root, &["rebase", "main"]);
+    write(&root, "ita.txt", "content\n");
+    git(&root, &["add", "-N", "ita.txt"]);
+    abort_and_back(&root, &repository);
+}
+
+#[test]
+fn untracked_folder_over_a_file_rebase() {
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-q", "topic"]);
+    stop(&root, &["rebase", "main"]);
+    std::fs::remove_file(root.join("o.txt")).unwrap();
+    write(&root, "o.txt/precious", "mine\n");
+    abort_and_back(&root, &repository);
+}
+
+#[test]
+fn link_over_a_folder_by_hand_rebase() {
+    let (_d, root, repository) = repo();
+    commit(&root, &[("dir/f", "f\n")], "dir on main");
+    git(&root, &["switch", "-q", "topic"]);
+    stop(&root, &["rebase", "main"]);
+    std::fs::remove_dir_all(root.join("dir")).unwrap();
+    write(&root, "other/f", "the other\n");
+    std::os::unix::fs::symlink("other", root.join("dir")).unwrap();
+    abort_and_back(&root, &repository);
+}
+
+fn with_sub(ignore: &str, recurse: bool) -> (tempfile::TempDir, PathBuf, Repository) {
+    let (dir, root, repository) = repo();
+    let inner = dir.path().canonicalize().unwrap().join("inner");
+    Repository::init(&Git::locate(None).unwrap(), &inner, Some("main")).unwrap();
+    for key in ["user.name", "user.email"] {
+        git(&inner, &["config", key, "ada"]);
+    }
+    commit(&inner, &[("x", "1\n")], "one");
+    commit(&inner, &[("x", "2\n")], "two");
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            inner.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    git(&root.join("sub"), &["checkout", "-q", "HEAD~1"]);
+    if !ignore.is_empty() {
+        git(
+            &root,
+            &[
+                "config",
+                "-f",
+                ".gitmodules",
+                "submodule.sub.ignore",
+                ignore,
+            ],
+        );
+    }
+    git(&root, &["add", "-f", ".gitmodules", "sub"]);
+    git(&root, &["commit", "-qm", "add sub"]);
+    git(&root, &["switch", "-qc", "bump"]);
+    git(&root.join("sub"), &["checkout", "-q", "main"]);
+    write(&root, "a.txt", "bump\n");
+    git(&root, &["add", "-f", "a.txt"]);
+    let two = git(&root.join("sub"), &["rev-parse", "HEAD"]);
+    git(
+        &root,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{},sub", two.trim()),
+        ],
+    );
+    git(&root, &["commit", "-qm", "bump sub"]);
+    git(&root, &["switch", "-q", "main"]);
+    git(&root.join("sub"), &["checkout", "-q", "HEAD~1"]);
+    commit(&root, &[("a.txt", "main two\n")], "main two");
+    if recurse {
+        git(&root, &["config", "submodule.recurse", "true"]);
+    }
+    (dir, root, repository)
+}
+
+#[test]
+fn ignored_submodule_bump() {
+    let (_d, root, repository) = with_sub("all", false);
+    stop(&root, &["merge", "bump"]);
+    write(&root, "a.txt", "both\n");
+    git(&root, &["add", "a.txt"]);
+    let want = git(&root, &["rev-parse", "bump:sub"]);
+    assert_eq!(git(&root, &["rev-parse", ":sub"]), want);
+    let undo = abort(&repository);
+    repository.apply_undo(&undo).unwrap();
+    go_on(&repository);
+    assert_eq!(git(&root, &["rev-parse", "HEAD:sub"]), want);
+}
+
+#[test]
+fn plain_submodule_bump() {
+    let (_d, root, repository) = with_sub("", false);
+    stop(&root, &["merge", "bump"]);
+    abort_and_back(&root, &repository);
+}
+
+#[test]
+fn recursed_submodule_bump() {
+    let (_d, root, repository) = with_sub("", true);
+    stop(&root, &["merge", "bump"]);
+    abort_and_back(&root, &repository);
+}
+
+#[test]
+fn submodule_added_by_the_other_side() {
+    let (_d, root, repository) = with_sub("", false);
+    git(&root, &["switch", "-qc", "old", "main~2"]);
+    commit(&root, &[("a.txt", "old\n")], "old");
+    std::fs::remove_dir_all(root.join("sub")).ok();
+    stop(&root, &["merge", "main"]);
+    abort_and_back(&root, &repository);
+}
+
+#[test]
+fn submodule_removed_by_the_other_side() {
+    let (_d, root, repository) = with_sub("", false);
+    git(&root, &["switch", "-qc", "gone"]);
+    git(&root, &["rm", "-q", "--cached", "sub"]);
+    std::fs::rename(root.join("sub"), root.parent().unwrap().join("kept")).unwrap();
+    commit(&root, &[("a.txt", "gone\n")], "gone");
+    git(&root, &["switch", "-q", "main"]);
+    std::fs::remove_dir_all(root.join("sub")).unwrap();
+    std::fs::rename(root.parent().unwrap().join("kept"), root.join("sub")).unwrap();
+    commit(&root, &[("a.txt", "main three\n")], "three");
+    stop(&root, &["merge", "gone"]);
+    abort_and_back(&root, &repository);
+}
+
+/// Finishing the rebase would move `lower` under the other worktree.
+#[test]
+fn updated_ref_checked_out_elsewhere() {
+    let (dir, root, repository) = repo();
+    git(&root, &["branch", "lower", "topic~1"]);
+    git(&root, &["switch", "-q", "topic"]);
+    git(&root, &["config", "rebase.updateRefs", "true"]);
+    stop(&root, &["rebase", "main"]);
+    abort_and_back(&root, &repository);
+    if !root.join(".git/rebase-merge/update-refs").exists() {
+        return; // Git before 2.38.
+    }
+    let undo = abort(&repository);
+    let linked = dir.path().canonicalize().unwrap().join("linked");
+    git(
+        &root,
+        &["worktree", "add", "-q", linked.to_str().unwrap(), "lower"],
+    );
+    refused(&root, &repository, &undo, "would move lower");
+}
+
+/// Edits since the abort in a file flagged so that Git does not look.
+#[test]
+fn hidden_edits_since() {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        for crlf in [false, true] {
+            let (_d, root, repository) = repo();
+            commit(&root, &[(".gitattributes", "* text=auto\n")], "attributes");
+            stop(&root, &["merge", "topic"]);
+            write(&root, "a.txt", if crlf { "main\r\n" } else { "by hand\n" });
+            let undo = abort(&repository);
+            git(&root, &["update-index", flag, "a.txt"]);
+            write(&root, "a.txt", "mine since\n");
+            refused(&root, &repository, &undo, "a.txt was changed since");
+            assert_eq!(read(&root, "a.txt"), "mine since\n", "{flag} {crlf}");
+        }
+    }
+}
+
+#[test]
+fn rebase_root() {
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-q", "topic"]);
+    stop(&root, &["rebase", "--root", "--onto", "main"]);
+    abort_and_back(&root, &repository);
+}
+
+/// Every stop of an interactive rebase ends the same with and without an
+/// abort and its undo in the middle.
+#[test]
+fn interactive_stops_end_the_same() {
+    for kind in [
+        "squash",
+        "fixup",
+        "fixup -C",
+        "edit",
+        "reword",
+        "break",
+        "squash-clean",
+    ] {
+        let mut ends = Vec::new();
+        for undone in [false, true] {
+            let (_d, root, repository) = repo();
+            git(&root, &["switch", "-q", "topic"]);
+            commit(&root, &[("e.txt", "three\n")], "topic three");
+            let editor = exec(
+                &root,
+                "todo",
+                &match kind {
+                    "break" => "perl -i -pe '$_ .= \"break\\n\" if $. == 1' \"$1\"".to_owned(),
+                    // Out of order, so that it stops over a conflict.
+                    "squash" | "fixup" | "fixup -C" => format!(
+                        "perl -0777 -i -pe 's/^pick (.*)\\n(.*)\\n/$2\\n{kind} $1\\n/' \"$1\""
+                    ),
+                    "squash-clean" => {
+                        "perl -i -pe 's/^pick/edit/ if $. == 2; s/^pick/squash/ if $. == 3' \"$1\""
+                            .to_owned()
+                    }
+                    kind => format!("perl -i -pe 's/^pick/{kind}/ if $. == 2' \"$1\""),
+                },
+            );
+            let base = git(&root, &["merge-base", "main", "topic"]);
+            let message = exec(&root, "msg", "exit 1");
+            let program = Git::locate(None)
+                .unwrap()
+                .with_env("GIT_EDITOR", message.as_str())
+                .with_env("GIT_SEQUENCE_EDITOR", editor.as_str());
+            let started = program.run(&program.command(["rebase", "-i", base.trim()]).cwd(&root));
+            assert_eq!(
+                repository.in_progress(),
+                Some(InProgress::Rebase),
+                "{kind} {started:?}"
+            );
+            for _ in 0..6 {
+                if repository.in_progress().is_none() {
+                    break;
+                }
+                if undone {
+                    abort_and_back(&root, &repository);
+                }
+                if !git(&root, &["ls-files", "-u"]).is_empty() {
+                    write(&root, "a.txt", "resolved\n");
+                    git(&root, &["add", "-A"]);
+                }
+                let _ = run(&root, &["-c", "core.editor=true", "rebase", "--continue"]);
+            }
+            assert_eq!(repository.in_progress(), None, "{kind}");
+            ends.push(git(&root, &["log", "--format=%T %B%an", "topic"]));
+        }
+        assert_eq!(ends[0], ends[1], "{kind}");
+    }
+}
+
+#[test]
+fn octopus_and_no_commit() {
+    let (_d, root, repository) = repo();
+    for n in ["x", "y"] {
+        git(&root, &["switch", "-qc", n, "main"]);
+        commit(&root, &[(&format!("{n}.txt"), n)], n);
+    }
+    git(&root, &["switch", "-q", "main"]);
+    git(&root, &["merge", "--no-commit", "--no-ff", "x", "y"]);
+    abort_and_back(&root, &repository);
+    go_on(&repository);
+    assert_eq!(
+        git(&root, &["log", "-1", "--format=%P"])
+            .split_whitespace()
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn hand_commits_while_stopped() {
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-q", "topic"]);
+    stop(&root, &["rebase", "main"]);
+    write(&root, "a.txt", "m\n");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "by hand"]);
+    commit(&root, &[("extra.txt", "e\n")], "extra by hand");
+    write(&root, "extra.txt", "unstaged\n");
+    abort_and_back(&root, &repository);
+}
+
+#[test]
+fn odd_names() {
+    for name in ["new\nline.txt", "Icon\r", "\"c.txt\"", "-n", ":x", "a b\tc"] {
+        let (_d, root, repository) = repo();
+        stop(&root, &["merge", "topic"]);
+        write(&root, name, "odd\n");
+        git(&root, &["add", "-A"]);
+        abort_and_back(&root, &repository);
+    }
+}
+
+#[test]
+fn auto_merge_comes_back() {
+    let (_d, root, repository) = repo();
+    stop(&root, &["merge", "topic"]);
+    let before = repository.auto_merge();
+    let undo = abort(&repository);
+    repository.apply_undo(&undo).unwrap();
+    assert_eq!(repository.auto_merge(), before);
+}
+
+#[test]
+fn index_shapes() {
+    for (key, value) in [
+        ("core.splitIndex", "true"),
+        ("index.version", "4"),
+        ("core.untrackedCache", "true"),
+        ("diff.noprefix", "true"),
+        ("diff.relative", "true"),
+        ("core.safecrlf", "true"),
+        ("diff.ignoreSubmodules", "all"),
+        ("core.fileMode", "false"),
+        ("core.symlinks", "false"),
+        ("core.ignoreCase", "true"),
+    ] {
+        let (_d, root, repository) = repo();
+        git(&root, &["config", key, value]);
+        git(&root, &["update-index", "--force-write-index"]);
+        stop(&root, &["merge", "topic"]);
+        write(&root, "a.txt", "by hand\n");
+        abort_and_back(&root, &repository);
+    }
+}
+
+/// A repository over SHA-256, and a submodule's own work tree.
+#[test]
+fn sha256() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    git(
+        &root,
+        &["init", "-q", "-b", "main", "--object-format=sha256"],
+    );
+    git(&root, &["config", "user.name", "a"]);
+    git(&root, &["config", "user.email", "a"]);
+    commit(&root, &[("a", "1\n"), ("r", "r\n")], "one");
+    git(&root, &["switch", "-qc", "t"]);
+    commit(&root, &[("a", "t\n"), ("n", "n\n")], "t");
+    git(&root, &["switch", "-q", "main"]);
+    commit(&root, &[("a", "m\n")], "m");
+    let repository = Repository::open(&Git::locate(None).unwrap(), &root).unwrap();
+    stop(&root, &["merge", "t"]);
+    abort_and_back(&root, &repository);
+    write(&root, "a", "both\n");
+    repository.mark_resolved(&["a".into()]).unwrap();
+    abort_and_back(&root, &repository);
+}
+
+/// Staged, and again with other words on disk, for a rebase's hard reset.
+#[test]
+fn staged_version_differs_from_disk_rebase() {
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-q", "topic"]);
+    stop(&root, &["rebase", "main"]);
+    write(&root, "o.txt", "staged\n");
+    write(&root, "fresh.txt", "staged\n");
+    git(&root, &["add", "o.txt", "fresh.txt"]);
+    write(&root, "o.txt", "on disk\n");
+    write(&root, "fresh.txt", "on disk\n");
+    abort_and_back(&root, &repository);
+}
+
+/// What can't come back isn't offered: the abort leaves the pick's steps
+/// there, and Git doesn't show edits to a file with these flags.
+#[test]
+fn a_sequence_left_over_and_hidden_files_arent_offered() {
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-q", "topic"]);
+    stop(&root, &["rebase", "main"]);
+    write(&root, "a.txt", "m\n");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "by hand"]);
+    stop(&root, &["cherry-pick", "main..topic"]);
+    let saved = repository.save_operation().unwrap().unwrap();
+    repository
+        .resolve_operation(OperationAction::Abort)
+        .unwrap();
+    let after = repository.ref_state().unwrap();
+    assert_eq!(repository.undo_abort(saved, &after), None);
+
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let (_d, root, repository) = repo();
+        stop(&root, &["merge", "topic"]);
+        git(&root, &["update-index", flag, "c.txt"]);
+        assert_eq!(repository.save_operation().unwrap(), None, "{flag}");
+    }
+}
+
+/// Git refuses an abort that would lose an edit, and Abort says so.
+#[test]
+fn an_abort_git_refuses_is_an_error() {
+    let (_d, root, repository) = repo();
+    stop(&root, &["merge", "topic"]);
+    write(&root, "c.txt", "edited after Git merged it\n");
+    let before = look(&root, &repository);
+    let refused = repository.resolve_operation(OperationAction::Abort);
+    assert!(refused.unwrap_err().to_string().contains("c.txt"));
+    assert_eq!(look(&root, &repository), before);
+}
+
+/// Another Git at work is waited for, not written past.
+#[test]
+fn a_locked_index_is_left_alone() {
+    let (_d, root, repository) = repo();
+    stop(&root, &["merge", "topic"]);
+    let undo = abort(&repository);
+    write(&root, ".git/index.lock", "");
+    refused(&root, &repository, &undo, "Another Git command");
+    assert!(root.join(".git/index.lock").exists());
+    std::fs::remove_file(root.join(".git/index.lock")).unwrap();
+    repository.apply_undo(&undo).unwrap();
+}
+
+/// On a Mac's disk, the old name is there when the new one is looked for.
+#[test]
+fn a_rename_of_case_alone() {
+    let (_d, root, repository) = repo();
+    commit(&root, &[("Readme.md", "read\n")], "readme");
+    git(&root, &["switch", "-qc", "cased"]);
+    git(&root, &["mv", "Readme.md", "README.md"]);
+    commit(&root, &[("a.txt", "cased\n")], "cased");
+    git(&root, &["switch", "-q", "main"]);
+    commit(&root, &[("a.txt", "main again\n")], "main again");
+    stop(&root, &["merge", "cased"]);
+    abort_and_back(&root, &repository);
 }

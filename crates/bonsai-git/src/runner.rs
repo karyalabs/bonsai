@@ -488,7 +488,8 @@ impl Git {
         let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
         let child = match &self.direct {
             Some(direct) => match self.process(direct, command).spawn() {
-                Err(error) if missing(&error) => self.process(&self.program, command).spawn(),
+                // Gone, or half replaced by an update.
+                Err(_) => self.process(&self.program, command).spawn(),
                 child => child,
             },
             None => self.process(&self.program, command).spawn(),

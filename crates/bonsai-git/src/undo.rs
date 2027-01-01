@@ -8,7 +8,7 @@
 //! still where the operation left it, so an undo never overwrites later work.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     thread,
 };
@@ -545,10 +545,24 @@ impl Repository {
             }
         }
         let conflicts = self.conflicts_of(&files)?;
-        let mut blobs = Vec::new();
-        if !existing.is_empty() {
+        // Git reads a list of names line by line, and one in quotes as
+        // escaped: those go one at a time.
+        let (odd, plain): (Vec<&PathBuf>, Vec<&PathBuf>) = existing.iter().partition(|path| {
+            let name = path.as_os_str().as_encoded_bytes();
+            name.starts_with(b"\"") || name.contains(&b'\n') || name.contains(&b'\r')
+        });
+        let mut blobs: HashMap<&PathBuf, Oid> = HashMap::new();
+        for path in odd {
+            let mut args: Vec<std::ffi::OsString> = ["hash-object", "-w", "--no-filters", "--"]
+                .map(Into::into)
+                .into();
+            args.push(path.into());
+            let blob = self.git().run(&self.git().command(args).cwd(&root))?;
+            blobs.insert(path, Oid::new(blob.stdout_lossy().trim()));
+        }
+        if !plain.is_empty() {
             let mut stdin = Vec::new();
-            for path in &existing {
+            for path in &plain {
                 stdin.extend_from_slice(path.to_string_lossy().as_bytes());
                 stdin.push(b'\n');
             }
@@ -559,14 +573,19 @@ impl Repository {
                     .cwd(&root)
                     .stdin(stdin),
             )?;
-            blobs = output
-                .stdout_lossy()
-                .lines()
-                .map(|line| Oid::new(line.trim()))
-                .collect();
+            let named = output.stdout_lossy();
+            let named = named.lines().map(|line| Oid::new(line.trim()));
+            blobs.extend(plain.into_iter().zip(named));
+        }
+        if !existing.is_empty() {
+            let blobs: Vec<Oid> = existing.iter().map(|path| blobs[path].clone()).collect();
             self.name_backups(&existing, &blobs);
         }
-        let mut blobs = blobs.into_iter();
+        let blobs: HashMap<PathBuf, Oid> = blobs
+            .into_iter()
+            .map(|(path, oid)| (path.clone(), oid))
+            .collect();
+        let conflicts: HashMap<PathBuf, FileConflict> = conflicts.into_iter().collect();
         Ok(files
             .into_iter()
             .map(|path| {
@@ -576,14 +595,11 @@ impl Repository {
                     .ok()
                     .filter(std::fs::Metadata::is_file);
                 let link = links.iter().find(|(link, _)| *link == path);
-                let blob = metadata.as_ref().and_then(|_| blobs.next());
+                let blob = metadata.as_ref().and_then(|_| blobs.get(&path).cloned());
                 FileBackup {
                     executable: metadata.as_ref().is_some_and(is_executable),
                     link: link.is_some(),
-                    conflict: conflicts
-                        .iter()
-                        .find(|(conflict, _)| *conflict == path)
-                        .map(|(_, conflict)| conflict.clone()),
+                    conflict: conflicts.get(&path).cloned(),
                     blob: blob.or_else(|| link.map(|(_, oid)| oid.clone())),
                     path,
                 }
@@ -605,6 +621,7 @@ impl Repository {
             return Ok(Vec::new());
         }
         let (head, operation) = self.conflict_place()?;
+        let files: HashSet<&PathBuf> = files.iter().collect();
         let mut conflicts: Vec<(PathBuf, FileConflict)> = Vec::new();
         for entry in listed.stdout.split_inclusive(|byte| *byte == 0) {
             let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
@@ -1127,42 +1144,48 @@ impl Repository {
         }))
     }
 
-    pub(crate) fn restore_file(&self, file: &FileBackup) -> Result<()> {
+    fn restore_file(&self, file: &FileBackup) -> Result<()> {
+        if let Some(blob) = &file.blob {
+            let bytes = self.run_git(["cat-file", "blob", blob.as_str()])?.stdout;
+            return self.write_restored(file, &bytes);
+        }
+        let full = self.root().join(&file.path);
+        if self.blocked_by(&file.path).is_some() {
+            return Ok(());
+        }
+        match std::fs::remove_file(&full) {
+            Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
+                Err(Error::Io { path: full, source })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Writes `bytes` to `file`'s path, as the kind of file it was.
+    pub(crate) fn write_restored(&self, file: &FileBackup, bytes: &[u8]) -> Result<()> {
         let full = self.root().join(&file.path);
         let io = |source| Error::Io {
             path: full.clone(),
             source,
         };
-        match &file.blob {
-            Some(blob) => {
-                let bytes = self.run_git(["cat-file", "blob", blob.as_str()])?.stdout;
-                if let Some(parent) = full.parent() {
-                    std::fs::create_dir_all(parent).map_err(io)?;
-                }
-                #[cfg(unix)]
-                if file.link {
-                    if full.symlink_metadata().is_ok() {
-                        std::fs::remove_file(&full).map_err(io)?;
-                    }
-                    let target: std::ffi::OsString =
-                        std::os::unix::ffi::OsStringExt::from_vec(bytes);
-                    return std::os::unix::fs::symlink(target, &full).map_err(io);
-                }
-                // The file takes a link's place, rather than its target's.
-                if full.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-                    std::fs::remove_file(&full).map_err(io)?;
-                }
-                std::fs::write(&full, bytes).map_err(io)?;
-                set_mode_bit(&full, file.executable).map_err(io)?;
-            }
-            None if self.blocked_by(&file.path).is_some() => {}
-            None => match std::fs::remove_file(&full) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(io(error));
-                }
-                _ => {}
-            },
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).map_err(io)?;
         }
+        #[cfg(unix)]
+        if file.link {
+            if full.symlink_metadata().is_ok() {
+                std::fs::remove_file(&full).map_err(io)?;
+            }
+            let target: std::ffi::OsString =
+                std::os::unix::ffi::OsStringExt::from_vec(bytes.to_vec());
+            return std::os::unix::fs::symlink(target, &full).map_err(io);
+        }
+        // The file takes a link's place, rather than its target's.
+        if full.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            std::fs::remove_file(&full).map_err(io)?;
+        }
+        std::fs::write(&full, bytes).map_err(io)?;
+        set_mode_bit(&full, file.executable).map_err(io)?;
         Ok(())
     }
 }

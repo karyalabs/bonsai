@@ -14,8 +14,7 @@ use std::path::PathBuf;
 
 use bonsai_git::{
     CancelToken, CloneProgress, CommandRecord, FileBackup, FileConflict, Head, Progress, RefState,
-    Repository, ResetMode, SavedOperation, Snapshot, Undo, UndoProgress, UndoStep, plan_undo,
-    undo_abort,
+    Repository, ResetMode, Snapshot, Undo, UndoProgress, UndoStep, plan_undo,
 };
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 
@@ -65,8 +64,8 @@ pub struct UndoHints {
 
 /// The refs before and after an operation, and the files it changed, as
 /// saved before it and as it left them, and whether it settled conflicts.
-/// Last, the operation it aborted.
-type Recorded = ((RefState, RefState), SavedFiles, Option<SavedOperation>);
+/// Last, what brings the operation it aborted back.
+type Recorded = ((RefState, RefState), SavedFiles, Option<UndoStep>);
 type SavedFiles = Option<(Vec<FileBackup>, Vec<FileBackup>, bool)>;
 
 /// How an operation relates to the undo history.
@@ -646,7 +645,10 @@ impl RepositoryModel {
                 let snapshot = repository.snapshot();
                 (after.join().unwrap_or_default(), snapshot)
             });
-            let states = before.zip(after).map(|states| (states, files, saved));
+            let states = before.zip(after).map(|states| {
+                let resume = saved.and_then(|saved| repository.undo_abort(saved, &states.1));
+                (states, files, resume)
+            });
             (result, snapshot, states)
         });
         let name = operation.name;
@@ -699,13 +701,13 @@ impl RepositoryModel {
         match history {
             UndoRole::ReadOnly => UndoNote::None,
             UndoRole::Record => {
-                let Some(((before, after), files, saved)) = states else {
+                let Some(((before, after), files, resume)) = states else {
                     return UndoNote::None;
                 };
                 // Refs first: a reset back refuses over changed files, which
                 // are written back once it's done.
                 let mut steps = plan_undo(&before, &after, worktree_changed, reset);
-                steps.extend(saved.and_then(|saved| undo_abort(saved, &after)));
+                steps.extend(resume);
                 if let Some((files, expect, settled)) =
                     files.filter(|(files, ..)| !files.is_empty())
                 {
