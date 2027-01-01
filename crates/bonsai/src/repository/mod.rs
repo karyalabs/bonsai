@@ -118,6 +118,8 @@ pub struct RepositoryModel {
     running: Option<SharedString>,
     refresh_generation: u64,
     refresh_task: Option<Task<()>>,
+    /// Something changed while a refresh was reading: read once more.
+    refresh_again: bool,
     operation_task: Option<Task<()>>,
     network: Option<NetworkRun>,
     progress_task: Option<Task<()>>,
@@ -149,6 +151,7 @@ impl RepositoryModel {
             running: None,
             refresh_generation: 0,
             refresh_task: None,
+            refresh_again: false,
             operation_task: None,
             network: None,
             progress_task: None,
@@ -281,12 +284,18 @@ impl RepositoryModel {
                 .any(|operation| operation.name.as_ref() == name)
     }
 
-    /// Reads a fresh snapshot in the background. A result that a newer
-    /// refresh or an operation has overtaken is dropped.
+    /// Reads a fresh snapshot in the background. One is read at a time:
+    /// asked again meanwhile, it shows what it read and then reads once
+    /// more, so files that keep changing (a build) can't hold every
+    /// snapshot back. An operation that starts drops the result.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         // An operation refreshes when it finishes; reading mid-operation would
         // show a half-done state.
         if self.running.is_some() {
+            return;
+        }
+        if self.refresh_task.is_some() {
+            self.refresh_again = true;
             return;
         }
         self.refresh_generation += 1;
@@ -297,7 +306,11 @@ impl RepositoryModel {
             let result = read.await;
             let _ = this.update(cx, |this, cx| {
                 if this.refresh_generation == generation && this.running.is_none() {
+                    this.refresh_task = None;
                     this.apply_snapshot(result, cx);
+                    if std::mem::take(&mut this.refresh_again) {
+                        this.refresh(cx);
+                    }
                 }
             });
         }));
@@ -520,6 +533,7 @@ impl RepositoryModel {
         // Any refresh in flight is now stale.
         self.refresh_generation += 1;
         self.refresh_task = None;
+        self.refresh_again = false;
         self.running = Some(operation.name.clone());
         self.network = operation.network;
         if self.network.is_some() {
