@@ -618,10 +618,20 @@ impl RepositoryModel {
                     Err(error) => return (Err(error), repository.snapshot(), None),
                 }
             };
-            // Without it, aborting still works and can't be undone.
-            let saved = aborts
-                .then(|| repository.save_operation().ok().flatten())
-                .flatten();
+            // `None` for what can't come back whole. After an error, the
+            // abort would lose files for good.
+            let saved = match aborts.then(|| repository.save_operation()).transpose() {
+                Ok(saved) => saved.flatten(),
+                Err(error) => {
+                    let error = match error {
+                        bonsai_git::Error::Refused(_) => error,
+                        error => bonsai_git::Error::Refused(format!(
+                            "Nothing was aborted, because Bonsai couldn't save the files that aborting replaces. Aborting in a terminal would lose them.\n\n{error}"
+                        )),
+                    };
+                    return (Err(error), repository.snapshot(), None);
+                }
+            };
             let result = run(&repository);
             // Files it left as they were need no restoring: an undo would
             // stop over what was changed in them since.

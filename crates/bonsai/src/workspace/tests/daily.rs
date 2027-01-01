@@ -355,6 +355,34 @@ fn undoes_an_abort(cx: &mut TestAppContext) {
     }
 }
 
+/// An abort that would lose what Bonsai can't save doesn't start.
+#[gpui_kit::test]
+fn stops_an_abort_that_would_lose_a_repository(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), true);
+    let (workspace, cx) = open(cx, &root);
+    let program = bonsai_git::Git::locate(None).unwrap();
+    assert!(
+        program
+            .run(&program.command(["rebase", "topic"]).cwd(&root))
+            .is_err()
+    );
+    std::fs::remove_file(root.join("a.txt")).unwrap();
+    git(&root, &["init", "-q", "a.txt"]);
+    cx.dispatch_action(commands::Refresh);
+    settle(cx);
+
+    cx.dispatch_action(commands::AbortOperation);
+    settle(cx);
+    assert!(root.join("a.txt/.git/HEAD").exists());
+    let model = workspace.read_with(cx, |w, _| w.active_model().unwrap().clone());
+    model.read_with(cx, |model, _| {
+        let snapshot = model.snapshot().unwrap();
+        assert_eq!(snapshot.operation, Some(InProgress::Rebase));
+        assert_eq!(model.undo_name(), None);
+    });
+}
+
 #[gpui_kit::test]
 fn opens_the_tag_and_remote_dialogs(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

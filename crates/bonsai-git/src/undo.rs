@@ -16,6 +16,7 @@ use std::{
 use crate::{
     Error, Oid, Repository, ResetMode, Result,
     file_mode::{is_executable, set_mode_bit},
+    path::path_from_bytes,
 };
 
 /// How an undo resets HEAD.
@@ -497,7 +498,7 @@ impl Repository {
         let mut info = Vec::new();
         for (path, blob) in paths.iter().zip(blobs) {
             info.extend_from_slice(format!("100644 {blob}\t").as_bytes());
-            info.extend_from_slice(path.to_string_lossy().as_bytes());
+            info.extend_from_slice(path.as_os_str().as_encoded_bytes());
             info.push(0);
         }
         let git = self.git().without_log();
@@ -572,7 +573,7 @@ impl Repository {
         if !plain.is_empty() {
             let mut stdin = Vec::new();
             for path in &plain {
-                stdin.extend_from_slice(path.to_string_lossy().as_bytes());
+                stdin.extend_from_slice(path.as_os_str().as_encoded_bytes());
                 stdin.push(b'\n');
             }
             let output = self.git().run(
@@ -636,8 +637,7 @@ impl Repository {
             let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
                 continue;
             };
-            let name = String::from_utf8_lossy(&entry[tab + 1..entry.len() - 1]);
-            let path = PathBuf::from(name.as_ref());
+            let path = path_from_bytes(&entry[tab + 1..entry.len() - 1]);
             if !files.contains(&path) {
                 continue;
             }
@@ -1040,7 +1040,7 @@ impl Repository {
                 .stdout
                 .split(|byte| *byte == 0)
                 .filter(|path| !path.is_empty())
-                .map(|path| PathBuf::from(String::from_utf8_lossy(path).into_owned()))
+                .map(path_from_bytes)
                 .collect())
         };
         // Against the index and then the commit, for a file that is back to

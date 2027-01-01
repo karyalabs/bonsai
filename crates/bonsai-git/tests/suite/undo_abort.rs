@@ -1218,3 +1218,189 @@ fn edits_git_doesnt_see() {
         assert_eq!(read(&root, "c.txt"), mine);
     }
 }
+
+/// On `picks`, one commit stops tracking `d.txt`, ignores it and changes
+/// `c.txt`, and the next conflicts with `main`, which is checked out.
+fn picks() -> (tempfile::TempDir, PathBuf, Repository) {
+    let (dir, root, repository) = repo();
+    git(&root, &["switch", "-qc", "picks"]);
+    git(&root, &["rm", "-q", "--cached", "d.txt"]);
+    commit(
+        &root,
+        &[(".gitignore", "d.txt\n"), ("c.txt", "picked\n")],
+        "untrack d",
+    );
+    commit(&root, &[("a.txt", "picks\n")], "stops");
+    git(&root, &["switch", "-qf", "main"]);
+    commit(&root, &[("a.txt", "main again\n")], "main again");
+    (dir, root, repository)
+}
+
+/// Line endings hide the edit from `git diff`, and adding the file makes Git
+/// take it for unchanged. The abort goes back past a commit that changed it.
+#[test]
+fn hidden_edits_git_has_read() {
+    for add in [false, true] {
+        let (_d, root, repository) = repo();
+        write(&root, ".git/info/attributes", "* text=auto\n");
+        git(&root, &["switch", "-q", "topic"]);
+        stop(&root, &["rebase", "main"]);
+        write(&root, "d.txt", "main\r\n");
+        if add {
+            git(&root, &["add", "-A"]);
+            abort_and_back(&root, &repository);
+        } else {
+            // Git calls it changed until it reads it again, as the undo does.
+            let before = files(&root);
+            repository.apply_undo(&abort(&repository)).unwrap();
+            assert_eq!(files(&root), before);
+        }
+    }
+    let (_d, root, repository) = picks();
+    write(&root, ".git/info/attributes", "* text=auto\n");
+    stop(&root, &["cherry-pick", "main..picks"]);
+    write(&root, "c.txt", "picked\r\n");
+    git(&root, &["add", "-A"]);
+    abort_and_back(&root, &repository);
+}
+
+/// The abort puts the tracked file back over the person's own.
+#[test]
+fn a_file_an_earlier_pick_stopped_tracking() {
+    let (_d, root, repository) = picks();
+    stop(&root, &["cherry-pick", "main..picks"]);
+    write(&root, "d.txt", "my own settings\n");
+    abort_and_back(&root, &repository);
+
+    // Reverting the commit that began to track it.
+    let (_d, root, repository) = repo();
+    write(&root, ".git/info/exclude", "s.txt\n");
+    commit(&root, &[("a.txt", "one\n")], "one");
+    write(&root, "s.txt", "shared\n");
+    git(&root, &["add", "-f", "s.txt"]);
+    git(&root, &["commit", "-qm", "track s"]);
+    commit(&root, &[("a.txt", "two\n")], "two");
+    stop(&root, &["revert", "--no-edit", "HEAD~1", "HEAD~2"]);
+    assert!(!root.join("s.txt").exists());
+    write(&root, "s.txt", "my own settings\n");
+    abort_and_back(&root, &repository);
+}
+
+/// An edit since the abort that `git diff` doesn't show stops the undo. A
+/// file written again as it was doesn't.
+#[test]
+fn a_hidden_edit_since_the_abort() {
+    let (_d, root, repository) = repo();
+    write(&root, ".git/info/attributes", "* text=auto\n");
+    stop(&root, &["merge", "topic"]);
+    let before = look(&root, &repository);
+    let undo = abort(&repository);
+    write(&root, "c.txt", "base\r\n");
+    refused(&root, &repository, &undo, "c.txt was changed since");
+    git(&root, &["add", "-A"]);
+    refused(&root, &repository, &undo, "c.txt was changed since");
+    std::fs::remove_file(root.join("c.txt")).unwrap();
+    write(&root, "c.txt", "base\n");
+    repository.apply_undo(&undo).unwrap();
+    assert_eq!(look(&root, &repository), before);
+}
+
+/// Git checks these out with other line endings than it keeps.
+#[test]
+fn files_git_checked_out_again_since_the_abort() {
+    let (_d, root, repository) = repo();
+    write(&root, ".git/info/attributes", "* text eol=crlf\n");
+    git(&root, &["switch", "-q", "topic"]);
+    git(&root, &["switch", "-q", "main"]);
+    stop(&root, &["merge", "topic"]);
+    let before = look(&root, &repository);
+    let undo = abort(&repository);
+    git(&root, &["switch", "-q", "topic"]);
+    git(&root, &["switch", "-q", "main"]);
+    repository.apply_undo(&undo).unwrap();
+    assert_eq!(look(&root, &repository), before);
+}
+
+/// Whether Git has `text` stored.
+fn stored(root: &Path, name: &str) -> bool {
+    let blob = git(root, &["hash-object", "--no-filters", name]);
+    run(root, &["cat-file", "-e", blob.trim()]).is_ok()
+}
+
+/// A Mac's disk takes no such name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_that_isnt_text_loses_nothing() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (_d, root, repository) = repo();
+    stop(&root, &["merge", "topic"]);
+    write(&root, "a.txt", "an hour of resolving\n");
+    let odd = std::ffi::OsStr::from_bytes(b"A caf\xe9.txt");
+    std::fs::write(root.join(odd), "odd\n").unwrap();
+    git(&root, &["add", "-A", "--", "A*"]);
+    assert_eq!(repository.save_operation().unwrap(), None);
+    assert!(stored(&root, "a.txt"));
+}
+
+/// It can't come back, but the edits it throws away are kept.
+#[test]
+fn a_rebase_that_applies_patches() {
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-q", "topic"]);
+    stop(&root, &["rebase", "--apply", "main"]);
+    write(&root, "a.txt", "an hour of resolving\n");
+    write(&root, "o.txt", "an hour of editing\n");
+    assert_eq!(repository.save_operation().unwrap(), None);
+    assert!(stored(&root, "a.txt") && stored(&root, "o.txt"));
+}
+
+/// Git would delete the folder, commits and all.
+#[test]
+fn a_repository_where_the_abort_puts_a_file() {
+    for inner in ["d.txt", "d.txt/lib"] {
+        let (_d, root, repository) = repo();
+        git(&root, &["switch", "-q", "topic"]);
+        stop(&root, &["rebase", "main"]);
+        std::fs::remove_file(root.join("d.txt")).unwrap();
+        let sub = root.join(inner);
+        std::fs::create_dir_all(&sub).unwrap();
+        git(&sub, &["init", "-q"]);
+        let error = repository.save_operation().unwrap_err().to_string();
+        assert!(error.contains("d.txt is a folder"), "{error}");
+        std::fs::rename(root.join("d.txt"), root.join("mine")).unwrap();
+        abort(&repository);
+    }
+}
+
+/// With `submodule.recurse`, the abort resets submodules as well.
+#[test]
+fn a_rebase_that_resets_submodules() {
+    let (_d, root, repository) = with_sub("none", false);
+    git(&root, &["switch", "-qc", "late"]);
+    commit(&root, &[("a.txt", "late\n")], "late");
+    git(&root, &["switch", "-q", "main"]);
+    commit(&root, &[("a.txt", "main late\n")], "main late");
+    git(&root, &["switch", "-q", "late"]);
+    git(&root, &["config", "submodule.recurse", "true"]);
+    stop(&root, &["rebase", "main"]);
+    write(&root, "sub/x", "my edit\n");
+    let error = repository.save_operation().unwrap_err().to_string();
+    assert!(error.contains("The submodule sub has changes"), "{error}");
+    git(&root.join("sub"), &["checkout", "-q", "."]);
+    abort_and_back(&root, &repository);
+}
+
+/// `git add -N` of a file the last commit has, conflicted or taken out.
+#[test]
+fn announced_over_a_committed_file() {
+    for (name, take_out) in [("a.txt", false), ("o.txt", true)] {
+        let (_d, root, repository) = repo();
+        git(&root, &["switch", "-q", "topic"]);
+        stop(&root, &["rebase", "main"]);
+        if take_out {
+            git(&root, &["rm", "-q", "--cached", name]);
+        }
+        git(&root, &["add", "-N", name]);
+        abort_and_back(&root, &repository);
+    }
+}
