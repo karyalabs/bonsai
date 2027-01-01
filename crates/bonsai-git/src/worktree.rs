@@ -353,7 +353,8 @@ impl Repository {
         Ok(())
     }
 
-    /// Unstages everything.
+    /// Unstages everything but conflicts, which Git would otherwise take
+    /// for resolved, markers and all.
     pub fn unstage_all(&self) -> Result<()> {
         let root = self.work_tree()?;
         let args: &[&str] = if self.head_is_unborn()? {
@@ -361,6 +362,35 @@ impl Repository {
         } else {
             &["restore", "--staged", "--", "."]
         };
+        let names = |filter: &str| -> Result<Vec<PathBuf>> {
+            let output = self.git().run(
+                &self
+                    .git()
+                    .command([
+                        "diff",
+                        "--cached",
+                        "--name-only",
+                        "-z",
+                        "--no-renames",
+                        filter,
+                    ])
+                    .cwd(root),
+            )?;
+            Ok(output
+                .stdout_lossy()
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .collect())
+        };
+        if !names("--diff-filter=U")?.is_empty() {
+            let staged = names("--diff-filter=u")?;
+            return if staged.is_empty() {
+                Ok(())
+            } else {
+                self.unstage(&staged)
+            };
+        }
         self.git().run(&self.git().command(args).cwd(root))?;
         Ok(())
     }

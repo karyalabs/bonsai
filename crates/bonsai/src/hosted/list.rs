@@ -394,6 +394,15 @@ impl HostedView {
         }
     }
 
+    /// Puts the keyboard in the filter box, its text selected.
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.ensure_search(window, cx);
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+    }
+
     fn ensure_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
         let hint = search_hint(self.kind, self.provider_kind());
         if let Some(search) = &self.search {

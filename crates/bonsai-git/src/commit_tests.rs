@@ -807,7 +807,7 @@ pub fn plain_text(text: &str) -> String {
 /// One run at a time per repository, across windows and processes: an
 /// exclusive lock on a file, which the system lets go of when the process
 /// ends however it ends. The file itself stays.
-struct RunLock(#[allow(dead_code)] std::fs::File);
+struct RunLock(std::fs::File);
 
 impl RunLock {
     fn claim(path: &Path) -> Result<Self> {
@@ -834,6 +834,14 @@ impl RunLock {
             )),
             Err(std::fs::TryLockError::Error(source)) => Err(io(source)),
         }
+    }
+}
+
+impl Drop for RunLock {
+    /// Closing the file isn't enough: a command another thread is starting
+    /// holds a copy of it for a moment, and the lock with it.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -868,5 +876,18 @@ mod tests {
             "error: no\nbuild done\n"
         );
         assert_eq!(plain_text("\u{1b}]0;title\u{7}hi"), "hi");
+    }
+
+    #[test]
+    fn a_finished_run_lets_go_of_its_lock_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let lock = super::RunLock::claim(&path).unwrap();
+        assert!(super::RunLock::claim(&path).is_err());
+        // What a command started at that moment has, until it runs.
+        let copy = lock.0.try_clone().unwrap();
+        drop(lock);
+        assert!(super::RunLock::claim(&path).is_ok());
+        drop(copy);
     }
 }

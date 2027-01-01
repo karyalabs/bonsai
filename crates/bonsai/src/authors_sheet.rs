@@ -167,15 +167,8 @@ impl AuthorsSheet {
         self.model.read(cx).repository().clone()
     }
 
-    fn repository_name(&self, cx: &gpui_kit::App) -> String {
-        self.repository(cx)
-            .root()
-            .file_name()
-            .map_or_default(|n| n.to_string_lossy().into_owned())
-    }
-
     fn confirmed(&self, cx: &gpui_kit::App) -> bool {
-        self.confirm.read(cx).value().trim() == self.repository_name(cx)
+        self.confirm.read(cx).value().trim() == self.model.read(cx).folder_name()
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -485,20 +478,13 @@ impl AuthorsSheet {
         cx.notify();
     }
 
-    fn remote_names(&self, cx: &gpui_kit::App) -> Vec<String> {
-        self.model
-            .read(cx)
-            .snapshot()
-            .map_or_default(|s| s.remotes.iter().map(|r| r.name.clone()).collect())
-    }
-
     /// Force pushes one remote's rewritten branches, each with a lease on
     /// its commit before the rewrite.
     pub fn push_remote(&mut self, remote: String, cx: &mut Context<Self>) {
         let Phase::Done(report) = &self.phase else {
             return;
         };
-        let remotes = self.remote_names(cx);
+        let remotes = self.model.read(cx).remote_names();
         let Some(branches) = rewritten_by_remote(&report.refs, &remotes).remove(&remote) else {
             return;
         };
@@ -793,7 +779,7 @@ impl AuthorsSheet {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
         let ready = scan.blockers.is_empty() && scan.found();
-        let name = self.repository_name(cx);
+        let name = self.model.read(cx).folder_name();
         let can_rewrite = ready && self.confirmed(cx);
         let to = self.replacement(cx);
         let label = |text: &str| {
@@ -943,7 +929,7 @@ impl AuthorsSheet {
     fn render_done(&self, report: &AuthorReport, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let remotes = self.remote_names(cx);
+        let remotes = self.model.read(cx).remote_names();
         let by_remote = rewritten_by_remote(&report.refs, &remotes);
         let backup = report.backup.clone();
         let to = self.replacement(cx);

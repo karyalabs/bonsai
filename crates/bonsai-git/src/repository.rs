@@ -1,8 +1,12 @@
 //! Finding, opening and creating repositories.
 
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
-use crate::{Error, Git, Result};
+use crate::{Error, Git, Output, Result, snapshot::Tracked};
 
 /// A local Git repository Bonsai has opened (CONTEXT.md: Repository).
 #[derive(Clone, Debug)]
@@ -10,6 +14,8 @@ pub struct Repository {
     git: Git,
     git_dir: PathBuf,
     work_dir: Option<PathBuf>,
+    /// How far branches are from their upstreams, kept between snapshots.
+    tracking: Arc<Mutex<Tracked>>,
 }
 
 impl Repository {
@@ -53,6 +59,7 @@ impl Repository {
             git: git.clone(),
             git_dir,
             work_dir,
+            tracking: Arc::default(),
         })
     }
 
@@ -96,6 +103,29 @@ impl Repository {
     #[must_use]
     pub fn git(&self) -> &Git {
         &self.git
+    }
+
+    /// Runs Git in this repository, failing when it exits with an error.
+    pub(crate) fn run_git<I, S>(&self, args: I) -> Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        self.git.run(&self.git.command(args).cwd(self.root()))
+    }
+
+    /// [`Self::run_git`], whatever it exits with.
+    pub(crate) fn run_git_unchecked<I, S>(&self, args: I) -> Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        self.git
+            .run_unchecked(&self.git.command(args).cwd(self.root()))
+    }
+
+    pub(crate) fn tracked(&self) -> &Mutex<Tracked> {
+        &self.tracking
     }
 
     /// The absolute path of the git directory, such as `<work tree>/.git`.

@@ -288,7 +288,7 @@ impl Repository {
             if std::fs::read_to_string(&path)
                 .is_ok_and(|text| text.contains(&format!("git lfs {hook}")))
             {
-                self.lfs_git(["lfs", "install", "--local", "--skip-repo"])?;
+                self.run_git(["lfs", "install", "--local", "--skip-repo"])?;
                 return Ok(());
             }
             return Err(Error::Refused(format!(
@@ -378,7 +378,7 @@ impl Repository {
         let object_map = format!("--object-map={}", map_file.display());
         // --yes: untracked files are safe, and changes to tracked ones
         // are a blocker. --skip-fetch: no network.
-        self.lfs_git([
+        self.run_git([
             "lfs",
             "migrate",
             "import",
@@ -428,7 +428,7 @@ impl Repository {
         if self.work_dir().is_some() {
             // `migrate import` leaves pointer files in the working tree
             // (git-lfs 3.4); put the real contents back.
-            self.lfs_git(["lfs", "checkout"]).map_err(failed)?;
+            self.run_git(["lfs", "checkout"]).map_err(failed)?;
         }
 
         progress(LfsMigrateStep::Verify);

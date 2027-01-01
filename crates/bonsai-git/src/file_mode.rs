@@ -93,22 +93,22 @@ impl Repository {
 #[must_use]
 pub fn file_is_executable(path: &Path) -> Option<bool> {
     let metadata = path.symlink_metadata().ok()?;
-    metadata.is_file().then(|| mode_is_executable(&metadata))
+    metadata.is_file().then(|| is_executable(&metadata))
 }
 
 #[cfg(unix)]
-fn mode_is_executable(metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn is_executable(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
     metadata.permissions().mode() & 0o111 != 0
 }
 
 #[cfg(not(unix))]
-fn mode_is_executable(_: &std::fs::Metadata) -> bool {
+pub(crate) fn is_executable(_: &std::fs::Metadata) -> bool {
     false
 }
 
 #[cfg(unix)]
-fn set_mode_bit(path: &Path, executable: bool) -> std::io::Result<()> {
+pub(crate) fn set_mode_bit(path: &Path, executable: bool) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut permissions = std::fs::metadata(path)?.permissions();
     let mode = permissions.mode();
@@ -123,7 +123,7 @@ fn set_mode_bit(path: &Path, executable: bool) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn set_mode_bit(_: &Path, _: bool) -> std::io::Result<()> {
+pub(crate) fn set_mode_bit(_: &Path, _: bool) -> std::io::Result<()> {
     Ok(())
 }
 

@@ -268,13 +268,6 @@ impl PurgeSheet {
         self.model.read(cx).repository().clone()
     }
 
-    fn repository_name(&self, cx: &gpui_kit::App) -> String {
-        self.repository(cx)
-            .root()
-            .file_name()
-            .map_or_default(|n| n.to_string_lossy().into_owned())
-    }
-
     fn load_history(&mut self, cx: &mut Context<Self>) {
         let repository = self.repository(cx);
         let read = cx.background_spawn(async move { repository.history_paths() });
@@ -434,7 +427,7 @@ impl PurgeSheet {
     }
 
     fn confirmed(&self, cx: &gpui_kit::App) -> bool {
-        self.confirm.read(cx).value().trim() == self.repository_name(cx)
+        self.confirm.read(cx).value().trim() == self.model.read(cx).folder_name()
     }
 
     /// Runs the purge once the name is typed and nothing blocks it.
@@ -526,7 +519,7 @@ impl PurgeSheet {
         let Phase::Done(report) = &self.phase else {
             return;
         };
-        let remotes = self.remote_names(cx);
+        let remotes = self.model.read(cx).remote_names();
         let Some(branches) = rewritten_by_remote(&report.refs, &remotes).remove(&remote) else {
             return;
         };
@@ -549,13 +542,6 @@ impl PurgeSheet {
             );
         });
         cx.notify();
-    }
-
-    fn remote_names(&self, cx: &gpui_kit::App) -> Vec<String> {
-        self.model
-            .read(cx)
-            .snapshot()
-            .map_or_default(|s| s.remotes.iter().map(|r| r.name.clone()).collect())
     }
 
     /// Restores a backup bundle: the one this purge wrote, or one the user
@@ -1012,7 +998,7 @@ impl PurgeSheet {
     fn render_preview(&self, scan: &PurgeScan, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let name = self.repository_name(cx);
+        let name = self.model.read(cx).folder_name();
         let ready = scan.blockers.is_empty() && scan.found();
         let can_purge = ready && self.confirmed(cx);
         let pills = |items: Vec<String>, limit: usize| {
@@ -1131,7 +1117,7 @@ impl PurgeSheet {
     fn render_done(&self, report: &PurgeReport, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let remotes = self.remote_names(cx);
+        let remotes = self.model.read(cx).remote_names();
         let by_remote = rewritten_by_remote(&report.refs, &remotes);
         let backup = report.backup.clone();
         let mut summary = vec![format!(

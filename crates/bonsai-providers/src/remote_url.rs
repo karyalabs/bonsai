@@ -83,7 +83,7 @@ fn azure_repository(host: &str, path: &str) -> Option<(String, String)> {
 }
 
 /// Undoes percent-encoding, as in `My%20Project`.
-fn decode(segment: &str) -> Option<String> {
+pub(crate) fn decode(segment: &str) -> Option<String> {
     let bytes = segment.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

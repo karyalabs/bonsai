@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use bonsai_git::{AbsorbPlan, CommitOptions, CommitWarning, Head, Signing, TrailerKind};
+use bonsai_git::{AbsorbPlan, CommitOptions, CommitWarning, Head, Oid, Signing, TrailerKind};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -267,8 +267,16 @@ pub struct CommitComposer {
     summary: Entity<InputState>,
     body: Entity<TextareaState>,
     amend: bool,
+    /// The message filled in for Amend, and its reading.
+    amended: Option<String>,
+    /// The commit Amend was turned on for; only it is replaced.
+    amend_head: Option<Oid>,
+    amend_task: Option<Task<()>>,
     signing: Option<Signing>,
     recent: Vec<String>,
+    /// The commit `recent` was read at, and that reading.
+    recent_head: Option<Oid>,
+    recent_task: Option<Task<()>>,
     recent_menu: Entity<MenuState>,
     /// The `commit.template` text each new message starts from.
     template: Option<String>,
@@ -387,6 +395,7 @@ impl CommitComposer {
                     match error {
                         None => {
                             this.amend = false;
+                            this.amended = None;
                             this.empty = false;
                             this.empty_head = None;
                             if this.skip_hooks {
@@ -399,7 +408,10 @@ impl CommitComposer {
                                 window.dispatch_action(Box::new(crate::commands::Push), cx);
                             }
                         }
-                        Some(error) => this.error = Some(error.clone()),
+                        Some(error) => {
+                            this.follow_head(window, cx);
+                            this.error = Some(error.clone());
+                        }
                     }
                     cx.notify();
                 }
@@ -407,8 +419,17 @@ impl CommitComposer {
                 // again; the reset leaves the undone commit in ORIG_HEAD.
                 RepositoryEvent::OperationFinished {
                     name, error: None, ..
-                } if name.as_ref() == "Undo Commit" && this.is_untouched(cx) => {
-                    this.restore_undone_message(window, cx);
+                } if name.as_ref() == "Undo Commit" => {
+                    // What was undone is to be committed again, not added to
+                    // the commit before it. A message the user wrote stays.
+                    if this.amend {
+                        this.switch_amend(false, window, cx);
+                    }
+                    if this.is_untouched(cx) {
+                        this.restore_undone_message(window, cx);
+                    }
+                    this.follow_head(window, cx);
+                    cx.notify();
                 }
                 // A merge, squash merge or cherry-pick (stopped on conflicts
                 // or not, started here or in a terminal) leaves a message
@@ -427,8 +448,10 @@ impl CommitComposer {
                         }
                     }
                     this.load_prepared(window, cx);
+                    this.follow_head(window, cx);
                     cx.notify();
                 }
+                RepositoryEvent::FilesEdited => {}
             }),
         ];
         let mut this = Self {
@@ -436,8 +459,13 @@ impl CommitComposer {
             summary,
             body,
             amend: false,
+            amended: None,
+            amend_head: None,
+            amend_task: None,
             signing: None,
             recent: Vec::new(),
+            recent_head: None,
+            recent_task: None,
             recent_menu,
             template: None,
             comment: "#".to_owned(),
@@ -611,15 +639,20 @@ impl CommitComposer {
             return;
         };
         self.empty_head = Some(snapshot.head.clone());
-        self.set_amend(false, window, cx);
+        self.switch_amend(false, window, cx);
         self.empty = true;
         self.error = None;
-        // The composer is drawn from the next frame on.
+        self.focus_summary_soon(window);
+        cx.notify();
+    }
+
+    /// Puts the keyboard in the summary, which is drawn from the next
+    /// frame on.
+    pub(crate) fn focus_summary_soon(&self, window: &Window) {
         let summary = self.summary.clone();
         window.on_next_frame(move |window, cx| {
             summary.update(cx, |input, cx| input.focus(window, cx));
         });
-        cx.notify();
     }
 
     pub fn set_message(&mut self, message: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -734,8 +767,98 @@ impl CommitComposer {
         cx.notify();
     }
 
+    /// The commit checked out, as last read.
+    fn head(&self, cx: &gpui_kit::App) -> Option<Oid> {
+        match &self.model.read(cx).snapshot()?.head {
+            Head::Branch { oid, .. } => oid.clone(),
+            Head::Detached { oid } => Some(oid.clone()),
+        }
+    }
+
+    /// Reads the recent messages again once another commit is checked out,
+    /// and the one being amended unless it was edited.
+    fn follow_head(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let head = self.head(cx);
+        // Amending itself moves HEAD.
+        if self.amend && self.pending.is_none() && head != self.amend_head {
+            if self.is_untouched(cx) || self.is_amended_message(cx) {
+                self.amend_head.clone_from(&head);
+                self.fill_amended(window, cx);
+            } else {
+                // The message was written for another commit than the one
+                // that would be replaced now.
+                self.switch_amend(false, window, cx);
+                self.error = Some(
+                    "Another commit was checked out, so Amend was turned off. Your message is still here."
+                        .into(),
+                );
+                cx.notify();
+            }
+        }
+        if head == self.recent_head {
+            return;
+        }
+        self.recent_head = head;
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn(async move {
+            repository
+                .recent_messages(RECENT_MESSAGES)
+                .unwrap_or_default()
+        });
+        self.recent_task = Some(cx.spawn(async move |this, cx| {
+            let recent = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.recent != recent {
+                    this.recent = recent;
+                    this.conventional = uses_conventional_commits(&this.recent);
+                    this.rebuild_recent_menu(cx);
+                    this.rebuild_types_menu(cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Fills the box with the message of the commit being amended, read
+    /// now: another branch may have been checked out since the last look.
+    /// Leaves a message the user wrote.
+    fn fill_amended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_untouched(cx) && !self.is_amended_message(cx) {
+            return;
+        }
+        let repository = self.model.read(cx).repository().clone();
+        let task = cx.background_spawn(async move {
+            let head = repository.head_commit()?;
+            let message = repository.commit_message(head.as_str())?;
+            Ok::<_, bonsai_git::Error>((head, message))
+        });
+        self.amend_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let Ok((head, message)) = task.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.amend && (this.is_untouched(cx) || this.is_amended_message(cx)) {
+                    this.set_message(&message, window, cx);
+                    // As the box holds it, to tell whether it was edited.
+                    this.amended = Some(this.message(cx));
+                    this.amend_head = Some(head);
+                }
+            });
+        }));
+    }
+
+    /// Whether the box holds the amended commit's message as filled in.
+    fn is_amended_message(&self, cx: &gpui_kit::App) -> bool {
+        self.amended
+            .as_deref()
+            .is_some_and(|amended| self.message(cx) == amended)
+    }
+
     /// Reads signing settings and recent messages in the background.
     fn load_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recent_head = self.head(cx);
+        self.recent_task = None;
+        let head = self.recent_head.clone();
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn(async move {
             (
@@ -762,7 +885,10 @@ impl CommitComposer {
                     this.sign_off = sign_off;
                     this.rebuild_commit_menu(cx);
                 }
-                this.recent = recent;
+                // Another commit checked out meanwhile has its own reading.
+                if this.recent_head == head {
+                    this.recent = recent;
+                }
                 this.authors = authors;
                 this.trailers = trailers;
                 // A new template fills an untouched message box.
@@ -770,8 +896,11 @@ impl CommitComposer {
                 this.template = template;
                 this.comment = comment;
                 this.prepared = prepared;
-                if untouched && !this.amend {
+                if untouched {
                     this.reset_message(window, cx);
+                    if this.amend {
+                        this.fill_amended(window, cx);
+                    }
                 }
                 this.conventional = uses_conventional_commits(&this.recent);
                 this.rebuild_recent_menu(cx);
@@ -1351,6 +1480,7 @@ impl CommitComposer {
             allow_empty: self.empty && !self.amend,
         };
         let amend = self.amend;
+        let replaces = self.amend_head.clone().filter(|_| amend);
         let stage = self.commits_all(cx);
         let name: SharedString = if amend {
             "Amend commit"
@@ -1366,6 +1496,14 @@ impl CommitComposer {
             model.run(
                 name,
                 move |repository| {
+                    if let Some(replaces) = &replaces
+                        && repository.head_commit()? != *replaces
+                    {
+                        return Err(bonsai_git::Error::Refused(
+                            "Another commit was checked out since you turned on Amend, so nothing was amended."
+                                .into(),
+                        ));
+                    }
                     if stage {
                         repository.stage_tracked()?;
                     }
@@ -1388,28 +1526,27 @@ impl CommitComposer {
         self.commit(cx);
     }
 
-    fn branch_name(&self, cx: &gpui_kit::App) -> Option<String> {
-        match &self.model.read(cx).snapshot()?.head {
-            Head::Branch { name, .. } => Some(name.clone()),
-            Head::Detached { .. } => None,
+    /// Turns Amend on or off, unless a commit is on its way: that one is
+    /// what it was when it was started.
+    pub(crate) fn set_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.is_none() && self.checking.is_none() {
+            self.switch_amend(amend, window, cx);
         }
     }
 
-    pub(crate) fn set_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn switch_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.amend = amend;
         if amend {
             self.empty = false;
-        }
-        let last = self.recent.first().cloned();
-        if amend {
+            self.amend_head = self.head(cx);
             // Prefill the last message unless the user already wrote one.
-            if self.is_untouched(cx)
-                && let Some(last) = last
-            {
-                self.set_message(&last, window, cx);
+            self.fill_amended(window, cx);
+        } else {
+            self.amend_task = None;
+            if self.is_amended_message(cx) {
+                self.reset_message(window, cx);
             }
-        } else if last.is_some_and(|last| self.message(cx) == last) {
-            self.reset_message(window, cx);
+            self.amended = None;
         }
         cx.notify();
     }
@@ -1556,7 +1693,9 @@ impl Render for CommitComposer {
         let blocker = self.blocker(cx);
         let staged = self.staged_count(cx);
         let target = self
-            .branch_name(cx)
+            .model
+            .read(cx)
+            .branch_name()
             // A long name would push the button's menu out of the pane; the
             // title bar shows the branch anyway.
             .filter(|name| name.chars().count() <= 16)
@@ -1680,6 +1819,7 @@ impl Render for CommitComposer {
                             .child(
                                 Switch::new("composer.amend")
                                     .checked(self.amend)
+                                    .disabled(self.pending.is_some() || self.checking.is_some())
                                     .aria_label("Amend the last commit")
                                     .on_change(cx.listener(|this, checked: &bool, window, cx| {
                                         this.set_amend(*checked, window, cx);
@@ -2542,6 +2682,7 @@ mod tests {
         composer.update_in(cx, |composer, window, cx| {
             composer.set_amend(true, window, cx);
         });
+        cx.run_until_parked();
         composer.read_with(cx, |composer, cx| {
             assert_eq!(composer.message(cx), "Add a\n\nFirst file.");
         });

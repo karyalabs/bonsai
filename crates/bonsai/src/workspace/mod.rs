@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-mod branch_picker;
+pub(crate) mod branch_picker;
 mod branch_versions;
 mod check;
 mod clean_up;
 mod clone;
 mod conflict_forecast;
+mod daily;
 mod duplicates;
 mod export_rules;
 pub(crate) mod fetch_all;
@@ -65,6 +66,7 @@ pub use run_alias::{RunAliasDialog, RunAliasEvent, alias_command};
 pub use test_commits::{RowState, TestCommitsDialog, TestCommitsEvent};
 pub use title_bar::BranchSummary;
 
+use crate::words::canonical;
 use crate::{
     accounts::Accounts,
     accounts_sheet::{AccountsEvent, AccountsSheet},
@@ -94,7 +96,7 @@ use crate::{
     purge_sheet::{PurgeEvent, PurgeSheet, backup_dir},
     rebase_sheet::{RebaseEvent, RebaseSheet},
     reflog_view::{ReflogEvent, ReflogView},
-    refs::{RefDialog, RefsEvent, RefsPanel},
+    refs::{RefDialog, RefsDialogs, RefsEvent, RefsPanel},
     release_sheet::{ReleaseEvent, ReleaseSheet},
     releases_view::{ReleasesEvent, ReleasesView},
     remote_browser::{RemoteBrowser, RemoteBrowserEvent},
@@ -194,6 +196,7 @@ struct RepositoryTab {
     /// The current branch's open pull request, for the title bar.
     branch_pull: Entity<BranchPull>,
     refs: Entity<RefsPanel>,
+    refs_dialogs: Entity<RefsDialogs>,
     sync: Entity<SyncBar>,
     bisect: Entity<BisectBar>,
     activity: Entity<ActivityPanel>,
@@ -420,6 +423,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
+        // What had the keyboard is gone, as when a dialog closes: with it
+        // nowhere, GPUI drops every shortcut until the next click.
+        cx.on_focus_lost(window, |this, window, cx| {
+            let to = window
+                .focus_lost_restore_target(cx)
+                .unwrap_or_else(|| this.focus.clone());
+            window.focus(&to, cx);
+        })
+        .detach();
         window.focus(&focus, cx);
         let git = Git::locate(crate::settings::get(cx).git_path.as_deref())
             .map(crate::askpass::configure)
@@ -834,10 +846,11 @@ impl Workspace {
             });
             let refs = cx.new(|cx| RefsPanel::new(model.clone(), cx));
             refs.update(cx, |refs, cx| refs.set_pulls(branch_pull.clone(), cx));
+            let refs_dialogs = cx.new(|cx| RefsDialogs::new(refs.clone(), cx));
             let sync = cx.new(|cx| SyncBar::new(model.clone(), cx));
             let bisect = cx.new(|cx| BisectBar::new(model.clone(), cx));
             let diff_target = diff.downgrade();
-            let conflict = cx.new(|_| ConflictView::new(model.clone()));
+            let conflict = cx.new(|cx| ConflictView::new(model.clone(), cx));
             let conflict_target = conflict.downgrade();
             let stash_target = refs.downgrade();
             let model_id = model.entity_id();
@@ -1202,6 +1215,7 @@ impl Workspace {
                 diff,
                 branch_pull,
                 refs,
+                refs_dialogs,
                 sync,
                 bisect,
                 activity,
@@ -5168,8 +5182,17 @@ impl Workspace {
                     .is_some()
             })
         });
-        self.palette_suggestions = palette::suggestions(snapshot.as_ref(), hosted);
         self.palette_hidden = snapshot.as_ref().map_or_default(|s| hidden_commands(s, cx));
+        if let Some(tab) = self.tabs.get(self.active) {
+            self.palette_hidden
+                .extend(daily::hidden_operations(tab.changes.read(cx), cx));
+        }
+        let can_continue = model.is_some() && !self.palette_hidden.contains(&"repository.continue");
+        self.palette_suggestions = palette::suggestions(snapshot.as_ref(), hosted);
+        if can_continue {
+            self.palette_suggestions
+                .insert(0, palette::continue_suggestion(snapshot.as_ref()));
+        }
         self.palette_aliases = snapshot.as_ref().map_or_default(|s| {
             s.aliases
                 .iter()
@@ -6047,11 +6070,6 @@ impl Workspace {
             });
         })
         .detach();
-    }
-
-    #[must_use]
-    pub fn fetching_all(&self) -> bool {
-        self.fetch_all.is_some()
     }
 
     fn on_fetch(&mut self, _: &commands::Fetch, _: &mut Window, cx: &mut Context<Self>) {
@@ -7532,7 +7550,7 @@ impl Workspace {
                     (state, subscription)
                 });
                 let state = state.read(cx).0.clone();
-                state.update(cx, |state, cx| state.focus(window, cx));
+                state.update(cx, |state, cx| state.focus_soon(window, cx));
                 // The input border, a step lighter than the surface border,
                 // keeps the palette apart from the overlay in dark mode.
                 command_dialog_popup("workspace.palette.popup", &state, cx)
@@ -7784,10 +7802,6 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
 impl Focusable for Workspace {
     fn focus_handle(&self, _: &gpui_kit::App) -> FocusHandle {
         self.focus.clone()
@@ -7849,6 +7863,11 @@ impl Render for Workspace {
         // Whether the section's list gives way to something else: the
         // repository isn't read yet, or its host needs an account.
         let mut list_undrawn = false;
+        let refs_dialogs = self
+            .tabs
+            .get(self.active)
+            .filter(|_| !self.welcome)
+            .map(|tab| tab.refs_dialogs.clone());
         let body = match model {
             None => self.render_welcome(cx).into_any_element(),
             Some(model) => {
@@ -7949,26 +7968,6 @@ impl Render for Workspace {
             .id("workspace")
             .key_context("Workspace")
             .track_focus(&self.focus)
-            .capture_key_down(
-                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                    // ⌘F finds in an open CI job log, wherever the focus is,
-                    // before a list takes the letter to select by name.
-                    let keys = &event.keystroke;
-                    if this.section == Section::Runs
-                        && keys.key == "f"
-                        && keys.modifiers.secondary(cx)
-                        && !keys.modifiers.shift
-                        && !keys.modifiers.alt
-                        // Not from a dialog over the view, such as the
-                        // command palette.
-                        && !window.context_stack().iter().any(|c| c.contains("Dialog"))
-                        && let Some(runs) = this.runs_view()
-                        && runs.update(cx, |runs, cx| runs.find_in_log(window, cx))
-                    {
-                        cx.stop_propagation();
-                    }
-                }),
-            )
             .on_action(cx.listener(Self::on_open))
             .on_action(cx.listener(Self::on_new))
             .on_action(cx.listener(Self::on_clone))
@@ -8067,6 +8066,19 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_copy_path))
             .on_action(cx.listener(Self::on_open_recent))
             .on_action(cx.listener(Self::on_clear_recents))
+            .on_action(cx.listener(Self::on_find))
+            .on_action(cx.listener(Self::on_stage_all))
+            .on_action(cx.listener(Self::on_unstage_all))
+            .on_action(cx.listener(Self::on_discard_all))
+            .on_action(cx.listener(Self::on_amend))
+            .on_action(cx.listener(Self::on_merge_branch))
+            .on_action(cx.listener(Self::on_rebase_branch))
+            .on_action(cx.listener(Self::on_new_tag))
+            .on_action(cx.listener(Self::on_add_remote))
+            .on_action(cx.listener(Self::on_apply_latest_stash))
+            .on_action(cx.listener(Self::on_continue_operation))
+            .on_action(cx.listener(Self::on_skip_operation))
+            .on_action(cx.listener(Self::on_abort_operation))
             .size_full()
             .flex()
             .flex_col()
@@ -8077,6 +8089,7 @@ impl Render for Workspace {
             .when(self.tabs.len() > 1, |this| this.child(self.render_tabs(cx)))
             .children(bisect_bar)
             .child(div().flex_1().min_h_0().child(body))
+            .children(refs_dialogs)
             .child(self.render_palette(window, cx))
             .child(self.render_clone(window, cx))
             .child(self.render_new_repo(window, cx))

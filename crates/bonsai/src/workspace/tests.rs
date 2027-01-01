@@ -603,6 +603,19 @@ fn every_palette_command_is_handled_by_the_workspace() {
         "repository.editor",
         "repository.copy-path",
         "file.clear-recents",
+        "edit.find",
+        "repository.stage-all",
+        "repository.unstage-all",
+        "repository.discard-all",
+        "repository.amend",
+        "repository.merge",
+        "repository.rebase",
+        "repository.new-tag",
+        "repository.add-remote",
+        "repository.apply-latest-stash",
+        "repository.continue",
+        "repository.skip",
+        "repository.abort",
     ];
     // The app handles these itself (lib.rs), with or without a window.
     let app = [
@@ -1611,6 +1624,8 @@ fn finished_toasts_say_what_happened_on_one_line() {
         "Changes from a6d6620 are staged. Edit them, then commit."
     );
 }
+
+mod daily;
 
 mod hosted {
     use std::sync::Arc;

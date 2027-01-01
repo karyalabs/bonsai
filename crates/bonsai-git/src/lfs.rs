@@ -239,7 +239,7 @@ fn set_aside_dir(media: &Path) -> PathBuf {
 
 /// Held while files are set aside, so that no other window or process
 /// puts them back mid-prune. The system lets go of it if Bonsai quits.
-struct SetAsideLock(#[allow(dead_code)] std::fs::File);
+struct SetAsideLock(std::fs::File);
 
 impl SetAsideLock {
     /// `None` while someone else holds it.
@@ -263,6 +263,14 @@ impl SetAsideLock {
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(source)) => Err(io(source)),
         }
+    }
+}
+
+impl Drop for SetAsideLock {
+    /// A command another thread is starting holds a copy of the file for a
+    /// moment; closing this one alone would leave it locked.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -355,14 +363,6 @@ fn dir_size(dir: &Path) -> (usize, u64) {
 }
 
 impl Repository {
-    pub(crate) fn lfs_git<I, S>(&self, args: I) -> Result<crate::Output>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<std::ffi::OsString>,
-    {
-        self.git().run(&self.git().command(args).cwd(self.root()))
-    }
-
     /// The installed Git LFS version, such as `3.4.1`, or `None` when it
     /// isn't installed.
     #[must_use]
@@ -405,9 +405,9 @@ impl Repository {
     /// committed stay as they are in history until they change.
     pub fn lfs_track(&self, pattern: &str) -> Result<()> {
         self.require_lfs()?;
-        self.lfs_git(["lfs", "install", "--local"])?;
-        self.lfs_git(["lfs", "track", "--", pattern])?;
-        self.lfs_git(["add", "--", ".gitattributes"])?;
+        self.run_git(["lfs", "install", "--local"])?;
+        self.run_git(["lfs", "track", "--", pattern])?;
+        self.run_git(["add", "--", ".gitattributes"])?;
         Ok(())
     }
 
@@ -415,8 +415,8 @@ impl Repository {
     /// change to `.gitattributes`.
     pub fn lfs_untrack(&self, pattern: &str) -> Result<()> {
         self.require_lfs()?;
-        self.lfs_git(["lfs", "untrack", "--", pattern])?;
-        self.lfs_git(["add", "--", ".gitattributes"])?;
+        self.run_git(["lfs", "untrack", "--", pattern])?;
+        self.run_git(["add", "--", ".gitattributes"])?;
         Ok(())
     }
 
@@ -437,12 +437,12 @@ impl Repository {
     fn lfs_unconverted(&self) -> Result<Vec<IndexEntry>> {
         let pathspec = ":(attr:filter=lfs)";
         let listed = self
-            .lfs_git(["ls-files", "-s", "-z", "--", pathspec])?
+            .run_git(["ls-files", "-s", "-z", "--", pathspec])?
             .stdout;
         // `-v` tags skip-worktree entries `S` and assume-unchanged ones in
         // lowercase; rewriting those entries would drop the flags.
         let tagged = self
-            .lfs_git(["ls-files", "-v", "-z", "--", pathspec])?
+            .run_git(["ls-files", "-v", "-z", "--", pathspec])?
             .stdout;
         let flagged: std::collections::HashSet<&[u8]> = tagged
             .split(|&b| b == 0)
@@ -550,7 +550,7 @@ impl Repository {
         }
         // A clone may never have run it, and without the filter Git would
         // hand the file back unchanged.
-        self.lfs_git(["lfs", "install", "--local"])?;
+        self.run_git(["lfs", "install", "--local"])?;
         let mut info: Vec<u8> = Vec::new();
         for entry in entries {
             // The staged version goes to a file, not memory: these are the
@@ -594,7 +594,7 @@ impl Repository {
             let pointer = pointer?.stdout_lossy().trim().to_owned();
             let stored = pointer != entry.oid
                 && self
-                    .lfs_git(["cat-file", "blob", pointer.as_str()])
+                    .run_git(["cat-file", "blob", pointer.as_str()])
                     .is_ok_and(|blob| parse_lfs_pointer(&blob.stdout_lossy()).is_some());
             if !stored {
                 return Err(Error::Refused(format!(
@@ -677,7 +677,7 @@ impl Repository {
     #[must_use]
     pub fn lfs_pointer_for_file(&self, path: &Path) -> Option<LfsPointer> {
         let attribute = self
-            .lfs_git([
+            .run_git([
                 std::ffi::OsString::from("check-attr"),
                 "filter".into(),
                 "--".into(),
@@ -771,7 +771,7 @@ impl Repository {
         if self.lfs_version().is_none() {
             return Ok(None);
         }
-        let env = self.lfs_git(["lfs", "env"])?;
+        let env = self.run_git(["lfs", "env"])?;
         Ok(env
             .stdout_lossy()
             .lines()
@@ -997,7 +997,7 @@ impl Repository {
         let remote = self
             .lfs_config("lfs.pruneremotetocheck")?
             .unwrap_or_else(|| "origin".to_owned());
-        let remotes = self.lfs_git(["remote"])?.stdout_lossy();
+        let remotes = self.run_git(["remote"])?.stdout_lossy();
         if !remotes.lines().any(|name| name == remote) {
             return Ok(Some(LfsPruneBlocker::NoRemote(remote)));
         }
@@ -1050,19 +1050,19 @@ impl Repository {
     /// Downloads the LFS files the checked-out commit needs.
     pub fn lfs_pull(&self) -> Result<()> {
         self.require_lfs()?;
-        self.lfs_git(["lfs", "pull"])?;
+        self.run_git(["lfs", "pull"])?;
         Ok(())
     }
 
     /// The files locked on the LFS server, by anyone.
     pub fn lfs_locks(&self) -> Result<Vec<LfsLock>> {
         self.require_lfs()?;
-        let output = self.lfs_git(["lfs", "locks", "--json"])?;
+        let output = self.run_git(["lfs", "locks", "--json"])?;
         let locks = parse_lfs_locks(&output.stdout_lossy())?;
         if locks.is_empty() {
             // Git LFS 3.4 prints `[]` and succeeds when it can't reach the
             // server with --json; without it, it reports the error.
-            self.lfs_git(["lfs", "locks"])?;
+            self.run_git(["lfs", "locks"])?;
         }
         Ok(locks)
     }
@@ -1070,7 +1070,7 @@ impl Repository {
     /// Locks `path` on the LFS server so only you can push changes to it.
     pub fn lfs_lock(&self, path: &str) -> Result<()> {
         self.require_lfs()?;
-        self.lfs_git(["lfs", "lock", "--json", "--", path])?;
+        self.run_git(["lfs", "lock", "--json", "--", path])?;
         Ok(())
     }
 
@@ -1083,7 +1083,7 @@ impl Repository {
         if force {
             args.push("--force");
         }
-        self.lfs_git(args)?;
+        self.run_git(args)?;
         Ok(())
     }
 }

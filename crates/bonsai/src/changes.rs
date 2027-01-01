@@ -399,6 +399,9 @@ pub struct ChangesView {
     /// Lines added and removed per file, read after each snapshot.
     counts: Rc<LineCounts>,
     counts_task: Option<Task<()>>,
+    counting: bool,
+    /// A file was edited while lines were being counted.
+    count_again: bool,
     /// The filter field, built on first render.
     filter: Option<(Entity<InputState>, Subscription)>,
     /// Shows only paths containing this text (case-insensitive).
@@ -592,6 +595,8 @@ impl ChangesView {
                 this.read_stopped_to_edit(cx);
                 this.load_nested(cx);
                 this.sync(cx);
+            } else if matches!(event, RepositoryEvent::FilesEdited) {
+                this.recount(cx);
             }
         });
         let mut this = Self {
@@ -610,6 +615,8 @@ impl ChangesView {
             hosted: None,
             counts: Rc::default(),
             counts_task: None,
+            counting: false,
+            count_again: false,
             filter: None,
             filter_text: String::new(),
             stopped_to_edit: false,
@@ -676,6 +683,43 @@ impl ChangesView {
     #[must_use]
     pub fn list(&self) -> &VirtualListState {
         &self.list
+    }
+
+    /// Puts the keyboard in the filter box, its text selected. Returns
+    /// whether there is one: not without changes to filter.
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self
+            .model
+            .read(cx)
+            .snapshot()
+            .is_none_or(|s| s.changes.is_empty())
+        {
+            return false;
+        }
+        let input = self.ensure_filter(window, cx);
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        true
+    }
+
+    /// Whether a filter narrows what's listed.
+    #[must_use]
+    pub fn is_filtered(&self) -> bool {
+        !self.filter_text.trim().is_empty()
+    }
+
+    /// Lists every change again.
+    pub fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.filter_text.is_empty() {
+            return;
+        }
+        if let Some((input, _)) = &self.filter {
+            let input = input.clone();
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.set_filter("", cx);
     }
 
     fn ensure_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
@@ -839,7 +883,19 @@ impl ChangesView {
         )
     }
 
+    /// Counts again after an edit, once any count that's going is done: a
+    /// file that keeps changing mustn't hold every count back.
+    fn recount(&mut self, cx: &mut Context<Self>) {
+        if self.counting {
+            self.count_again = true;
+        } else {
+            self.load_counts(cx);
+        }
+    }
+
     fn load_counts(&mut self, cx: &mut Context<Self>) {
+        self.counting = false;
+        self.count_again = false;
         let model = self.model.read(cx);
         let Some(snapshot) = model.snapshot() else {
             return;
@@ -854,13 +910,20 @@ impl ChangesView {
             return;
         }
         let repository = model.repository().clone();
+        self.counting = true;
         let algorithm = crate::settings::get(cx).diff_algorithm;
         let task = cx.background_spawn(async move { repository.line_counts(algorithm) });
         self.counts_task = Some(cx.spawn(async move |this, cx| {
-            let Ok(counts) = task.await else { return };
+            let counts = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.counts = Rc::new(counts);
-                cx.notify();
+                this.counting = false;
+                if let Ok(counts) = counts {
+                    this.counts = Rc::new(counts);
+                    cx.notify();
+                }
+                if this.count_again {
+                    this.load_counts(cx);
+                }
             });
         }));
     }
@@ -998,6 +1061,31 @@ impl ChangesView {
         });
     }
 
+    /// Stages every unstaged and untracked change listed, as the groups'
+    /// own Stage All do: never a conflict. Returns whether there were any.
+    pub fn stage_listed(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut paths = self.group_paths(Group::Unstaged);
+        paths.extend(self.group_paths(Group::Untracked));
+        let any = !paths.is_empty();
+        if any {
+            self.stage(paths, cx);
+        }
+        any
+    }
+
+    /// Asks before discarding every unstaged and untracked change listed.
+    /// Returns whether there were any.
+    pub fn ask_discard_listed(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let targets = Targets::from_rows(
+            self.rows
+                .iter()
+                .filter(|r| matches!(r.group, Group::Unstaged | Group::Untracked)),
+        );
+        let any = targets.discardable() > 0;
+        self.ask_discard_targets(targets, window, cx);
+        any
+    }
+
     pub fn unstage_all(&mut self, cx: &mut Context<Self>) {
         self.model.update(cx, |model, cx| {
             model.run("Unstage all", bonsai_git::Repository::unstage_all, cx);
@@ -1038,8 +1126,7 @@ impl ChangesView {
                 name,
                 UndoHints {
                     backup: paths.clone(),
-                    reset: None,
-                    irreversible: false,
+                    ..UndoHints::default()
                 },
                 move |repository| repository.resolve_again(&paths),
                 cx,
@@ -1063,13 +1150,17 @@ impl ChangesView {
                 name,
                 UndoHints {
                     backup: paths,
-                    reset: None,
-                    irreversible: false,
+                    ..UndoHints::default()
                 },
                 move |repository| repository.discard_all(&unstaged, &untracked),
                 cx,
             );
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_asking_to_discard(&self) -> bool {
+        self.discard.is_open()
     }
 
     fn ask_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1418,8 +1509,8 @@ impl ChangesView {
                 name,
                 UndoHints {
                     backup: vec![path.clone(), PathBuf::from(".gitattributes")],
-                    reset: None,
-                    irreversible: false,
+                    settles: true,
+                    ..UndoHints::default()
                 },
                 move |repository| repository.set_merge_rule(&path, rule),
                 cx,
@@ -1440,8 +1531,13 @@ impl ChangesView {
         let slot = note.slot.clone();
         cx.emit(ChangesEvent::NoteAfter(note));
         self.model.update(cx, |model, cx| {
-            model.run(
+            model.run_with(
                 name,
+                UndoHints {
+                    backup: resolution_backup(model.repository(), &paths),
+                    settles: true,
+                    ..UndoHints::default()
+                },
                 move |repository| {
                     let notes = repository.resolve_with_notes(&paths, side)?;
                     if !notes.is_empty()
@@ -1456,8 +1552,50 @@ impl ChangesView {
         });
     }
 
+    /// Whether `action` is offered for `operation`, now in progress.
+    fn offers(&self, action: OperationAction, operation: InProgress) -> bool {
+        // Skipping after a failed command throws away whatever the
+        // command left in the work tree, and skipping a merge drops
+        // everything it brought in, so it isn't offered there.
+        action.applies_to(operation)
+            && !(action == OperationAction::Skip
+                && (self.stopped_on_command.is_some() || self.stopped_at_merge))
+    }
+
+    /// Whether `action` can be taken now: Continue waits for the conflicts
+    /// to be resolved, and each waits for the one before it to finish. A
+    /// bisect has its own bar and commands.
+    #[must_use]
+    pub fn can_resolve(&self, action: OperationAction, cx: &gpui_kit::App) -> bool {
+        let Some(snapshot) = self.model.read(cx).snapshot() else {
+            return false;
+        };
+        snapshot
+            .operation
+            .is_some_and(|o| o != InProgress::Bisect && self.offers(action, o))
+            && !self.is_resolving(cx)
+            && !(action == OperationAction::Continue
+                && snapshot
+                    .changes
+                    .iter()
+                    .any(|c| matches!(c.kind, ChangeKind::Conflicted(_))))
+    }
+
+    /// Whether a Continue, Skip or Abort is running or about to.
+    fn is_resolving(&self, cx: &gpui_kit::App) -> bool {
+        let model = self.model.read(cx);
+        ["Continue", "Skip", "Abort"]
+            .iter()
+            .any(|name| model.is_pending(name))
+    }
+
     /// Continues, skips or aborts the merge, rebase or pick in progress.
+    /// Not while an earlier one runs: a second Skip would drop the next
+    /// commit before anyone saw it.
     pub fn resolve_operation(&mut self, action: OperationAction, cx: &mut Context<Self>) {
+        if self.is_resolving(cx) {
+            return;
+        }
         let name = match action {
             OperationAction::Continue => "Continue",
             OperationAction::Skip => "Skip",
@@ -1531,15 +1669,7 @@ impl ChangesView {
             (OperationAction::Skip, "Skip", "changes.op.skip"),
             (OperationAction::Continue, "Continue", "changes.op.continue"),
         ] {
-            if !action.applies_to(operation) {
-                continue;
-            }
-            // Skipping after a failed command throws away whatever the
-            // command left in the work tree, and skipping a merge drops
-            // everything it brought in, so it isn't offered there.
-            if action == OperationAction::Skip
-                && (self.stopped_on_command.is_some() || self.stopped_at_merge)
-            {
+            if !self.offers(action, operation) {
                 continue;
             }
             // Continue can't act with conflicts left: inactive, saying why.
@@ -2594,18 +2724,14 @@ impl ChangesView {
         self.hosted = Some(env);
     }
 
-    /// The commit box, once shown.
-    #[must_use]
-    pub fn composer(&self) -> Option<&Entity<CommitComposer>> {
-        self.composer.as_ref()
-    }
-}
-
-impl Render for ChangesView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The commit box, made on first use.
+    pub(crate) fn ensure_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<CommitComposer> {
         let model = self.model.clone();
-        let composer = self
-            .composer
+        self.composer
             .get_or_insert_with(|| {
                 let hosted = self.hosted.clone();
                 cx.new(|cx| {
@@ -2616,7 +2742,19 @@ impl Render for ChangesView {
                     composer
                 })
             })
-            .clone();
+            .clone()
+    }
+
+    /// The commit box, once shown.
+    #[must_use]
+    pub fn composer(&self) -> Option<&Entity<CommitComposer>> {
+        self.composer.as_ref()
+    }
+}
+
+impl Render for ChangesView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let composer = self.ensure_composer(window, cx);
         let filter = self.ensure_filter(window, cx);
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
@@ -3116,6 +3254,19 @@ fn clean_state(snapshot: &bonsai_git::Snapshot, theme: &UiTheme) -> impl IntoEle
                 )
                 .child(next),
         )
+}
+
+/// The files to save before settling conflicts in `paths`. A submodule is a
+/// repository of its own, which isn't saved file by file.
+pub(crate) fn resolution_backup(
+    repository: &bonsai_git::Repository,
+    paths: &[PathBuf],
+) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .filter(|path| !repository.is_checked_out_submodule(path))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]

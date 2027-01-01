@@ -32,6 +32,43 @@ fn reads_the_first_snapshot(cx: &mut TestAppContext) {
     });
 }
 
+/// Files that kept changing, as in a build, started a new read before the
+/// last was done and dropped it, so nothing showed until they stopped.
+#[gpui_kit::test]
+fn shows_snapshots_while_files_keep_changing(cx: &mut TestAppContext) {
+    let (dir, repository) = new_repository();
+    let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+    let executor = cx.executor();
+    let mut shown = false;
+    for n in 0..50 {
+        std::fs::write(dir.path().join("a.txt"), n.to_string()).unwrap();
+        model.update(cx, RepositoryModel::refresh);
+        executor.tick();
+        shown |= model.read_with(cx, |model, _| model.snapshot().is_some());
+    }
+    assert!(shown);
+
+    // However many times it's asked while reading, it reads once more.
+    cx.run_until_parked();
+    let reads = |model: &RepositoryModel| {
+        model
+            .activity()
+            .iter()
+            .filter(|record| record.args.first().is_some_and(|arg| arg == "status"))
+            .count()
+    };
+    let before = model.read_with(cx, |model, _| reads(model));
+    for _ in 0..10 {
+        model.update(cx, RepositoryModel::refresh);
+    }
+    std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+    cx.run_until_parked();
+    model.read_with(cx, |model, _| {
+        assert_eq!(reads(model), before + 2);
+        assert_eq!(model.snapshot().unwrap().changes.len(), 2);
+    });
+}
+
 #[gpui_kit::test]
 fn operations_run_in_order_and_refresh(cx: &mut TestAppContext) {
     let (dir, repository) = new_repository();
@@ -80,7 +117,7 @@ fn operations_run_in_order_and_refresh(cx: &mut TestAppContext) {
                 assert!(error.is_none());
                 Some(name.to_string())
             }
-            RepositoryEvent::SnapshotChanged => None,
+            RepositoryEvent::SnapshotChanged | RepositoryEvent::FilesEdited => None,
         })
         .collect();
     assert_eq!(finished, ["one", "two", "three"]);
@@ -264,8 +301,7 @@ fn undoes_and_redoes_a_commit_and_a_discard(cx: &mut TestAppContext) {
             "Discard a.txt",
             super::UndoHints {
                 backup: vec!["a.txt".into()],
-                reset: None,
-                irreversible: false,
+                ..super::UndoHints::default()
             },
             |r| r.discard(&["a.txt".into()]),
             cx,

@@ -442,6 +442,14 @@ impl Repository {
         Ok(parse_range_diff(&output.stdout_lossy()))
     }
 
+    /// The commit checked out now, read from Git.
+    ///
+    /// # Errors
+    /// On a branch with no commits yet.
+    pub fn head_commit(&self) -> Result<Oid> {
+        self.resolve_commit("HEAD")
+    }
+
     fn resolve_commit(&self, revision: &str) -> Result<Oid> {
         let output = self.git().run(
             &self

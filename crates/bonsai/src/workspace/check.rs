@@ -8,6 +8,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 
+use crate::words::plural;
 use crate::{
     repository::RepositoryModel,
     ui::{
@@ -175,14 +176,5 @@ impl Render for CheckDialog {
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(CheckEvent::Done))),
                     ),
             )
-    }
-}
-
-/// "1 problem", "3 problems".
-fn plural(n: usize, one: &str, many: &str) -> String {
-    if n == 1 {
-        format!("1 {one}")
-    } else {
-        format!("{n} {many}")
     }
 }

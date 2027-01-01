@@ -123,11 +123,6 @@ impl DetailSection {
 
 impl HostedView {
     #[must_use]
-    pub fn showing_files(&self) -> bool {
-        self.section == DetailSection::Files
-    }
-
-    #[must_use]
     pub fn section(&self) -> DetailSection {
         self.section
     }

@@ -2,9 +2,7 @@
 //! lost to a reset, an amend, a rebase or a deleted branch can be found and
 //! restored as a branch.
 
-use std::time::{Duration, SystemTime};
-
-use bonsai_git::{DroppedStash, Head, Oid, ReflogAction, ReflogEntry, ResetMode, stash_title};
+use bonsai_git::{DroppedStash, Oid, ReflogAction, ReflogEntry, ResetMode, stash_title};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, InteractiveElement as _,
@@ -13,6 +11,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 
+use crate::words::time;
 use crate::{
     activity_panel::ago,
     refs::{Checkout, RefDialog, RefsPanel},
@@ -445,7 +444,7 @@ impl ReflogView {
                                             .child(
                                                 div()
                                                     .font_family(theme.fonts.mono.clone())
-                                                    .child(short(&stash.oid)),
+                                                    .child(stash.oid.short().to_owned()),
                                             )
                                             .child(ago(time(stash.time))),
                                     ),
@@ -516,13 +515,6 @@ impl ReflogView {
         cx.emit(ReflogEvent::Selected(selected));
     }
 
-    fn current_branch(&self, cx: &gpui_kit::App) -> Option<String> {
-        match &self.model.read(cx).snapshot()?.head {
-            Head::Branch { name, .. } => Some(name.clone()),
-            Head::Detached { .. } => None,
-        }
-    }
-
     /// Asks for a name and makes a branch at the selected commit.
     pub fn restore_as_branch(&mut self, cx: &mut Context<Self>) {
         let Some(entry) = self.selected() else {
@@ -539,7 +531,7 @@ impl ReflogView {
         let Some(oid) = self.selected().map(|e| e.oid.clone()) else {
             return;
         };
-        let name = format!("Cherry-pick {}", short(&oid));
+        let name = format!("Cherry-pick {}", oid.short());
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
@@ -601,7 +593,7 @@ impl ReflogView {
                     move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()))
                 }),
         );
-        if let Some(current) = self.current_branch(cx) {
+        if let Some(current) = self.model.read(cx).branch_name() {
             let reset = |id: &'static str, label: &'static str, mode: ResetMode| {
                 let hash = hash.clone();
                 MenuItem::new(id, label).on_click(with_refs(Box::new(move |refs, cx| {
@@ -657,10 +649,6 @@ impl ReflogView {
 /// A menu item's work on the refs panel.
 type RefsAction = Box<dyn Fn(&mut RefsPanel, &mut Context<RefsPanel>)>;
 
-fn short(oid: &Oid) -> String {
-    oid.as_str().chars().take(7).collect()
-}
-
 fn icon(action: ReflogAction) -> LucideIcon {
     match action {
         ReflogAction::Commit => LucideIcon::GitCommitHorizontal,
@@ -674,10 +662,6 @@ fn icon(action: ReflogAction) -> LucideIcon {
         ReflogAction::Revert => LucideIcon::Undo2,
         ReflogAction::Other => LucideIcon::Dot,
     }
-}
-
-fn time(seconds: i64) -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).unwrap_or(0))
 }
 
 impl Render for ReflogView {
@@ -778,7 +762,7 @@ impl Render for ReflogView {
                                         div()
                                             .flex_shrink_0()
                                             .font_family(theme.fonts.mono.clone())
-                                            .child(short(&entry.oid)),
+                                            .child(entry.oid.short().to_owned()),
                                     )
                                     .child(
                                         div()

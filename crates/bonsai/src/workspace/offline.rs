@@ -14,6 +14,7 @@ use gpui_kit::{
     Subscription, Window, div, px,
 };
 
+use crate::words::plural;
 use crate::{
     activity_panel::ago,
     repository::{RepositoryEvent, RepositoryModel},
@@ -60,14 +61,6 @@ impl Drop for OfflineDialog {
     }
 }
 
-fn plural(count: usize, one: &str, many: &str) -> String {
-    if count == 1 {
-        format!("1 {one}")
-    } else {
-        format!("{count} {many}")
-    }
-}
-
 impl OfflineDialog {
     pub fn new(model: Entity<RepositoryModel>, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
@@ -105,11 +98,6 @@ impl OfflineDialog {
     #[must_use]
     pub fn plan(&self) -> OfflinePlan {
         self.plan
-    }
-
-    pub fn set_plan(&mut self, plan: OfflinePlan, cx: &mut Context<Self>) {
-        self.plan = plan;
-        cx.notify();
     }
 
     /// Whether the download is running or waiting its turn.

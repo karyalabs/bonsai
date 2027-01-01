@@ -23,13 +23,6 @@ pub struct MergeReadiness {
     pub state: Option<crate::ItemState>,
 }
 
-impl MergeReadiness {
-    #[must_use]
-    pub fn is_blocked(&self) -> bool {
-        !self.blockers.is_empty()
-    }
-}
-
 /// Why the host would merge a pull request whose base branch's rules
 /// aren't all met.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

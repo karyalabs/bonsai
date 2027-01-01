@@ -1,16 +1,18 @@
 //! Switch Branch (⌘B): a searchable list of local and remote branches,
-//! opened from the title bar's branch button.
+//! opened from the title bar's branch button. Merge and Rebase pick from
+//! the same branches.
 
 use std::fmt::Write as _;
 
-use bonsai_git::Snapshot;
+use bonsai_git::{Head, Snapshot};
 use gpui_icons::LucideIcon;
-use gpui_kit::{AppContext as _, Context, IntoElement, Window};
+use gpui_kit::{AppContext as _, Context, Entity, IntoElement, Window};
 
 use super::Workspace;
 use crate::{
     commands,
     refs::{Checkout, RefDialog},
+    repository::RepositoryModel,
     ui::{
         command::{CommandEvent, CommandItem, CommandState, command_dialog_popup},
         dialog::dialog_with,
@@ -19,6 +21,16 @@ use crate::{
 };
 
 const NEW_BRANCH: &str = "new-branch";
+
+/// What the picked branch is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchPurpose {
+    Switch,
+    /// Merged into the current branch.
+    Merge,
+    /// What the current branch is rebased onto.
+    Rebase,
+}
 
 /// What a picked row does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +145,28 @@ pub fn branch_items(snapshot: &Snapshot, recent: &[String]) -> Vec<CommandItem> 
     items
 }
 
+/// The branches to merge or rebase onto: every one but the current, local
+/// first. A row's value is the revision.
+#[must_use]
+pub fn revision_items(snapshot: &Snapshot) -> Vec<CommandItem> {
+    let local = snapshot.branches.iter().filter(|b| !b.is_head).map(|b| {
+        CommandItem::new(branch_revision(snapshot, &b.name), b.name.clone())
+            .icon(LucideIcon::GitBranch)
+            .group("Branches")
+    });
+    let remote = snapshot
+        .remote_branches
+        .iter()
+        .filter(|b| b.name != "HEAD")
+        .map(|b| {
+            let full = format!("{}/{}", b.remote, b.name);
+            CommandItem::new(branch_revision(snapshot, &full), full)
+                .icon(LucideIcon::Cloud)
+                .group("Remote Branches")
+        });
+    local.chain(remote).collect()
+}
+
 /// Reads a row's value back.
 #[must_use]
 pub fn parse_choice(value: &str) -> Option<BranchChoice> {
@@ -150,44 +184,68 @@ pub fn parse_choice(value: &str) -> Option<BranchChoice> {
     }))
 }
 
+/// What to call the branch `name` in a Git command. Git takes a tag of the
+/// same name first, so then it's the branch's full name.
+#[must_use]
+pub fn branch_revision(snapshot: &Snapshot, name: &str) -> String {
+    if !snapshot.tags.iter().any(|tag| tag.name == name) {
+        return name.to_owned();
+    }
+    if snapshot.branches.iter().any(|b| b.name == name) {
+        format!("refs/heads/{name}")
+    } else {
+        format!("refs/remotes/{name}")
+    }
+}
+
 impl Workspace {
-    /// Opens Switch Branch for the active repository.
-    pub fn show_branch_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens a branch picker for the active repository.
+    pub fn show_branch_picker(
+        &mut self,
+        purpose: BranchPurpose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.tabs.get(self.active).filter(|_| !self.welcome) else {
             return;
         };
         let Some(snapshot) = tab.model.read(cx).snapshot() else {
             return;
         };
-        let items = branch_items(snapshot, &[]);
+        let (items, placeholder) = match (purpose, &snapshot.head) {
+            (BranchPurpose::Switch, _) => (
+                branch_items(snapshot, &[]),
+                "Switch to a branch…".to_owned(),
+            ),
+            (_, Head::Detached { .. }) => {
+                self.say_nothing_to_do("Switch to a branch first", cx);
+                return;
+            }
+            (_, Head::Branch { oid: None, .. }) => {
+                self.say_nothing_to_do("This branch has no commits yet", cx);
+                return;
+            }
+            (BranchPurpose::Merge, Head::Branch { name, .. }) => {
+                (revision_items(snapshot), format!("Merge into {name}…"))
+            }
+            (BranchPurpose::Rebase, Head::Branch { name, .. }) => {
+                (revision_items(snapshot), format!("Rebase {name} onto…"))
+            }
+        };
+        if items.is_empty() {
+            self.say_nothing_to_do("There's no other branch", cx);
+            return;
+        }
         let refs = tab.refs.clone();
         let model = tab.model.clone();
         let state = cx.new(|cx| {
             let mut state = CommandState::new(items, window, cx);
-            state.set_placeholder("Switch to a branch…", window, cx);
+            state.set_placeholder(placeholder, window, cx);
             state
         });
-        // The reflog is read off the main thread, and the recent branches
-        // join the list when it's in.
-        let repository = model.read(cx).repository().clone();
-        let recent = cx.background_spawn(async move { repository.recent_branches() });
-        cx.spawn({
-            let state = state.downgrade();
-            async move |_, cx| {
-                let Ok(recent) = recent.await else { return };
-                cx.update(|cx| {
-                    let Some(snapshot) = model.read(cx).snapshot().cloned() else {
-                        return;
-                    };
-                    if let Some(state) = state.upgrade() {
-                        state.update(cx, |state, cx| {
-                            state.set_items(branch_items(&snapshot, &recent), cx);
-                        });
-                    }
-                });
-            }
-        })
-        .detach();
+        if purpose == BranchPurpose::Switch {
+            Self::add_recent_branches(&model, &state, cx);
+        }
         let handle = self.branch_handle.clone();
         let subscription = cx.subscribe_in(
             &state,
@@ -197,6 +255,17 @@ impl Workspace {
                     handle.close(window, cx);
                     this.branch_picker = None;
                     window.focus(&this.focus, cx);
+                    cx.notify();
+                    let revision = value.to_string();
+                    match purpose {
+                        BranchPurpose::Switch => {}
+                        BranchPurpose::Merge => {
+                            return refs.update(cx, |refs, cx| refs.review_merge(revision, cx));
+                        }
+                        BranchPurpose::Rebase => {
+                            return refs.update(cx, |refs, cx| refs.review_rebase(revision, cx));
+                        }
+                    }
                     match parse_choice(value) {
                         Some(BranchChoice::Switch(target)) => {
                             refs.update(cx, |refs, cx| refs.checkout(target, cx));
@@ -223,13 +292,42 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Reads the reflog off the main thread; the recent branches join the
+    /// picker's list when it's in.
+    fn add_recent_branches(
+        model: &Entity<RepositoryModel>,
+        state: &Entity<CommandState>,
+        cx: &mut Context<Self>,
+    ) {
+        let model = model.clone();
+        let repository = model.read(cx).repository().clone();
+        let recent = cx.background_spawn(async move { repository.recent_branches() });
+        cx.spawn({
+            let state = state.downgrade();
+            async move |_, cx| {
+                let Ok(recent) = recent.await else { return };
+                cx.update(|cx| {
+                    let Some(snapshot) = model.read(cx).snapshot().cloned() else {
+                        return;
+                    };
+                    if let Some(state) = state.upgrade() {
+                        state.update(cx, |state, cx| {
+                            state.set_items(branch_items(&snapshot, &recent), cx);
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn on_switch_branch(
         &mut self,
         _: &commands::SwitchBranch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_branch_picker(window, cx);
+        self.show_branch_picker(BranchPurpose::Switch, window, cx);
     }
 
     /// Switches to the most recently used other local branch that still
@@ -301,7 +399,7 @@ impl Workspace {
             &self.branch_handle,
             move |window, cx| {
                 let state = state.expect("the picker is built before it opens");
-                state.update(cx, |state, cx| state.focus(window, cx));
+                state.update(cx, |state, cx| state.focus_soon(window, cx));
                 command_dialog_popup("workspace.branches.popup", &state, cx)
             },
             window,
@@ -319,7 +417,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use bonsai_git::{Branch, Head, Oid, RemoteBranch, Tracking};
+    use bonsai_git::{Branch, Oid, RemoteBranch, Tracking};
 
     use super::*;
 
@@ -381,6 +479,7 @@ mod tests {
             hidden: Vec::new(),
             skipped: Vec::new(),
             aliases: std::collections::BTreeMap::new(),
+            edits: 0,
         };
         let recent = ["main", "feature", "deleted"].map(String::from);
         let items = branch_items(&snapshot, &recent);

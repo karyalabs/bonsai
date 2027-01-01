@@ -7,14 +7,14 @@ mod watcher;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use std::path::PathBuf;
 
 use bonsai_git::{
-    CancelToken, CloneProgress, CommandRecord, Progress, RefState, Repository, ResetMode, Snapshot,
-    Undo, UndoStep, plan_undo,
+    CancelToken, CloneProgress, CommandRecord, FileBackup, FileConflict, Head, Progress, RefState,
+    Repository, ResetMode, Snapshot, Undo, UndoProgress, UndoStep, plan_undo,
 };
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 
@@ -24,6 +24,9 @@ pub use local_history::changed_paths;
 
 /// How long the watcher waits for file events to settle before refreshing.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// After this long a refresh no longer holds back the next one.
+const STUCK_REFRESH: Duration = Duration::from_mins(1);
 
 /// How many operations Undo can go back.
 const UNDO_LIMIT: usize = 50;
@@ -47,13 +50,20 @@ pub struct UndoHints {
     pub backup: Vec<PathBuf>,
     /// The mode, when it's a reset, so undo restores the index the same way.
     pub reset: Option<ResetMode>,
+    /// A hard reset to this revision: what it would overwrite is worked out
+    /// and saved as it runs, since the lists on screen can be behind.
+    pub hard_reset_to: Option<String>,
+    /// It settles the conflicts in `backup`, which undo brings back.
+    pub settles: bool,
     /// It deletes the objects undo would need, as a history rewrite with
     /// `git gc` does: record no undo. Its own backup is the way back.
     pub irreversible: bool,
 }
 
-/// The refs before and after an operation, and the files saved before it.
-type Recorded = ((RefState, RefState), Option<Vec<bonsai_git::FileBackup>>);
+/// The refs before and after an operation, and the files it changed, as
+/// saved before it and as it left them, and whether it settled conflicts.
+type Recorded = ((RefState, RefState), SavedFiles);
+type SavedFiles = Option<(Vec<FileBackup>, Vec<FileBackup>, bool)>;
 
 /// How an operation relates to the undo history.
 enum UndoRole {
@@ -63,9 +73,9 @@ enum UndoRole {
     /// undo, and the undo history stays as it is.
     ReadOnly,
     /// Undoing one: its reverse becomes the redo.
-    Undo(Undo, Arc<Mutex<Option<Undo>>>),
+    Undo(Undo, Arc<Mutex<UndoProgress>>),
     /// Redoing one: its reverse becomes the undo again.
-    Redo(Undo, Arc<Mutex<Option<Undo>>>),
+    Redo(Undo, Arc<Mutex<UndoProgress>>),
 }
 
 /// What a finished operation means for undo, so the workspace can offer it.
@@ -92,6 +102,9 @@ pub const BACKGROUND_FETCH: &str = "Fetch in the background";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RepositoryEvent {
     SnapshotChanged,
+    /// Nothing in the snapshot changed but what some changed files hold:
+    /// one was edited, or staged, again.
+    FilesEdited,
     OperationFinished {
         name: SharedString,
         /// The error message when the operation failed.
@@ -115,6 +128,9 @@ pub struct RepositoryModel {
     running: Option<SharedString>,
     refresh_generation: u64,
     refresh_task: Option<Task<()>>,
+    refresh_started: Option<Instant>,
+    /// Something changed while a refresh was reading: read once more.
+    refresh_again: bool,
     operation_task: Option<Task<()>>,
     network: Option<NetworkRun>,
     progress_task: Option<Task<()>>,
@@ -146,6 +162,8 @@ impl RepositoryModel {
             running: None,
             refresh_generation: 0,
             refresh_task: None,
+            refresh_started: None,
+            refresh_again: false,
             operation_task: None,
             network: None,
             progress_task: None,
@@ -167,6 +185,30 @@ impl RepositoryModel {
     #[must_use]
     pub fn snapshot(&self) -> Option<&Snapshot> {
         self.snapshot.as_ref()
+    }
+
+    /// The current branch's name; `None` when HEAD is detached.
+    #[must_use]
+    pub fn branch_name(&self) -> Option<String> {
+        match &self.snapshot()?.head {
+            Head::Branch { name, .. } => Some(name.clone()),
+            Head::Detached { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn remote_names(&self) -> Vec<String> {
+        self.snapshot()
+            .map_or_default(|s| s.remotes.iter().map(|r| r.name.clone()).collect())
+    }
+
+    /// The name of the repository's folder, which a rewrite asks for.
+    #[must_use]
+    pub fn folder_name(&self) -> String {
+        self.repository
+            .root()
+            .file_name()
+            .map_or_default(|name| name.to_string_lossy().into_owned())
     }
 
     /// Why the latest snapshot read failed, if it did.
@@ -254,14 +296,27 @@ impl RepositoryModel {
                 .any(|operation| operation.name.as_ref() == name)
     }
 
-    /// Reads a fresh snapshot in the background. A result that a newer
-    /// refresh or an operation has overtaken is dropped.
+    /// Reads a fresh snapshot in the background. One is read at a time:
+    /// asked again meanwhile, it shows what it read and then reads once
+    /// more, so files that keep changing (a build) can't hold every
+    /// snapshot back. An operation that starts drops the result.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         // An operation refreshes when it finishes; reading mid-operation would
         // show a half-done state.
         if self.running.is_some() {
+            // It may have read its last before what's asked about changed.
+            self.refresh_again = true;
             return;
         }
+        // One that hangs, as on a lost network volume, isn't waited for.
+        let reading = self
+            .refresh_started
+            .is_some_and(|started| started.elapsed() < STUCK_REFRESH);
+        if self.refresh_task.is_some() && reading {
+            self.refresh_again = true;
+            return;
+        }
+        self.refresh_started = Some(Instant::now());
         self.refresh_generation += 1;
         let generation = self.refresh_generation;
         let repository = self.repository.clone();
@@ -270,7 +325,11 @@ impl RepositoryModel {
             let result = read.await;
             let _ = this.update(cx, |this, cx| {
                 if this.refresh_generation == generation && this.running.is_none() {
+                    this.refresh_task = None;
                     this.apply_snapshot(result, cx);
+                    if std::mem::take(&mut this.refresh_again) {
+                        this.refresh(cx);
+                    }
                 }
             });
         }));
@@ -393,21 +452,25 @@ impl RepositoryModel {
     fn queue_history(
         &mut self,
         name: String,
-        role: fn(Undo, Arc<Mutex<Option<Undo>>>) -> UndoRole,
+        role: fn(Undo, Arc<Mutex<UndoProgress>>) -> UndoRole,
         undo: Undo,
         cx: &mut Context<Self>,
     ) {
-        let slot = Arc::new(Mutex::new(None));
+        let slot = Arc::new(Mutex::new(UndoProgress::default()));
         let result = slot.clone();
         let steps = undo.clone();
         self.queue.push_back(PendingOperation {
             name: name.into(),
             run: Box::new(move |repository| {
-                let reverse = repository.apply_undo(&steps)?;
+                let mut progress = UndoProgress::default();
+                let reverse = repository.apply_undo_noting(&steps, &mut progress);
                 if let Ok(mut slot) = result.lock() {
-                    *slot = reverse;
+                    if let Ok(reverse) = &reverse {
+                        progress.reverse.clone_from(reverse);
+                    }
+                    *slot = progress;
                 }
-                Ok(())
+                reverse.map(|_| ())
             }),
             network: None,
             quiet: false,
@@ -493,6 +556,7 @@ impl RepositoryModel {
         // Any refresh in flight is now stale.
         self.refresh_generation += 1;
         self.refresh_task = None;
+        self.refresh_again = false;
         self.running = Some(operation.name.clone());
         self.network = operation.network;
         if self.network.is_some() {
@@ -521,7 +585,13 @@ impl RepositoryModel {
             && !operation.quiet
             && !operation.hints.irreversible;
         let irreversible = operation.hints.irreversible;
-        let UndoHints { backup, reset, .. } = operation.hints;
+        let UndoHints {
+            mut backup,
+            reset,
+            hard_reset_to,
+            settles,
+            ..
+        } = operation.hints;
         let run = operation.run;
         let work = cx.background_spawn(async move {
             let before = if record {
@@ -529,6 +599,12 @@ impl RepositoryModel {
             } else {
                 None
             };
+            if let Some(target) = hard_reset_to {
+                match repository.files_lost_by_hard_reset(&target) {
+                    Ok(files) => backup.extend(files),
+                    Err(error) => return (Err(error), repository.snapshot(), None),
+                }
+            }
             let files = if backup.is_empty() {
                 None
             } else {
@@ -539,19 +615,30 @@ impl RepositoryModel {
                 }
             };
             let result = run(&repository);
-            // Files it left as they were need no restoring, and an undo of
-            // nothing but them would be an empty step.
-            let files = files.map(|files| {
-                if result.is_ok() && repository.back_up_files(&backup).ok().as_ref() == Some(&files)
-                {
-                    Vec::new()
-                } else {
-                    files
-                }
+            // Files it left as they were need no restoring: an undo would
+            // stop over what was changed in them since.
+            let files = files.map(|mut files| {
+                let mut left = repository.back_up_files(&backup).unwrap_or_default();
+                let same: Vec<_> = files
+                    .iter()
+                    .filter(|file| left.contains(file))
+                    .map(|file| file.path.clone())
+                    .collect();
+                files.retain(|file| !same.contains(&file.path));
+                left.retain(|file| !same.contains(&file.path));
+                (files, left, settles)
             });
-            let after = before.as_ref().and_then(|_| repository.ref_state().ok());
+            // Both only read what the operation left, so they go at once.
+            let (after, snapshot) = std::thread::scope(|scope| {
+                let after = scope.spawn(|| {
+                    before.as_ref()?;
+                    repository.ref_state().ok()
+                });
+                let snapshot = repository.snapshot();
+                (after.join().unwrap_or_default(), snapshot)
+            });
             let states = before.zip(after).map(|states| (states, files));
-            (result, repository.snapshot(), states)
+            (result, snapshot, states)
         });
         let name = operation.name;
         let quiet = operation.quiet;
@@ -584,6 +671,9 @@ impl RepositoryModel {
                     undo,
                 });
                 this.pump(cx);
+                if this.running.is_none() && std::mem::take(&mut this.refresh_again) {
+                    this.refresh(cx);
+                }
             });
         }));
     }
@@ -606,7 +696,9 @@ impl RepositoryModel {
                 // Refs first: a reset back refuses over changed files, which
                 // are written back once it's done.
                 let mut steps = plan_undo(&before, &after, worktree_changed, reset);
-                if let Some(files) = files.filter(|files| !files.is_empty()) {
+                if let Some((files, expect, settled)) =
+                    files.filter(|(files, ..)| !files.is_empty())
+                {
                     // The saved files bring back what a new stash took, as
                     // Stash Lines does; popping it as well would apply it
                     // twice, so the stash is just dropped.
@@ -621,7 +713,11 @@ impl RepositoryModel {
                             };
                         }
                     }
-                    steps.push(UndoStep::RestoreFiles { files });
+                    steps.push(UndoStep::RestoreFiles {
+                        files,
+                        expect,
+                        settled,
+                    });
                 }
                 if steps.is_empty() {
                     return UndoNote::None;
@@ -633,14 +729,14 @@ impl RepositoryModel {
                 });
                 UndoNote::Undoable
             }
-            UndoRole::Undo(_, slot) => match slot.lock().ok().and_then(|mut slot| slot.take()) {
+            UndoRole::Undo(_, slot) => match take_progress(&slot).reverse {
                 Some(redo) => {
                     self.redo.push(redo);
                     UndoNote::Redoable
                 }
                 None => UndoNote::None,
             },
-            UndoRole::Redo(_, slot) => match slot.lock().ok().and_then(|mut slot| slot.take()) {
+            UndoRole::Redo(_, slot) => match take_progress(&slot).reverse {
                 Some(undo) => {
                     self.push_undo(undo);
                     UndoNote::Undoable
@@ -650,13 +746,53 @@ impl RepositoryModel {
         }
     }
 
-    /// Puts an undo or redo that failed back, so it can be tried again.
+    /// Puts the steps of an undo or redo that failed back, so they can be
+    /// tried again.
     fn restore_history(&mut self, history: UndoRole) {
         match history {
             UndoRole::Record | UndoRole::ReadOnly => {}
-            UndoRole::Undo(undo, _) => self.undo.push(undo),
-            UndoRole::Redo(redo, _) => self.redo.push(redo),
+            // What did run is in the other list, so that the files it
+            // replaced are never out of reach.
+            UndoRole::Undo(undo, slot) => {
+                let progress = take_progress(&slot);
+                if !progress.over {
+                    self.undo.push(progress.left.unwrap_or(undo));
+                }
+                self.redo.extend(progress.reverse);
+            }
+            UndoRole::Redo(redo, slot) => {
+                let progress = take_progress(&slot);
+                if !progress.over {
+                    self.redo.push(progress.left.unwrap_or(redo));
+                }
+                self.undo.extend(progress.reverse);
+            }
         }
+        self.drop_ended_conflicts();
+    }
+
+    /// Forgets how to bring back the conflicts of an operation that has
+    /// ended, which would also keep older steps from being undone.
+    fn drop_ended_conflicts(&mut self) {
+        if self.snapshot.as_ref().is_none_or(|s| s.operation.is_some()) {
+            return;
+        }
+        let open = |undo: &Undo| {
+            !undo.steps.iter().any(|step| match step {
+                UndoStep::RestoreFiles {
+                    files,
+                    expect,
+                    settled: true,
+                } => files
+                    .iter()
+                    .chain(expect)
+                    .filter_map(|file| file.conflict.as_ref())
+                    .any(FileConflict::in_operation),
+                _ => false,
+            })
+        };
+        self.undo.retain(open);
+        self.redo.retain(open);
     }
 
     fn push_undo(&mut self, undo: Undo) {
@@ -671,6 +807,9 @@ impl RepositoryModel {
         match result {
             Ok(snapshot) => {
                 self.snapshot_error = None;
+                let edited = self.snapshot.as_mut().is_some_and(|before| {
+                    std::mem::replace(&mut before.edits, snapshot.edits) != snapshot.edits
+                });
                 if self.snapshot.as_ref() != Some(&snapshot) {
                     let status_changed = !snapshot.changes.is_empty()
                         && self
@@ -678,8 +817,11 @@ impl RepositoryModel {
                             .as_ref()
                             .is_none_or(|before| before.changes != snapshot.changes);
                     self.snapshot = Some(snapshot);
+                    self.drop_ended_conflicts();
                     cx.emit(RepositoryEvent::SnapshotChanged);
                     self.note_status_changed(status_changed, cx);
+                } else if edited {
+                    cx.emit(RepositoryEvent::FilesEdited);
                 }
             }
             Err(error) => self.snapshot_error = Some(error.to_string().into()),
@@ -692,6 +834,11 @@ impl RepositoryModel {
         self.activity.push(record);
         cx.notify();
     }
+}
+
+fn take_progress(slot: &Mutex<UndoProgress>) -> UndoProgress {
+    slot.lock()
+        .map_or_default(|mut slot| std::mem::take(&mut *slot))
 }
 
 #[cfg(test)]

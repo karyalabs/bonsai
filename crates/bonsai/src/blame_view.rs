@@ -459,11 +459,6 @@ impl BlameView {
         self.load(cx);
     }
 
-    #[must_use]
-    pub fn ignores_whitespace(&self) -> bool {
-        self.ignore_whitespace
-    }
-
     /// Names the header button that closes Blame, "Show Diff" by default.
     #[must_use]
     pub fn close_label(mut self, label: &'static str) -> Self {
@@ -1073,8 +1068,7 @@ pub(crate) fn skip_in_blame(model: &Entity<RepositoryModel>, oid: Oid, cx: &mut 
             .map_or_default(|path| vec![path]);
         let hints = UndoHints {
             backup,
-            reset: None,
-            irreversible: false,
+            ..UndoHints::default()
         };
         model.run_with(
             format!("Skip {}{SKIP_IN_BLAME}", oid.short()),

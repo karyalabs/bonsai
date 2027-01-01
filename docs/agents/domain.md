@@ -17,5 +17,5 @@ Use the terms from `CONTEXT.md` in code, issues, specs, and test names. Flag a c
 /
 ├── CONTEXT.md
 ├── docs/adr/
-└── src/
+└── crates/*/src/
 ```

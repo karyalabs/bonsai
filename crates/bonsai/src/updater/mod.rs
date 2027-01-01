@@ -397,12 +397,6 @@ impl Updater {
         };
         install::launch_swap(&app, &staged, relaunch).is_ok()
     }
-
-    #[cfg(test)]
-    pub fn set_status(&mut self, status: Status, offer: Option<Offer>) {
-        self.status = status;
-        self.offer = offer;
-    }
 }
 
 /// Asks GitHub for releases and returns the newer ones, if any.

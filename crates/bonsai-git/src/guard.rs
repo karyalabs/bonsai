@@ -80,9 +80,36 @@ impl Repository {
             "--no-renames",
         ];
         names.extend(base);
-        let listed = self
-            .git()
-            .run(&self.git().command(names).cwd(self.root()))?;
+        let mut patch = vec![
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            // What gets committed, not a text converter's view of it.
+            "--no-textconv",
+            "--no-renames",
+            "--diff-filter=ACMR",
+            // A submodule as its commit, not the diff of its files that
+            // `diff.submodule=diff` asks for, whose paths aren't this
+            // repository's.
+            "--submodule=short",
+            // `added_lines` strips `b/`, whatever `diff.noprefix` says.
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ];
+        patch.extend(base);
+        // Three diffs of the same changes that only read: run at once, as
+        // the commit waits for them.
+        let (listed, marked, diff) = std::thread::scope(|scope| {
+            let marked = scope.spawn(|| self.diff_check(base));
+            let diff = scope.spawn(|| git.run(&git.command(patch).cwd(self.root())));
+            (
+                git.run(&git.command(names).cwd(self.root())),
+                marked.join().expect("marker thread"),
+                diff.join().expect("diff thread"),
+            )
+        });
+        let listed = listed?;
         let paths: Vec<String> = listed
             .stdout_lossy()
             .split('\0')
@@ -105,28 +132,8 @@ impl Repository {
         if paths.is_empty() {
             return Ok(warnings);
         }
-        let markers = self.conflict_markers(base, &paths)?;
-        let mut patch = vec![
-            "diff",
-            "-U0",
-            "--no-color",
-            "--no-ext-diff",
-            // What gets committed, not a text converter's view of it.
-            "--no-textconv",
-            "--no-renames",
-            "--diff-filter=ACMR",
-            // A submodule as its commit, not the diff of its files that
-            // `diff.submodule=diff` asks for, whose paths aren't this
-            // repository's.
-            "--submodule=short",
-            // `added_lines` strips `b/`, whatever `diff.noprefix` says.
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-        ];
-        patch.extend(base);
-        let diff = self
-            .git()
-            .run(&self.git().command(patch).cwd(self.root()))?;
+        let markers = parse_conflict_markers(&marked?, &paths);
+        let diff = diff?;
         for (path, added) in added_lines(&diff.stdout_lossy()) {
             // A file already flagged by name needs no second warning.
             if warnings
@@ -149,9 +156,8 @@ impl Repository {
 }
 
 impl Repository {
-    /// Conflict markers that committing would add to `paths`, from `git
-    /// diff --check`, one warning per file.
-    fn conflict_markers(&self, base: &[&str], paths: &[String]) -> Result<Vec<CommitWarning>> {
+    /// The output of `git diff --check`, which lists conflict markers.
+    fn diff_check(&self, base: &[&str]) -> Result<String> {
         let git = self.git();
         let mut args = vec![
             "diff",
@@ -166,7 +172,7 @@ impl Repository {
         // 2 is how --check says it found something; anything else but 0
         // is a failure, not a clean bill.
         match output.status.code() {
-            Some(0 | 2) => Ok(parse_conflict_markers(&output.stdout_lossy(), paths)),
+            Some(0 | 2) => Ok(output.stdout_lossy()),
             _ => Err(crate::Error::Refused(format!(
                 "Git couldn't check for conflict markers: {}",
                 String::from_utf8_lossy(&output.stderr).trim()

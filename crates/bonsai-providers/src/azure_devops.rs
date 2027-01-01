@@ -22,6 +22,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::remote_url::decode;
 use crate::{
     Account, AssetUpload, AttachTo, BoxFuture, Capabilities, ChangedFile, ChangedFiles, Check,
     CheckState, CiArtifact, CiRun, Comment, Discussion, Error, FileChange, HttpClient,
@@ -296,23 +297,6 @@ fn is_collection(name: &str) -> bool {
         && !name
             .chars()
             .any(|c| c.is_control() || "\\/:*?\"<>;#${},+=[]|%".contains(c))
-}
-
-/// Undoes percent-encoding, as in `Default%20Collection`.
-fn decode(segment: &str) -> Option<String> {
-    let bytes = segment.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            out.push(u8::from_str_radix(segment.get(i + 1..i + 3)?, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 /// The organization or collection an account's API URL names, on Azure

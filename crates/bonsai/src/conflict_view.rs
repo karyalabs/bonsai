@@ -2,7 +2,7 @@
 //! each kept from the current side, the incoming side, both or neither,
 //! then saved and marked resolved.
 
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 use bonsai_git::{ConflictKind, Resolution, Segment, Side, side_name};
 use gpui_icons::{LucideIcon, lucide};
@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    repository::{RepositoryEvent, RepositoryModel},
+    repository::{RepositoryEvent, RepositoryModel, UndoHints},
     ui::{
         CodeText as _,
         button::{Button, ButtonSize, ButtonVariant},
@@ -72,6 +72,40 @@ impl gpui_kit::EventEmitter<NoteAfter> for ConflictView {}
 /// Unchanged lines shown on each side of a conflict before the rest fold.
 const CONTEXT: usize = 3;
 
+/// Conflicts and how each is to be resolved, in file order.
+type Choices = Vec<(bonsai_git::Conflict, Option<Resolution>)>;
+
+fn conflicts_in(segments: &[Segment]) -> impl Iterator<Item = &bonsai_git::Conflict> {
+    segments.iter().filter_map(|segment| match segment {
+        Segment::Conflict(conflict) => Some(conflict),
+        Segment::Common(_) => None,
+    })
+}
+
+/// Where each of `choices`' conflicts is in `conflicts`. Of several that read
+/// the same, the first is the first and so on; when their number changed
+/// there is no telling which is which, so none is matched.
+fn match_up(choices: &Choices, conflicts: &[&bonsai_git::Conflict]) -> Vec<Option<usize>> {
+    let same = |conflict: &bonsai_git::Conflict| -> Vec<usize> {
+        (0..conflicts.len())
+            .filter(|at| conflicts[*at] == conflict)
+            .collect()
+    };
+    choices
+        .iter()
+        .enumerate()
+        .map(|(index, (conflict, _))| {
+            let places = same(conflict);
+            let twins = choices.iter().filter(|(c, _)| c == conflict).count();
+            let before = choices[..index]
+                .iter()
+                .filter(|(c, _)| c == conflict)
+                .count();
+            (places.len() == twins).then(|| places[before])
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     Idle,
@@ -101,17 +135,20 @@ pub struct ConflictView {
     edit_error: Option<SharedString>,
     /// Whether Git filled the file in from a resolution it remembered.
     remembered: bool,
-    /// The Forget operation to reread the file after: Git restores its
-    /// markers without changing what Changes lists.
-    forgetting: Option<(SharedString, PathBuf)>,
-    /// Whether the view listens for operations finishing yet.
-    listening: bool,
+    /// Choices made in other files and not saved yet.
+    aside: HashMap<PathBuf, Choices>,
+    /// The save under way, its file, and the choices it writes.
+    saving: Option<(SharedString, PathBuf, Choices)>,
     load: Option<Task<()>>,
 }
 
 impl ConflictView {
     #[must_use]
-    pub fn new(model: Entity<RepositoryModel>) -> Self {
+    pub fn new(model: Entity<RepositoryModel>, cx: &mut Context<Self>) -> Self {
+        cx.subscribe(&model, |this, _, event, cx| {
+            this.on_repository_event(event, cx);
+        })
+        .detach();
         Self {
             model,
             path: None,
@@ -123,8 +160,8 @@ impl ConflictView {
             editing: None,
             edit_error: None,
             remembered: false,
-            forgetting: None,
-            listening: false,
+            aside: HashMap::new(),
+            saving: None,
             load: None,
         }
     }
@@ -148,10 +185,7 @@ impl ConflictView {
     #[must_use]
     pub fn conflicts(&self) -> usize {
         match &self.status {
-            Status::Ready(segments) => segments
-                .iter()
-                .filter(|s| matches!(s, Segment::Conflict(_)))
-                .count(),
+            Status::Ready(segments) => conflicts_in(segments).count(),
             _ => 0,
         }
     }
@@ -174,64 +208,186 @@ impl ConflictView {
     /// Shows the conflicted file at `path`, reading it again.
     pub fn show(&mut self, path: PathBuf, kind: ConflictKind, cx: &mut Context<Self>) {
         self.shown = true;
-        let same = self.path.as_ref() == Some(&path);
-        self.path = Some(path.clone());
-        self.kind = Some(kind);
-        if !same {
+        if self.path.as_ref() != Some(&path) {
+            // Text being typed is a choice too.
+            self.finish_edit(cx);
+            self.editing = None;
+            self.edit_error = None;
+            self.set_choices_aside();
+            self.path = Some(path);
             self.status = Status::Loading;
             self.resolutions.clear();
-            self.editing = None;
         }
+        self.kind = Some(kind);
+        self.read(true, cx);
+        cx.notify();
+    }
+
+    /// Keeps the choices made in this file and not saved, for when it's
+    /// shown again.
+    fn set_choices_aside(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let choices = self.choices();
+        if choices.iter().any(|(_, choice)| choice.is_some()) {
+            let waiting = self.aside.entry(path).or_default();
+            waiting.retain(|(conflict, _)| !choices.iter().any(|(c, _)| c == conflict));
+            waiting.extend(choices);
+        }
+    }
+
+    /// Each conflict on screen and its choice.
+    fn choices(&self) -> Choices {
+        let Status::Ready(segments) = &self.status else {
+            return Vec::new();
+        };
+        conflicts_in(segments)
+            .cloned()
+            .zip(self.resolutions.iter().cloned())
+            .collect()
+    }
+
+    /// The repository changed: another commit of a rebase may have stopped
+    /// on this file, or it was edited elsewhere.
+    fn on_repository_event(&mut self, event: &RepositoryEvent, cx: &mut Context<Self>) {
+        if let RepositoryEvent::OperationFinished { name, error, .. } = event
+            && self
+                .saving
+                .as_ref()
+                .is_some_and(|(saving, ..)| saving == name)
+            && let Some((_, path, choices)) = self.saving.take()
+            && error.is_some()
+        {
+            // Nothing was written, so the choices are still to be saved.
+            self.aside.insert(path, choices);
+        }
+        // A running operation is still writing; it ends with an event.
+        let model = self.model.read(cx);
+        if !self.shown || model.running().is_some() {
+            return;
+        }
+        let kind = self.path.as_ref().and_then(|path| {
+            model
+                .snapshot()?
+                .changes
+                .iter()
+                .find_map(|change| match change.kind {
+                    bonsai_git::ChangeKind::Conflicted(kind) if change.path == *path => Some(kind),
+                    _ => None,
+                })
+        });
+        if let Some(kind) = kind {
+            self.kind = Some(kind);
+            self.read(false, cx);
+        }
+    }
+
+    /// Reads the file from disk. Choices made stay with their conflicts;
+    /// one that isn't there any more takes its choice with it. `shown_anew`
+    /// redraws it even when it's the same.
+    fn read(&mut self, shown_anew: bool, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn(async move {
             if let Ok(Some(conflict)) = repository.submodule_conflict(&path) {
-                return (Err(conflict), false);
+                return (Status::Submodule(Box::new(conflict)), false);
             }
-            let segments = repository.read_conflicts(&path);
-            // Only a file with no markers left can hold one.
-            let remembered = segments
-                .as_ref()
-                .is_ok_and(|segments| !segments.iter().any(|s| matches!(s, Segment::Conflict(_))))
-                && repository.is_remembered_resolution(&path).unwrap_or(false);
-            (Ok(segments), remembered)
+            match repository.read_conflicts(&path) {
+                Ok(segments) => {
+                    // Only a file with no markers left can hold one.
+                    let remembered = conflicts_in(&segments).next().is_none()
+                        && repository.is_remembered_resolution(&path).unwrap_or(false);
+                    (Status::Ready(segments), remembered)
+                }
+                Err(error) => (Status::Failed(error.to_string().into()), false),
+            }
         });
         self.load = Some(cx.spawn(async move |this, cx| {
-            let (result, remembered) = task.await;
+            let (status, remembered) = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.remembered = remembered;
-                let result = match result {
-                    Ok(result) => result,
-                    Err(conflict) => {
-                        this.status = Status::Submodule(Box::new(conflict));
-                        this.resolutions.clear();
-                        this.editing = None;
-                        this.rebuild_menus(cx);
-                        cx.notify();
-                        return;
-                    }
-                };
-                match result {
-                    Ok(segments) => {
-                        let count = segments
-                            .iter()
-                            .filter(|s| matches!(s, Segment::Conflict(_)))
-                            .count();
-                        // Keep choices made before a reread of the same file.
-                        if !same || this.resolutions.len() != count {
-                            this.resolutions = vec![None; count];
-                            this.editing = None;
-                        }
-                        this.status = Status::Ready(segments);
-                    }
-                    Err(error) => {
-                        this.status = Status::Failed(error.to_string().into());
-                        this.editing = None;
-                    }
-                }
-                this.rebuild_menus(cx);
-                cx.notify();
+                this.adopt(status, remembered, shown_anew, cx);
             });
         }));
+    }
+
+    fn adopt(
+        &mut self,
+        status: Status,
+        remembered: bool,
+        shown_anew: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let conflicts: Vec<_> = match &status {
+            Status::Ready(segments) => conflicts_in(segments).collect(),
+            _ => Vec::new(),
+        };
+        // Redrawing closes an open menu, so not without a reason.
+        let waiting = self
+            .path
+            .as_ref()
+            .and_then(|path| self.aside.get(path))
+            .is_some_and(|aside| match_up(aside, &conflicts).iter().any(Option::is_some));
+        if !shown_anew && !waiting && status == self.status && remembered == self.remembered {
+            return;
+        }
+        self.remembered = remembered;
+        let shown = self.choices();
+        let aside = self
+            .path
+            .as_ref()
+            .and_then(|path| self.aside.remove(path))
+            .unwrap_or_default();
+        let places = match_up(&shown, &conflicts);
+        let mut resolutions = vec![None; conflicts.len()];
+        for (place, (_, choice)) in places.iter().zip(&shown) {
+            if let Some(at) = place {
+                resolutions[*at].clone_from(choice);
+            }
+        }
+        // Conflicts that aren't in the file now may be back in a moment: a
+        // tool may be writing it.
+        let mut later: Choices = Vec::new();
+        let editing = self.editing.take();
+        for (index, (place, (conflict, choice))) in places.iter().zip(&shown).enumerate() {
+            let edit = editing.as_ref().filter(|(at, _)| *at == index);
+            match (place, edit) {
+                (Some(at), Some((_, input))) => self.editing = Some((*at, input.clone())),
+                (Some(_), None) => {}
+                (None, edit) => {
+                    let typed = edit
+                        .map(|(_, input)| input.read(cx).value().to_string())
+                        .filter(|text| !bonsai_git::Conflict::has_markers(text))
+                        .map(|text| conflict.custom(&text));
+                    later.push((conflict.clone(), typed.or_else(|| choice.clone())));
+                }
+            }
+        }
+        if later.iter().all(|(_, choice)| choice.is_none()) {
+            later.clear();
+        }
+        let places = match_up(&aside, &conflicts);
+        for (place, (conflict, choice)) in places.into_iter().zip(aside) {
+            match place {
+                Some(at) if resolutions[at].is_none() => resolutions[at] = choice,
+                Some(_) => {}
+                None if later.iter().any(|(other, _)| *other == conflict) => {}
+                None => later.push((conflict, choice)),
+            }
+        }
+        if let Some(path) = &self.path
+            && !later.is_empty()
+        {
+            self.aside.insert(path.clone(), later);
+        }
+        self.resolutions = resolutions;
+        if self.editing.is_none() {
+            self.edit_error = None;
+        }
+        self.status = status;
+        self.rebuild_menus(cx);
         cx.notify();
     }
 
@@ -252,13 +408,7 @@ impl ConflictView {
         let Status::Ready(segments) = &self.status else {
             return None;
         };
-        segments
-            .iter()
-            .filter_map(|s| match s {
-                Segment::Conflict(conflict) => Some(conflict),
-                Segment::Common(_) => None,
-            })
-            .nth(index)
+        conflicts_in(segments).nth(index)
     }
 
     /// Opens conflict `index` for editing by hand, starting from what it
@@ -355,9 +505,15 @@ impl ConflictView {
             },
             path.display()
         );
+        self.saving = Some((name.clone().into(), path.clone(), self.choices()));
         self.model.update(cx, |model, cx| {
-            model.run(
+            model.run_with(
                 name,
+                UndoHints {
+                    backup: vec![path.clone()],
+                    settles: true,
+                    ..UndoHints::default()
+                },
                 move |repository| repository.write_resolution(&path, &segments, &resolutions),
                 cx,
             );
@@ -370,10 +526,7 @@ impl ConflictView {
             };
             let text = bonsai_git::resolve_conflicts(segments, &self.resolutions);
             let segments = bonsai_git::parse_conflicts(&text);
-            let left = segments
-                .iter()
-                .filter(|s| matches!(s, Segment::Conflict(_)))
-                .count();
+            let left = conflicts_in(&segments).count();
             self.status = Status::Ready(segments);
             self.resolutions = vec![None; left];
             self.rebuild_menus(cx);
@@ -416,27 +569,8 @@ impl ConflictView {
             return;
         };
         self.remembered = false;
-        if !self.listening {
-            self.listening = true;
-            cx.subscribe(&self.model, |this, _, event: &RepositoryEvent, cx| {
-                if let RepositoryEvent::OperationFinished { name, .. } = event
-                    && this.forgetting.as_ref().is_some_and(|(n, _)| n == name)
-                {
-                    let forgotten = this.forgetting.take().map(|(_, path)| path);
-                    // Only while the same file is still on screen.
-                    if this.shown
-                        && this.path == forgotten
-                        && let (Some(path), Some(kind)) = (this.path.clone(), this.kind)
-                    {
-                        this.show(path, kind, cx);
-                    }
-                }
-            })
-            .detach();
-        }
         let name: SharedString =
             format!("Forget the remembered resolution of {}", path.display()).into();
-        self.forgetting = Some((name.clone(), path.clone()));
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
@@ -456,7 +590,7 @@ impl ConflictView {
         let Some(path) = self.path.clone() else {
             return;
         };
-        let name = format!("Use {} for {}", short(&commit), path.display());
+        let name = format!("Use {} for {}", commit.short(), path.display());
         let note = NoteAfter::new(&name);
         cx.emit(note.clone());
         self.model.update(cx, |model, cx| {
@@ -507,8 +641,16 @@ impl ConflictView {
         let note = NoteAfter::new(&name);
         cx.emit(note.clone());
         self.model.update(cx, |model, cx| {
-            model.run(
+            model.run_with(
                 name,
+                UndoHints {
+                    backup: crate::changes::resolution_backup(
+                        model.repository(),
+                        std::slice::from_ref(&path),
+                    ),
+                    settles: true,
+                    ..UndoHints::default()
+                },
                 move |repository| {
                     let notes = repository.resolve_with_notes(&[path], side)?;
                     note.set((!notes.is_empty()).then(|| notes.join(" ")));
@@ -1325,11 +1467,6 @@ impl ConflictView {
     }
 }
 
-/// A commit's first seven characters, as Git abbreviates them.
-fn short(oid: &bonsai_git::Oid) -> &str {
-    oid.as_str().get(..7).unwrap_or(oid.as_str())
-}
-
 impl ConflictView {
     /// For a submodule both sides moved: each side's commit and the
     /// submodule's commits that have both, each to settle on.
@@ -1448,7 +1585,7 @@ impl ConflictView {
                                             .flex_shrink_0()
                                             .font_family(mono.clone())
                                             .text_color(c.muted_foreground)
-                                            .child(short(&commit.oid).to_owned()),
+                                            .child(commit.oid.short().to_owned()),
                                     )
                                     .child(
                                         div()

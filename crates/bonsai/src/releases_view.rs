@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::list_keys::{ListKeys, ListMove};
+use crate::ui::placeholder;
 use bonsai_providers::{AssetUpload, Provider, Release};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -20,11 +21,11 @@ use gpui_kit::{
 };
 
 use crate::{
-    activity_panel::ago,
     hosted::{
-        HostedEnv, parse_time, read_session,
+        HostedEnv, read_session,
         rows::{Row, Rows},
         watch::{REFRESH_AFTER, Watch, epoch_now},
+        when,
     },
     repository::RepositoryModel,
     ui::{
@@ -551,34 +552,6 @@ impl ReleasesView {
         }));
     }
 
-    fn placeholder(icon: LucideIcon, title: &str, detail: &str, cx: &App) -> AnyElement {
-        let c = &UiTheme::read(cx).colors;
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(8.))
-            .px(px(24.))
-            .py(px(48.))
-            .child(lucide(icon).size(px(22.)).text_color(c.muted_foreground))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .child(title.to_owned()),
-            )
-            .child(
-                div()
-                    .max_w(px(320.))
-                    .text_center()
-                    .text_sm()
-                    .text_color(c.muted_foreground)
-                    .child(detail.to_owned()),
-            )
-            .into_any_element()
-    }
-
     /// The selected release's notes and files. The pane is one list, so
     /// only the rows on screen are built and laid out: see [`DetailRow`].
     pub fn render_detail(view: &Entity<Self>, cx: &mut App) -> AnyElement {
@@ -588,7 +561,7 @@ impl ReleasesView {
                 || "Pick a release to see its notes and files.".to_owned(),
                 |(_, text)| text.to_string(),
             );
-            return Self::placeholder(LucideIcon::Package, "No release selected", &detail, cx);
+            return placeholder(LucideIcon::Package, "No release selected", &detail, cx);
         };
         let tag = release.tag.clone();
         let rows = Self::detail_rows(release);
@@ -1013,11 +986,6 @@ pub fn content_type(name: &str) -> &'static str {
     }
 }
 
-/// How long ago an RFC 3339 time was, or its date when it can't be read.
-pub(crate) fn when(text: &str) -> String {
-    parse_time(text).map_or_else(|| text.get(..10).unwrap_or(text).to_owned(), ago)
-}
-
 /// A size such as `4.2 MB`.
 #[must_use]
 pub fn file_size(bytes: u64) -> String {
@@ -1040,22 +1008,22 @@ impl Render for ReleasesView {
         let c = &theme.colors;
         let latest = self.latest().map(str::to_owned);
         let body = match &self.status {
-            Status::Loading if self.releases.is_empty() => Self::placeholder(
+            Status::Loading if self.releases.is_empty() => placeholder(
                 LucideIcon::Package,
                 "Reading releases…",
                 "The latest 30 releases show here.",
                 cx,
             ),
             Status::Unavailable(why) => {
-                Self::placeholder(LucideIcon::Package, "No releases here", why, cx)
+                placeholder(LucideIcon::Package, "No releases here", why, cx)
             }
-            Status::Failed(why) => Self::placeholder(
+            Status::Failed(why) => placeholder(
                 LucideIcon::TriangleExclamationPoint,
                 "Bonsai could not read releases",
                 why,
                 cx,
             ),
-            _ if self.releases.is_empty() => Self::placeholder(
+            _ if self.releases.is_empty() => placeholder(
                 LucideIcon::Package,
                 "No releases yet",
                 "Publish one from a tag: right-click it in the sidebar and pick Create Release….",

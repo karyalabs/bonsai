@@ -4,6 +4,7 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
+    fmt::Write as _,
     path::{Path, PathBuf},
 };
 
@@ -225,6 +226,46 @@ impl Repository {
         self.merge_with(revisions, mode, unrelated, MergeOptions::default())
     }
 
+    /// The message Git writes for merging `revisions`, when one of them is a
+    /// branch's full name: Git would put that in the message as it is.
+    fn merge_message(&self, revisions: &[&str]) -> Result<Option<String>> {
+        const HEADS: &str = "refs/heads/";
+        const REMOTES: &str = "refs/remotes/";
+        if !revisions
+            .iter()
+            .any(|r| r.starts_with(HEADS) || r.starts_with(REMOTES))
+        {
+            return Ok(None);
+        }
+        let mut list = String::new();
+        for revision in revisions {
+            let full = self
+                .run_git_unchecked(["rev-parse", "-q", "--symbolic-full-name", revision, "--"])?
+                .stdout_lossy();
+            let full = full.lines().next().unwrap_or_default().to_owned();
+            let what = if let Some(name) = full.strip_prefix(HEADS) {
+                format!("branch '{name}'")
+            } else if let Some(name) = full.strip_prefix(REMOTES) {
+                format!("remote-tracking branch '{name}'")
+            } else if let Some(name) = full.strip_prefix("refs/tags/") {
+                format!("tag '{name}'")
+            } else {
+                format!("commit '{revision}'")
+            };
+            let commit =
+                self.run_git(["rev-parse", "--verify", &format!("{revision}^{{commit}}")])?;
+            let _ = writeln!(list, "{}\t\t{what} of .", commit.stdout_lossy().trim());
+        }
+        let output = self.git().run(
+            &self
+                .git()
+                .command(["fmt-merge-msg", "--no-log"])
+                .cwd(self.root())
+                .stdin(list),
+        )?;
+        Ok(Some(output.stdout_lossy().trim().to_owned()))
+    }
+
     /// [`Self::merge_all`] with `options` on how to settle clashing lines
     /// and whether to commit.
     ///
@@ -291,6 +332,11 @@ impl Repository {
         }
         if options.ignore_space {
             args.extend(["-X".into(), "ignore-space-change".into()]);
+        }
+        if mode != MergeMode::Squash
+            && let Some(message) = self.merge_message(revisions)?
+        {
+            args.extend(["-m".into(), message.into()]);
         }
         if unrelated {
             args.push("--allow-unrelated-histories".into());

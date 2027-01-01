@@ -16,8 +16,8 @@ use gpui_kit::{
 
 use crate::{
     global_inbox::{GlobalInbox, ItemId, notification_key},
+    hosted::when,
     inbox_view::{subject_icon, subject_text},
-    releases_view::when,
     remote_browser::local_clones,
     ui::{
         button::{Button, ButtonSize, ButtonVariant},

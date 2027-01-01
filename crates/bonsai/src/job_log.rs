@@ -181,12 +181,6 @@ impl JobLog {
         &self.errors
     }
 
-    /// Whether a line reads as an error.
-    #[must_use]
-    pub fn is_error(&self, index: usize) -> bool {
-        self.lines[index].kind == LineKind::Error
-    }
-
     /// Each group's folding when the log opens: folded, unless it holds an
     /// error.
     #[must_use]

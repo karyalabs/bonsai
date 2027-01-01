@@ -28,14 +28,6 @@ pub struct SparseCheckout {
 }
 
 impl Repository {
-    fn sparse_git<I, S>(&self, args: I) -> Result<crate::Output>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<std::ffi::OsString>,
-    {
-        self.git().run(&self.git().command(args).cwd(self.root()))
-    }
-
     /// The working tree's sparse checkout, read from `core.sparseCheckout`
     /// and `git sparse-checkout list`.
     pub fn sparse_checkout(&self) -> Result<SparseCheckout> {
@@ -65,7 +57,7 @@ impl Repository {
                 .is_ok_and(|output| output.stdout_lossy().trim() == "true")
         };
         let cone = flag("core.sparseCheckoutCone");
-        let list = self.sparse_git(["sparse-checkout", "list"])?;
+        let list = self.run_git(["sparse-checkout", "list"])?;
         let text = list.stdout_lossy();
         Ok(SparseCheckout {
             enabled,
@@ -145,7 +137,7 @@ impl Repository {
                 "--cone".to_owned(),
             ];
             init.extend(index_flag);
-            self.sparse_git(init)?;
+            self.run_git(init)?;
         }
         args.push("--".to_owned());
         args.extend(without_nested(folders));
@@ -182,7 +174,7 @@ impl Repository {
     /// files that is left out whole. A folder Git doesn't track, such as
     /// build output at the top, stays whatever is chosen.
     fn ignored_outside(&self, folders: &[String]) -> Result<Vec<String>> {
-        let ignored = self.sparse_git([
+        let ignored = self.run_git([
             "ls-files",
             "--others",
             "--ignored",
@@ -206,7 +198,7 @@ impl Repository {
                 *known
             } else {
                 let listed =
-                    self.sparse_git(["--literal-pathspecs", "ls-files", "-z", "--", folder])?;
+                    self.run_git(["--literal-pathspecs", "ls-files", "-z", "--", folder])?;
                 let found = !listed.stdout.is_empty();
                 tracked.insert(folder.to_owned(), found);
                 found
@@ -220,7 +212,7 @@ impl Repository {
 
     /// Checks every file out again and turns sparse checkout off.
     pub fn disable_sparse_checkout(&self) -> Result<()> {
-        self.sparse_git(["sparse-checkout", "disable"])?;
+        self.run_git(["sparse-checkout", "disable"])?;
         Ok(())
     }
 
@@ -238,7 +230,7 @@ impl Repository {
     /// The folders in a tree, leaving out submodules: sparse checkout
     /// never removes those.
     fn folders_in(&self, tree: &str) -> Result<Vec<String>> {
-        let output = self.sparse_git(["ls-tree", "-d", "-z", tree])?;
+        let output = self.run_git(["ls-tree", "-d", "-z", tree])?;
         Ok(output
             .stdout_lossy()
             .split('\0')

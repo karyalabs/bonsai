@@ -6,6 +6,7 @@ use bonsai_git::{ChangeKind, Head, Snapshot};
 use gpui_icons::LucideIcon;
 
 use super::tools_hub;
+use crate::words::plural;
 use crate::{commands::COMMANDS, ui::command::CommandItem};
 
 /// The prefix of a suggestion's palette value; the rest is the command's ID.
@@ -22,14 +23,6 @@ fn suggest(command: &'static str, label: impl Into<String>) -> Suggestion {
     Suggestion {
         command,
         label: label.into(),
-    }
-}
-
-fn plural(n: usize, one: &str, many: &str) -> String {
-    if n == 1 {
-        format!("1 {one}")
-    } else {
-        format!("{n} {many}")
     }
 }
 
@@ -134,6 +127,23 @@ pub fn suggestions(snapshot: Option<&Snapshot>, hosted: bool) -> Vec<Suggestion>
     out
 }
 
+/// What to do once every conflict of the operation in progress is resolved.
+#[must_use]
+pub fn continue_suggestion(snapshot: Option<&Snapshot>) -> Suggestion {
+    use bonsai_git::InProgress;
+    suggest(
+        "repository.continue",
+        match snapshot.and_then(|s| s.operation) {
+            Some(InProgress::Merge) => "Finish the merge",
+            Some(InProgress::Rebase) => "Continue the rebase",
+            Some(InProgress::ApplyMailbox) => "Continue applying patches",
+            Some(InProgress::CherryPick) => "Continue the cherry-pick",
+            Some(InProgress::Revert) => "Continue the revert",
+            Some(InProgress::Bisect) | None => "Continue",
+        },
+    )
+}
+
 /// The icon a command shows in the palette.
 #[must_use]
 pub fn command_icon(id: &str) -> Option<LucideIcon> {
@@ -152,6 +162,19 @@ pub fn command_icon(id: &str) -> Option<LucideIcon> {
         "file.close-tab" => LucideIcon::X,
         "edit.undo" => LucideIcon::Undo2,
         "edit.redo" => LucideIcon::Redo2,
+        "edit.find" => LucideIcon::Search,
+        "repository.stage-all" => LucideIcon::ListPlus,
+        "repository.unstage-all" => LucideIcon::ListMinus,
+        "repository.discard-all" => LucideIcon::Trash2,
+        "repository.amend" => LucideIcon::Pencil,
+        "repository.merge" => LucideIcon::GitMerge,
+        "repository.rebase" => LucideIcon::GitPullRequestArrow,
+        "repository.new-tag" => LucideIcon::Tag,
+        "repository.add-remote" => LucideIcon::CloudCog,
+        "repository.apply-latest-stash" => LucideIcon::PackageOpen,
+        "repository.continue" => LucideIcon::Play,
+        "repository.skip" => LucideIcon::SkipForward,
+        "repository.abort" => LucideIcon::CircleX,
         "view.toggle-sidebar" => LucideIcon::PanelLeft,
         "view.changes" => LucideIcon::FilePen,
         "view.history" => LucideIcon::GitGraph,

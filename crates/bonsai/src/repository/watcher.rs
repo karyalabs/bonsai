@@ -26,21 +26,26 @@ impl Watcher {
         cx: &mut Context<RepositoryModel>,
     ) -> Option<Self> {
         let (sender, mut receiver) = mpsc::unbounded::<Vec<PathBuf>>();
-        let git_dir = repository.git_dir().to_path_buf();
-        let filter_dir = git_dir.clone();
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        // A linked worktree's branches, remotes and config are in the
+        // repository it belongs to, which also holds its own git dir.
+        let common = real(&repository.common_dir());
+        let places = Places {
+            root: real(repository.root()),
+            git_dir: common.clone(),
+        };
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                // Linux also reports reads, which a refresh is full of.
                 if let Ok(event) = event
-                    && event
-                        .paths
-                        .iter()
-                        .any(|path| is_relevant(path, &filter_dir))
+                    && !event.kind.is_access()
+                    && event.paths.iter().any(|path| places.is_relevant(path))
                 {
                     // Work tree files that changed, for local history.
                     let work_tree: Vec<PathBuf> = event
                         .paths
                         .iter()
-                        .filter(|path| !path.starts_with(&filter_dir))
+                        .filter(|path| !places.in_git_dir(path))
                         .cloned()
                         .collect();
                     let _ = sender.unbounded_send(work_tree);
@@ -50,9 +55,25 @@ impl Watcher {
         watcher
             .watch(repository.root(), RecursiveMode::Recursive)
             .ok()?;
-        if !git_dir.starts_with(repository.root()) {
-            // A linked worktree's git dir lives elsewhere.
+        let git_dir = real(repository.git_dir());
+        if !git_dir.starts_with(real(repository.root())) {
+            // A linked worktree's, or a submodule's.
             watcher.watch(&git_dir, RecursiveMode::Recursive).ok()?;
+        }
+        if common != git_dir {
+            // Not all of it: a bare repository can hold its worktrees, and
+            // what is built in the others is nothing to this one.
+            watcher.watch(&common, RecursiveMode::NonRecursive).ok()?;
+            for (dir, mode) in [
+                ("refs", RecursiveMode::Recursive),
+                ("reftable", RecursiveMode::Recursive),
+                ("worktrees", RecursiveMode::NonRecursive),
+            ] {
+                let dir = common.join(dir);
+                if dir.is_dir() {
+                    watcher.watch(&dir, mode).ok()?;
+                }
+            }
         }
 
         let task = cx.spawn(async move |this, cx| {
@@ -84,6 +105,30 @@ impl Watcher {
 /// How many changed paths a batch keeps for local history.
 const TOUCHED_SAMPLE: usize = 512;
 
+/// Where a repository's files are, with links resolved as events have them.
+struct Places {
+    root: PathBuf,
+    /// The git dir its worktrees share.
+    git_dir: PathBuf,
+}
+
+impl Places {
+    /// A worktree can be inside the bare repository it belongs to, and its
+    /// files aren't Git's own.
+    fn in_git_dir(&self, path: &Path) -> bool {
+        let inside = self.root != self.git_dir && self.root.starts_with(&self.git_dir);
+        path.starts_with(&self.git_dir) && !(inside && path.starts_with(&self.root))
+    }
+
+    fn is_relevant(&self, path: &Path) -> bool {
+        if self.in_git_dir(path) {
+            is_relevant(path, &self.git_dir)
+        } else {
+            path.extension().is_none_or(|ext| ext != "lock")
+        }
+    }
+}
+
 /// Object writes and lock files never change what a snapshot shows by
 /// themselves; the ref or index update that follows does.
 fn is_relevant(path: &Path, git_dir: &Path) -> bool {
@@ -91,6 +136,19 @@ fn is_relevant(path: &Path, git_dir: &Path) -> bool {
         return false;
     }
     if let Ok(inside) = path.strip_prefix(git_dir) {
+        if is_test_run(inside) {
+            return false;
+        }
+        // A linked worktree's own folder holds what a git dir does.
+        let mut parts = inside.components();
+        let inside = match (parts.next(), parts.next()) {
+            (Some(first), Some(_))
+                if first.as_os_str() == "worktrees" && parts.as_path() != Path::new("") =>
+            {
+                parts.as_path()
+            }
+            _ => inside,
+        };
         let first: PathBuf = inside.components().take(1).collect();
         let Some(first) = first.to_str() else {
             return true;
@@ -159,6 +217,16 @@ mod tests {
             Path::new("/r/.git/worktrees/feature/HEAD"),
             git_dir
         ));
+        // What a linked worktree keeps to itself, as in the main one.
+        for (path, relevant) in [
+            ("index", true),
+            ("logs/HEAD", false),
+            ("bonsai-history-42.index", false),
+            ("bonsai/test-results/ab12/cd34", false),
+        ] {
+            let path = Path::new("/r/.git/worktrees/feature").join(path);
+            assert_eq!(is_relevant(&path, git_dir), relevant, "{path:?}");
+        }
         assert!(is_relevant(
             Path::new("/r/.git/bonsai/got-stashes"),
             git_dir
@@ -191,5 +259,75 @@ mod tests {
         ));
         assert!(is_relevant(Path::new("/r/.git/refs/pull/7/head"), git_dir));
         assert!(is_relevant(Path::new("/r/.git/packed-refs"), git_dir));
+    }
+
+    #[test]
+    fn a_worktree_inside_its_bare_repository_has_files_of_its_own() {
+        let places = super::Places {
+            root: "/r.git/main".into(),
+            git_dir: "/r.git".into(),
+        };
+        for path in ["/r.git/main/a.txt", "/r.git/main/logs/a.txt"] {
+            assert!(!places.in_git_dir(Path::new(path)), "{path}");
+            assert!(places.is_relevant(Path::new(path)), "{path}");
+        }
+        assert!(places.in_git_dir(Path::new("/r.git/refs/heads/main")));
+        assert!(!places.is_relevant(Path::new("/r.git/objects/ab/cdef")));
+        // A bare repository opened by itself is all git dir.
+        let bare = super::Places {
+            root: "/r.git".into(),
+            git_dir: "/r.git".into(),
+        };
+        assert!(!bare.is_relevant(Path::new("/r.git/logs/HEAD")));
+    }
+
+    /// A branch made or fetched elsewhere lands in the main repository's
+    /// git dir, which a linked worktree isn't in.
+    #[gpui_kit::test]
+    fn a_linked_worktree_sees_the_shared_refs_change(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let git = bonsai_git::Git::locate(None).unwrap();
+        let main = dir.path().join("main");
+        let linked = dir.path().join("linked");
+        bonsai_git::Repository::init(&git, &main, Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            git.run(&git.command(args.iter().copied()).cwd(&main))
+                .unwrap();
+        };
+        run(&["config", "user.name", "Ada"]);
+        run(&["config", "user.email", "ada@example.com"]);
+        run(&[
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-m",
+            "base",
+        ]);
+        run(&["worktree", "add", "-q", linked.to_str().unwrap()]);
+        let repository = bonsai_git::Repository::open(&git, &linked).unwrap();
+        let model = cx.new(|cx| super::RepositoryModel::new(repository, true, cx));
+        cx.run_until_parked();
+        run(&["branch", "made-elsewhere"]);
+        let started = std::time::Instant::now();
+        loop {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+            let seen = model.read_with(cx, |model, _| {
+                let branches = &model.snapshot().unwrap().branches;
+                branches.iter().any(|b| b.name == "made-elsewhere")
+            });
+            if seen {
+                break;
+            }
+            assert!(
+                started.elapsed().as_secs() < 20,
+                "the new branch never showed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }

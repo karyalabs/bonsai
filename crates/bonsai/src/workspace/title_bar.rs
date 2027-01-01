@@ -309,7 +309,13 @@ impl Workspace {
                     this.child(format!("↓{}", branch.behind))
                 });
             bar_button("titlebar.branch", branch.describe(), false, &theme)
-                .on_click(cx.listener(|this, _, window, cx| this.show_branch_picker(window, cx)))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.show_branch_picker(
+                        super::branch_picker::BranchPurpose::Switch,
+                        window,
+                        cx,
+                    );
+                }))
                 .child(
                     div()
                         .flex()

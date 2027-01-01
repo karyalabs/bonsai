@@ -6,6 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use crate::file_mode::{is_executable, set_mode_bit as set_executable};
 use crate::{Error, Repository, Result};
 
 /// One config value: what this repository sets, and what it would inherit
@@ -197,16 +199,7 @@ fn config_value(list: &str, key: &str) -> ConfigValue {
 }
 
 impl Repository {
-    fn config_git<I, S>(&self, args: I) -> Result<crate::Output>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<std::ffi::OsString>,
-    {
-        self.git()
-            .run_unchecked(&self.git().command(args).cwd(self.root()))
-    }
-
-    /// [`Self::config_git`], kept out of the activity log: settings can
+    /// [`Self::run_git_unchecked`], kept out of the activity log: settings can
     /// hold passwords and tokens.
     fn private_config_git<I, S>(&self, args: I) -> Result<crate::Output>
     where
@@ -302,7 +295,7 @@ impl Repository {
         // Leave a style the user set alone unless the choice changed: a
         // hand-set diff3 stays diff3, and an odd value isn't replaced.
         let current = self
-            .config_git(["config", "--local", "--get", "merge.conflictStyle"])?
+            .run_git_unchecked(["config", "--local", "--get", "merge.conflictStyle"])?
             .stdout_lossy();
         let current = Some(current.trim()).filter(|v| !v.is_empty());
         if edit.show_base != current.map(shows_base) {
@@ -323,7 +316,8 @@ impl Repository {
     /// Whether Git's scheduled maintenance includes this repository.
     #[must_use]
     pub fn is_maintained(&self) -> bool {
-        let Ok(output) = self.config_git(["config", "--global", "--get-all", "maintenance.repo"])
+        let Ok(output) =
+            self.run_git_unchecked(["config", "--global", "--get-all", "maintenance.repo"])
         else {
             return false;
         };
@@ -355,8 +349,8 @@ impl Repository {
     /// Sets `key` in this repository's config, or removes it.
     pub fn set_local_config(&self, key: &str, value: Option<&str>) -> Result<()> {
         let output = match value {
-            Some(value) => self.config_git(["config", "--local", key, value])?,
-            None => self.config_git(["config", "--local", "--unset-all", key])?,
+            Some(value) => self.run_git_unchecked(["config", "--local", key, value])?,
+            None => self.run_git_unchecked(["config", "--local", "--unset-all", key])?,
         };
         // 5: there was nothing to unset.
         match output.status.code() {
@@ -371,7 +365,7 @@ impl Repository {
 
     /// The folder Git runs hooks from, honouring `core.hooksPath`.
     pub fn hooks_dir(&self) -> Result<PathBuf> {
-        let output = self.config_git(["rev-parse", "--git-path", "hooks"])?;
+        let output = self.run_git_unchecked(["rev-parse", "--git-path", "hooks"])?;
         let path = PathBuf::from(output.stdout_lossy().trim());
         Ok(if path.is_absolute() {
             path
@@ -386,13 +380,14 @@ impl Repository {
     /// Also true for a hook file that is a link to somewhere else, and
     /// when Git can't say where its folder is.
     fn hooks_shared(&self, hooks_dir: &Path) -> bool {
-        let common =
-            match self.config_git(["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
-                Ok(output) if output.status.success() => {
-                    PathBuf::from(output.stdout_lossy().trim())
-                }
-                _ => return true,
-            };
+        let common = match self.run_git_unchecked([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ]) {
+            Ok(output) if output.status.success() => PathBuf::from(output.stdout_lossy().trim()),
+            _ => return true,
+        };
         if common.as_os_str().is_empty() {
             return true;
         }
@@ -440,28 +435,9 @@ fn list_hooks(dir: &Path) -> Vec<Hook> {
     hooks
 }
 
-#[cfg(unix)]
-fn is_executable(metadata: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    metadata.permissions().mode() & 0o111 != 0
-}
-
 #[cfg(not(unix))]
 fn is_executable(_: &std::fs::Metadata) -> bool {
     true
-}
-
-#[cfg(unix)]
-fn set_executable(path: &Path, executable: bool) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut permissions = std::fs::metadata(path)?.permissions();
-    let mode = permissions.mode();
-    permissions.set_mode(if executable {
-        mode | ((mode & 0o444) >> 2)
-    } else {
-        mode & !0o111
-    });
-    std::fs::set_permissions(path, permissions)
 }
 
 #[cfg(not(unix))]

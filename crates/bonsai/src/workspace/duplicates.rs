@@ -52,10 +52,6 @@ pub struct DuplicatesDialog {
 
 impl EventEmitter<DuplicatesEvent> for DuplicatesDialog {}
 
-fn short(oid: &bonsai_git::Oid) -> &str {
-    &oid.as_str()[..7.min(oid.as_str().len())]
-}
-
 impl DuplicatesDialog {
     pub fn new(model: Entity<RepositoryModel>, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
@@ -247,11 +243,11 @@ impl Render for DuplicatesDialog {
                             .copies
                             .iter()
                             .skip(1)
-                            .map(|copy| short(&copy.oid))
+                            .map(|copy| copy.oid.short())
                             .collect::<Vec<_>>()
                             .join(", ");
                         let hashes =
-                            format!("keeps {}, removes {extra}", short(&group.copies[0].oid));
+                            format!("keeps {}, removes {extra}", group.copies[0].oid.short());
                         div()
                             .id(("duplicates.row", index))
                             .flex()
@@ -288,7 +284,7 @@ impl Render for DuplicatesDialog {
                             can_remove = true;
                             format!(
                                 "Bonsai takes the branch back to {}, before the merge that brought the copies in. Files stay exactly as they are and no commit is rewritten.",
-                                short(keep)
+                                keep.short()
                             )
                         }
                         DuplicateFix::Rebuild => {
@@ -308,8 +304,8 @@ impl Render for DuplicatesDialog {
                     body = body.child(div().text_xs().text_color(muted).child(format!(
                         "“{}” is on the branch twice ({} and {}) but changes different things each time, usually from a conflict resolved while rebasing.",
                         first.summary,
-                        short(&first.oid),
-                        short(&second.oid)
+                        first.oid.short(),
+                        second.oid.short()
                     )));
                 }
             }

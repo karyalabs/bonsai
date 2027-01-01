@@ -390,6 +390,14 @@ pub struct DiffPane {
     whitespace: Whitespace,
     /// The patch on screen, for building partial patches from a selection.
     patch: Option<String>,
+    /// The diff was asked for whatever its size.
+    any_size: bool,
+    /// The next load leaves the pane as it is when it reads the same diff.
+    keep_same: bool,
+    /// What the last load read is on screen.
+    loaded: bool,
+    /// A file was edited while a load was reading: load once more.
+    load_again: bool,
     /// The shown commit's message, people and signature.
     details: Option<CommitDetails>,
     discard: DialogHandle,
@@ -592,7 +600,7 @@ impl DiffPane {
             // Work tree diffs follow the files; commit diffs change only
             // when a shallow clone gains the parents they compare with.
             let reload = match event {
-                RepositoryEvent::SnapshotChanged => matches!(
+                RepositoryEvent::SnapshotChanged | RepositoryEvent::FilesEdited => matches!(
                     this.target,
                     Some(
                         DiffTarget::Unstaged(_)
@@ -620,8 +628,15 @@ impl DiffPane {
                 }
                 RepositoryEvent::OperationFinished { .. } => false,
             };
-            if reload {
-                this.load(false, cx);
+            if reload && matches!(event, RepositoryEvent::FilesEdited) && !this.loaded {
+                // Let the load that's going finish, or a file that keeps
+                // changing would keep the pane from showing anything.
+                this.load_again = true;
+            } else if reload {
+                // Another file's edit leaves this diff, and what's selected
+                // in it, alone.
+                this.keep_same = matches!(event, RepositoryEvent::FilesEdited);
+                this.load(this.any_size, cx);
             }
             if matches!(event, RepositoryEvent::SnapshotChanged) && this.resolution {
                 this.follow_resolution(cx);
@@ -652,6 +667,10 @@ impl DiffPane {
             pattern_editor: None,
             pattern_error: None,
             loaded_remerge: false,
+            any_size: false,
+            keep_same: false,
+            loaded: false,
+            load_again: false,
             model,
             state,
             target: None,
@@ -1256,6 +1275,10 @@ impl DiffPane {
     }
 
     fn load(&mut self, any_size: bool, cx: &mut Context<Self>) {
+        self.load_again = false;
+        let loaded = std::mem::take(&mut self.loaded);
+        let keep_same = std::mem::take(&mut self.keep_same) && loaded;
+        self.any_size = any_size;
         self.generation += 1;
         let generation = self.generation;
         if let Some(DiffTarget::Commit(oid)) = self.target.clone() {
@@ -1387,16 +1410,15 @@ impl DiffPane {
                             Vec::new()
                         };
                         // Git converts each side by its own path.
-                        let mut paths: Vec<PathBuf> = Vec::new();
-                        for file in &files {
-                            let new = PathBuf::from(file.path().as_ref());
-                            let old = file.original_path().map(|p| PathBuf::from(p.as_ref()));
-                            for path in std::iter::once(new).chain(old) {
-                                if !paths.contains(&path) {
-                                    paths.push(path);
-                                }
-                            }
-                        }
+                        let mut seen = HashSet::new();
+                        let paths: Vec<PathBuf> = files
+                            .iter()
+                            .flat_map(|file| {
+                                std::iter::once(file.path()).chain(file.original_path())
+                            })
+                            .filter(|path| seen.insert(path.to_string()))
+                            .map(|path| PathBuf::from(path.as_ref()))
+                            .collect();
                         // Unsure means converted: a converted patch can't
                         // be applied back.
                         let converted =
@@ -1456,6 +1478,28 @@ impl DiffPane {
             let (details, stash_time) = details.await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
+                    return;
+                }
+                this.loaded = true;
+                if this.load_again {
+                    this.keep_same = true;
+                    let again = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = again.update(cx, |this, cx| {
+                            if this.generation == generation {
+                                this.load(any_size, cx);
+                            }
+                        });
+                    });
+                }
+                if keep_same
+                    && this.status == PaneStatus::Ready
+                    && let Ok(Ok((_, patch, (_, _, _, _, moved, _)))) = &result
+                    && this.patch.as_ref() == Some(patch)
+                {
+                    // A search for these that was going ended with this load.
+                    this.moved = Arc::new(moved.clone());
+                    cx.notify();
                     return;
                 }
                 this.details = details;
@@ -2649,6 +2693,9 @@ impl DiffPane {
             cx.notify();
             return;
         };
+        if self.refuse_unreadable(&partial, cx) {
+            return;
+        }
         self.error = None;
         if intent.action.as_ref() == "remove" {
             if let Some(DiffTarget::Commit(oid)) = self.target.clone() {
@@ -2704,6 +2751,35 @@ impl DiffPane {
         partial_patch(self.patch.as_deref()?, range.path(), from, to, mode)
     }
 
+    /// Text the diff couldn't read as UTF-8 shows as replacement characters,
+    /// and a patch of them would write those into the file.
+    fn refuse_unreadable(&mut self, partial: &str, cx: &mut Context<Self>) -> bool {
+        let shows = |line: &str| line.contains(char::REPLACEMENT_CHARACTER);
+        // A file that is UTF-8 on disk can hold that character itself.
+        let paths = match &self.target {
+            Some(DiffTarget::Unstaged(paths)) => paths.as_slice(),
+            Some(DiffTarget::Untracked(path)) => std::slice::from_ref(path),
+            _ => &[],
+        };
+        let root = self.model.read(cx).repository().root();
+        let on_disk = !paths.is_empty()
+            && paths.iter().all(|path| {
+                std::fs::read(root.join(path))
+                    .is_ok_and(|bytes| std::str::from_utf8(&bytes).is_ok())
+            });
+        let unreadable = partial
+            .lines()
+            .any(|line| (line.starts_with('-') || !on_disk) && shows(line));
+        if unreadable {
+            self.error = Some(
+                "Some of these lines may not be UTF-8 text, so Bonsai can't take only them. Stage or discard the whole file instead."
+                    .into(),
+            );
+            cx.notify();
+        }
+        unreadable
+    }
+
     fn apply(&mut self, partial: String, mode: ApplyMode, cx: &mut Context<Self>) {
         let name = match mode {
             ApplyMode::Stage => "Stage lines",
@@ -2718,8 +2794,7 @@ impl DiffPane {
         };
         let hints = UndoHints {
             backup,
-            reset: None,
-            irreversible: false,
+            ..UndoHints::default()
         };
         self.model.update(cx, |model, cx| {
             model.run_with(
@@ -2754,6 +2829,9 @@ impl DiffPane {
             cx.notify();
             return;
         };
+        if self.refuse_unreadable(&stage, cx) {
+            return;
+        }
         self.error = None;
         let path = PathBuf::from(range.path().as_ref());
         let file = path.file_name().map_or_else(
@@ -2765,8 +2843,7 @@ impl DiffPane {
         // Git won't pop a stash into a file with other changes.
         let hints = UndoHints {
             backup: vec![path],
-            reset: None,
-            irreversible: false,
+            ..UndoHints::default()
         };
         self.model.update(cx, |model, cx| {
             model.run_with(
@@ -2823,8 +2900,7 @@ impl DiffPane {
     fn revert(&mut self, partial: String, mode: ApplyMode, path: PathBuf, cx: &mut Context<Self>) {
         let hints = UndoHints {
             backup: vec![path],
-            reset: None,
-            irreversible: false,
+            ..UndoHints::default()
         };
         let (name, conflict) = if mode == ApplyMode::Apply {
             ("Apply lines", APPLY_CONFLICT)
@@ -5789,6 +5865,64 @@ index 0000000..2222222
     }
 
     #[gpui_kit::test]
+    fn lines_that_are_not_utf8_are_never_written_by_part(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+            full.extend_from_slice(args);
+            git.run(&git.command(full).cwd(dir.path()))
+                .unwrap()
+                .stdout_lossy()
+        };
+        let path = dir.path().join("latin1.txt");
+        std::fs::write(&path, b"one\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "Start"]);
+        let text = b"one\ncaf\xe9\n";
+        std::fs::write(&path, text).unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["latin1.txt".into()])),
+                "latin1.txt".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let cx = cx.add_empty_window();
+        for action in ["stage", "stash"] {
+            cx.update(|window, cx| {
+                pane.update(cx, |pane, cx| {
+                    let range = DiffLineRange::new("latin1.txt", DiffSide::Modified, 2, 2);
+                    pane.error = None;
+                    pane.act(
+                        &DiffIntent {
+                            action: action.into(),
+                            path: "latin1.txt".into(),
+                            range: Some(range),
+                        },
+                        window,
+                        cx,
+                    );
+                    assert!(
+                        pane.error.as_ref().is_some_and(|e| e.contains("UTF-8")),
+                        "{action}: {:?}",
+                        pane.error
+                    );
+                });
+            });
+            cx.run_until_parked();
+            assert_eq!(std::fs::read(&path).unwrap(), text);
+            assert_eq!(run(&["diff", "--cached", "--name-only"]), "");
+            assert_eq!(run(&["stash", "list"]), "");
+        }
+    }
+
+    #[gpui_kit::test]
     fn shows_how_a_merge_resolved_its_conflicts(cx: &mut TestAppContext) {
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
@@ -6437,6 +6571,110 @@ index 0000000..2222222
         pane.update_in(cx, |pane, window, cx| pane.act(&intent(4), window, cx));
         cx.run_until_parked();
         assert_eq!(error.borrow().as_deref(), Some(REVERT_CONFLICT));
+    }
+
+    #[gpui_kit::test]
+    fn follows_a_changed_file_as_it_is_edited_and_staged_again(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            git.run(&git.command(args.iter().copied()).cwd(dir.path()))
+                .unwrap();
+        };
+        run(&["config", "user.name", "Ada"]);
+        run(&["config", "user.email", "ada@example.com"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        write("f.txt", "a\n");
+        write("g.txt", "a\n");
+        run(&["add", "."]);
+        run(&["commit", "-qm", "base"]);
+        write("f.txt", "a\nfirst\n");
+        write("g.txt", "a\nfirst\n");
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (pane, cx) = cx.add_window_view(|_, cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["f.txt".into()])),
+                "f.txt".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let refresh = |cx: &mut gpui_kit::VisualTestContext| {
+            model.update(cx, RepositoryModel::refresh);
+            cx.run_until_parked();
+            pane.read_with(cx, |pane, _| pane.patch.clone().unwrap_or_default())
+        };
+        assert!(refresh(cx).contains("+first"));
+
+        // Still one modified file, so the status is the same.
+        write("f.txt", "a\nsecond try\n");
+        assert!(refresh(cx).contains("+second try"));
+
+        // Another file's edit leaves the files on screen as they are.
+        let state = pane.read_with(cx, |pane, _| pane.state.clone());
+        let loads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _sets = cx.update({
+            let loads = loads.clone();
+            |_, cx| cx.observe(&state, move |_, _| loads.set(loads.get() + 1))
+        });
+        write("g.txt", "a\nsecond try\n");
+        let patch = refresh(cx);
+        assert!(patch.contains("+second try") && !patch.contains("g.txt"));
+        assert_eq!(loads.get(), 0);
+
+        // Staged, edited, staged again: each time only the index differs.
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Staged(vec!["f.txt".into()])),
+                "f.txt".into(),
+                cx,
+            );
+        });
+        run(&["add", "f.txt"]);
+        assert!(refresh(cx).contains("+second try"));
+        write("f.txt", "a\nthird\n");
+        run(&["add", "f.txt"]);
+        assert!(refresh(cx).contains("+third"));
+    }
+
+    /// Each edit used to start the load over, so a file written to without
+    /// a pause was never shown.
+    #[gpui_kit::test]
+    fn shows_a_file_that_keeps_changing(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "a\n").unwrap();
+        git.run(&git.command(["add", "."]).cwd(dir.path())).unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (pane, cx) = cx.add_window_view(|_, cx| DiffPane::new(model.clone(), cx));
+        cx.run_until_parked();
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["f.txt".into()])),
+                "f.txt".into(),
+                cx,
+            );
+        });
+        let mut shown = false;
+        for n in 0..50 {
+            std::fs::write(&file, format!("a\nedit {n}\n")).unwrap();
+            model.update(cx, |_, cx| cx.emit(RepositoryEvent::FilesEdited));
+            cx.executor().tick();
+            shown |= pane.read_with(cx, |pane, _| pane.patch.is_some());
+        }
+        assert!(shown);
+        // And ends with the last edit.
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert!(pane.patch.as_ref().unwrap().contains("+edit 49"));
+        });
     }
 
     #[gpui_kit::test]

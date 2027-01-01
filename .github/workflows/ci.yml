@@ -16,7 +16,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  CARGO_INCREMENTAL: "0"
+  # The self-hosted runners keep target/, so a pull request's next push only
+  # rebuilds what changed. main and the merge queue build without it.
+  CARGO_INCREMENTAL: ${{ github.event_name == 'pull_request' && '1' || '0' }}
   CARGO_TERM_COLOR: always
 
 # Jobs run on Karya's self-hosted runners when the organization variables
@@ -25,6 +27,7 @@ env:
 jobs:
   macos:
     runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.KARYA_MACOS_RUNNER || '"macos-15"') }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,11 +56,14 @@ jobs:
       # before a release. Label a pull request `macos-tests` to run them
       # here sooner.
       - if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos-tests')
-        run: cargo test --workspace --locked --features bonsai/runtime_shaders
+        run: script/ci/install_git_lfs.sh
+      - if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos-tests')
+        run: script/ci/mac_tests.sh --workspace --locked --features bonsai/runtime_shaders
 
   app:
     # Bonsai's own tests (GPUI's test context, no window) on Linux.
     runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.KARYA_LINUX_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,7 +83,8 @@ jobs:
       # Git settings (signing, hooks, rebase options) out of them;
       # each test sets the identity it needs.
       - run: git --version
-      - run: cargo test --locked -p bonsai --features bonsai/runtime_shaders
+      - run: script/ci/install_git_lfs.sh
+      - run: cargo test --locked --no-fail-fast -p bonsai --features bonsai/runtime_shaders
         env:
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_NOSYSTEM: "1"
@@ -85,6 +92,7 @@ jobs:
   core:
     # The GPUI-free crates also build and test on Linux, which is quicker.
     runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.KARYA_LINUX_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -103,4 +111,5 @@ jobs:
       # The version in Cargo.toml must have release notes in CHANGELOG.md,
       # so a version bump can't merge without them.
       - run: ./script/release_notes.sh --check
-      - run: cargo test --locked -p bonsai-git -p bonsai-graph -p bonsai-providers -p bonsai-keychain
+      - run: script/ci/install_git_lfs.sh
+      - run: cargo test --locked --no-fail-fast -p bonsai-git -p bonsai-graph -p bonsai-providers -p bonsai-keychain

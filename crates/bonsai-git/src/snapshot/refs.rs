@@ -5,7 +5,7 @@ use super::{Branch, Oid, PushTarget, RemoteBranch, Tag, Tracking};
 /// Fields separated by U+001F, one ref per line. Ref names cannot contain
 /// either character.
 pub(crate) const FORMAT: &str = "--format=%(refname)%1f%(objectname)%1f%(objecttype)%1f\
-%(*objectname)%1f%(upstream)%1f%(upstream:track,nobracket)%1f%(HEAD)%1f%(symref)%1f\
+%(*objectname)%1f%(upstream)%1f%(HEAD)%1f%(symref)%1f\
 %(upstream:remotename)%1f%(push:remotename)";
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -13,6 +13,9 @@ pub(crate) struct Refs {
     pub branches: Vec<Branch>,
     pub remote_branches: Vec<RemoteBranch>,
     pub tags: Vec<Tag>,
+    /// The full ref names of the upstreams that branches have, with the
+    /// branch's place in `branches`.
+    pub upstreams: Vec<(usize, String)>,
     /// Each remote's default branch, from `refs/remotes/<remote>/HEAD`.
     pub remote_heads: std::collections::BTreeMap<String, String>,
 }
@@ -27,7 +30,6 @@ pub(crate) fn parse(output: &str) -> Refs {
             kind,
             peeled,
             upstream,
-            track,
             head,
             symref,
             ref rest @ ..,
@@ -43,6 +45,10 @@ pub(crate) fn parse(output: &str) -> Refs {
             _ => ("", ""),
         };
         if let Some(short) = name.strip_prefix("refs/heads/") {
+            if !upstream.is_empty() {
+                refs.upstreams
+                    .push((refs.branches.len(), upstream.to_owned()));
+            }
             refs.branches.push(Branch {
                 name: short.to_owned(),
                 oid: Oid::new(oid),
@@ -52,9 +58,10 @@ pub(crate) fn parse(output: &str) -> Refs {
                         .strip_prefix("refs/remotes/")
                         .unwrap_or(upstream)
                         .to_owned(),
-                    gone: track == "gone",
-                    ahead: count(track, "ahead "),
-                    behind: count(track, "behind "),
+                    // Filled in by `Repository::refs_with_tracking`.
+                    gone: false,
+                    ahead: 0,
+                    behind: 0,
                 }),
                 // Only a branch that pulls from one place and pushes to
                 // another; one with no upstream is published instead.
@@ -105,18 +112,11 @@ pub(crate) fn parse(output: &str) -> Refs {
     refs
 }
 
-fn count(track: &str, label: &str) -> u32 {
-    track
-        .split(", ")
-        .find_map(|part| part.strip_prefix(label)?.parse().ok())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn line(fields: [&str; 8]) -> String {
+    fn line(fields: [&str; 7]) -> String {
         fields.join("\u{1f}")
     }
 
@@ -129,7 +129,6 @@ mod tests {
                 "commit",
                 "",
                 upstream,
-                "",
                 " ",
                 "",
                 upstream_remote,
@@ -175,7 +174,6 @@ mod tests {
                 "commit",
                 "",
                 "refs/remotes/origin/main",
-                "ahead 2, behind 3",
                 "*",
                 "",
             ]),
@@ -185,16 +183,14 @@ mod tests {
                 "commit",
                 "",
                 "refs/remotes/origin/old",
-                "gone",
                 " ",
                 "",
             ]),
-            line(["refs/heads/feature/x", "cc", "commit", "", "", "", " ", ""]),
+            line(["refs/heads/feature/x", "cc", "commit", "", "", " ", ""]),
             line([
                 "refs/remotes/origin/HEAD",
                 "aa",
                 "commit",
-                "",
                 "",
                 "",
                 " ",
@@ -206,13 +202,12 @@ mod tests {
                 "commit",
                 "",
                 "",
-                "",
                 " ",
                 "",
             ]),
-            line(["refs/tags/v1", "ee", "tag", "ff", "", "", " ", ""]),
-            line(["refs/tags/light", "aa", "commit", "", "", "", " ", ""]),
-            line(["refs/notes/commits", "99", "commit", "", "", "", " ", ""]),
+            line(["refs/tags/v1", "ee", "tag", "ff", "", " ", ""]),
+            line(["refs/tags/light", "aa", "commit", "", "", " ", ""]),
+            line(["refs/notes/commits", "99", "commit", "", "", " ", ""]),
         ]
         .join("\n");
         let refs = parse(&output);
@@ -223,10 +218,12 @@ mod tests {
         let tracking = main.upstream.as_ref().unwrap();
         assert_eq!(tracking.name, "origin/main");
         assert_eq!(
-            (tracking.ahead, tracking.behind, tracking.gone),
-            (2, 3, false)
+            refs.upstreams,
+            [
+                (0, "refs/remotes/origin/main".to_owned()),
+                (1, "refs/remotes/origin/old".to_owned()),
+            ]
         );
-        assert!(refs.branches[1].upstream.as_ref().unwrap().gone);
         assert_eq!(refs.branches[2].name, "feature/x");
         assert!(refs.branches[2].upstream.is_none());
 

@@ -112,6 +112,19 @@ actions!(
         OpenInEditor,
         CopyRepositoryPath,
         ClearRecents,
+        Find,
+        StageAll,
+        UnstageAll,
+        DiscardAll,
+        AmendLastCommit,
+        MergeBranch,
+        RebaseBranch,
+        NewTag,
+        AddRemote,
+        ApplyLatestStash,
+        ContinueOperation,
+        SkipOperation,
+        AbortOperation,
     ]
 );
 
@@ -207,6 +220,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     command!(CloseTab, "file.close-tab", "Close Tab", "Window", keys: ["secondary-w"], menu: Some(MenuPlacement::File), palette: true, separator: true),
     command!(Undo, "edit.undo", "Undo", "Edit", keys: ["secondary-z"], menu: Some(MenuPlacement::Edit), palette: true, keywords: ["revert", "back", "uncommit", "restore", "take back"]),
     command!(Redo, "edit.redo", "Redo", "Edit", keys: ["secondary-shift-z"], menu: Some(MenuPlacement::Edit), palette: true, keywords: ["again", "repeat"]),
+    command!(Find, "edit.find", "Find", "Edit", keys: ["secondary-f"], menu: Some(MenuPlacement::Edit), palette: true, separator: true, keywords: ["search", "filter", "grep", "look for"]),
     command!(ShowCommandPalette, "view.command-palette", "Command Palette…", "View", keys: ["secondary-shift-p", "secondary-k"], menu: Some(MenuPlacement::View), palette: false),
     command!(ToggleSidebar, "view.toggle-sidebar", "Toggle Sidebar", "Window", keys: ["secondary-ctrl-s"], menu: Some(MenuPlacement::View), palette: true, separator: true),
     command!(ShowChanges, "view.changes", "Show Changes", "View", keys: ["secondary-1"], menu: Some(MenuPlacement::View), palette: true, separator: true, keywords: ["status", "working tree", "stage"]),
@@ -225,6 +239,10 @@ pub const COMMANDS: &[CommandSpec] = &[
     command!(ShowReleases, "view.releases", "Show Releases", "View", keys: [], menu: Some(MenuPlacement::View), palette: true, keywords: ["tags", "versions", "downloads", "assets", "github", "gitlab"]),
     command!(Commit, "repository.commit", "Commit", "Repository", keys: ["secondary-enter"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["save", "amend"]),
     command!(CommitAndPush, "repository.commit-push", "Commit and Push", "Repository", keys: ["secondary-shift-enter"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["save", "upload"]),
+    command!(StageAll, "repository.stage-all", "Stage All", "Repository", keys: ["secondary-shift-a"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["add", "add all", "index", "include"]),
+    command!(UnstageAll, "repository.unstage-all", "Unstage All", "Repository", keys: ["secondary-shift-u"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["reset", "remove from commit", "index"]),
+    command!(DiscardAll, "repository.discard-all", "Discard All Changes…", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["revert", "throw away", "restore", "checkout", "clean", "reset"]),
+    command!(AmendLastCommit, "repository.amend", "Amend Last Commit", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["edit last commit", "reword", "fix", "message", "change commit"]),
     command!(AbsorbStaged, "repository.absorb", "Absorb Staged Changes…", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["fixup", "amend", "autosquash", "fold", "earlier commits"]),
     command!(Fetch, "repository.fetch", "Fetch", "Repository", keys: ["secondary-alt-f"], menu: Some(MenuPlacement::Repository), palette: true, separator: true, keywords: ["download", "update", "remote"]),
     command!(Pull, "repository.pull", "Pull", "Repository", keys: ["secondary-alt-l"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["download", "merge", "rebase", "update"]),
@@ -232,12 +250,20 @@ pub const COMMANDS: &[CommandSpec] = &[
     command!(SwitchBranch, "repository.switch-branch", "Switch Branch…", "Repository", keys: ["secondary-b"], menu: Some(MenuPlacement::Repository), palette: true, separator: true, keywords: ["checkout", "branch", "change"]),
     command!(SwitchToPreviousBranch, "repository.switch-previous-branch", "Switch to Previous Branch", "Repository", keys: ["secondary-alt-b"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["checkout", "back", "last", "recent", "toggle", "-"]),
     command!(NewBranch, "repository.new-branch", "New Branch…", "Repository", keys: ["secondary-shift-b"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["create", "branch"]),
+    command!(MergeBranch, "repository.merge", "Merge into Current Branch…", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["merge branch", "integrate", "combine", "bring in"]),
+    command!(RebaseBranch, "repository.rebase", "Rebase Current Branch onto…", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["rebase", "replay", "move branch", "update branch", "linear"]),
+    command!(NewTag, "repository.new-tag", "New Tag…", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["create tag", "version", "release", "label"]),
+    command!(AddRemote, "repository.add-remote", "Add Remote…", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["origin", "upstream", "url", "fork", "remote add"]),
     command!(StashChanges, "repository.stash", "Stash Changes…", "Repository", keys: ["secondary-alt-s"], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["save", "shelve", "set aside"]),
+    command!(ApplyLatestStash, "repository.apply-latest-stash", "Apply and Drop Latest Stash", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["stash pop", "pop", "unstash", "unshelve", "bring back", "restore"]),
     command!(PublishRepository, "repository.publish", "Publish Repository…", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["github", "gitlab", "bitbucket", "create", "upload", "remote", "origin"]),
     command!(CreatePullRequest, "repository.create-pull-request", "New Pull Request…", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["pr", "merge request", "review", "open", "github", "gitlab", "bitbucket"]),
     command!(ForkRepository, "repository.fork", "Fork Repository", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["fork", "copy", "contribute", "github", "gitlab", "gitea"]),
     command!(NewIssue, "repository.new-issue", "New Issue…", "Repository", keys: [], menu: Some(MenuPlacement::Repository), palette: true, keywords: ["bug", "ticket", "report", "github", "gitlab"]),
     command!(AnonymizedCopy, "repository.anonymized-copy", "Save Anonymized Copy…", "Repository", keys: [], menu: None, palette: true, keywords: ["anonymize", "anonymous", "bug report", "privacy", "redact", "share", "reproduce", "fast-export"]),
+    command!(ContinueOperation, "repository.continue", "Continue Merge or Rebase", "Repository", keys: [], menu: None, palette: true, keywords: ["continue", "resume", "rebase", "merge", "cherry-pick", "revert", "go on"]),
+    command!(SkipOperation, "repository.skip", "Skip This Commit and Continue", "Repository", keys: [], menu: None, palette: true, keywords: ["skip", "rebase", "cherry-pick", "revert", "leave out"]),
+    command!(AbortOperation, "repository.abort", "Abort Merge or Rebase", "Repository", keys: [], menu: None, palette: true, keywords: ["abort", "cancel", "stop", "rebase", "merge", "cherry-pick", "revert", "give up"]),
     command!(ReviewResolution, "repository.review-resolution", "Review Resolution", "Repository", keys: [], menu: None, palette: true, keywords: ["auto_merge", "auto merge", "conflict", "resolution", "resolved", "what did i change", "merge", "rebase", "cherry-pick"]),
     command!(RequestPull, "repository.request-pull", "Copy Pull Request Summary", "Repository", keys: [], menu: None, palette: true, keywords: ["request-pull", "request pull", "email", "maintainer", "mailing list", "kernel", "pull request", "summary", "shortlog"]),
     command!(FetchAll, "app.fetch-all", "Fetch All Repositories", "Repository", keys: [], menu: None, palette: true, keywords: ["fetch", "update", "refresh", "every", "all", "recent", "pinned", "repositories", "sync"]),
@@ -362,6 +388,37 @@ fn open_recent_menu(recents: &[PathBuf]) -> MenuItem {
     MenuItem::Submenu(Menu::new("Open Recent").items(items))
 }
 
+/// Cut, Copy, Paste and Select All, after Undo and Redo. The focused text
+/// handles them and binds their keys, so they aren't commands.
+fn add_text_items(items: &mut Vec<MenuItem>) {
+    use gpui_kit::{OsAction, base::input};
+    let item = |name: &'static str, action: Box<dyn Action>, os_action| MenuItem::Action {
+        name: name.into(),
+        action,
+        os_action: Some(os_action),
+        checked: false,
+        disabled: false,
+    };
+    let after = items
+        .iter()
+        .rposition(|i| matches!(i, MenuItem::Action { name, .. } if name.as_ref() == "Redo"))
+        .map_or(0, |at| at + 1);
+    items.splice(
+        after..after,
+        [
+            MenuItem::separator(),
+            item("Cut", Box::new(input::Cut), OsAction::Cut),
+            item("Copy", Box::new(input::Copy), OsAction::Copy),
+            item("Paste", Box::new(input::Paste), OsAction::Paste),
+            item(
+                "Select All",
+                Box::new(input::SelectAll),
+                OsAction::SelectAll,
+            ),
+        ],
+    );
+}
+
 fn menus(recents: &[PathBuf]) -> Vec<Menu> {
     MenuPlacement::ORDER
         .into_iter()
@@ -381,6 +438,9 @@ fn menus(recents: &[PathBuf]) -> Vec<Menu> {
                 if command.id == "file.open" {
                     items.push(open_recent_menu(recents));
                 }
+            }
+            if placement == MenuPlacement::Edit {
+                add_text_items(&mut items);
             }
             Menu::new(placement.title()).items(items)
         })
@@ -434,6 +494,24 @@ mod tests {
                 command.id
             );
         }
+    }
+
+    #[test]
+    fn the_edit_menu_has_the_text_items() {
+        let menus = menus(&[]);
+        let edit = menus.iter().find(|m| m.name.as_ref() == "Edit").unwrap();
+        let names: Vec<&str> = edit
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { name, .. } => Some(name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            names,
+            ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All", "Find"]
+        );
     }
 
     #[test]

@@ -111,6 +111,46 @@ since November. Every budget still holds. Two new measurements found misses:
   paints commits in the order Git lists them and stops once nothing left can
   be unpushed, usually within a few rows.
 
+## January 2027
+
+Run on 2027-01-01 on a 4-core Linux cloud machine whose `git` is a shell
+wrapper that adds about 3 ms to each command and 35 ms to some, so compare
+the two columns rather than read either as what a Mac takes.
+
+| What | Before | After |
+|---|---|---|
+| Wait for a Git command that is over at once (`rev-parse HEAD`) | 5.3 ms | 3.7 ms, 3 ms of it the wrapper |
+| Snapshot of a repository with 300 branches, each thousands of commits behind its upstream | 427 ms | 47 ms; 245 ms the first time |
+| Refresh with 10,000 changes (budget 150 ms) | 80 to 82 ms | 92 to 94 ms (see "Edits are noticed") |
+| Stage one file, until it shows (60 times; p50, p95) | 167 to 168 ms, 172 to 174 ms | 151 to 153 ms, 160 to 161 ms |
+| Check for secrets, large files and conflict markers before a commit: one file (p50, p95) | 99 to 101 ms, 102 to 103 ms | 39 to 40 ms, 41 to 43 ms |
+| The same with 2,000 files staged | 297 to 301 ms, 301 to 305 ms | 177 to 178 ms, 181 to 183 ms |
+
+- **Waiting for Git follows how long it has run.** Bonsai looked every
+  5 ms whether a command had ended, so one that took 1 ms took 5. It now
+  waits a tenth of the time the command has run, between 0.1 and 5 ms.
+- **Ahead and behind are counted once.** Git walks history to count them,
+  for every branch, on every refresh. The counts follow from the two
+  commits (and from where a shallow clone stops, grafts and `git replace`),
+  so `Repository` keeps them and has Git count only the branches that moved,
+  several at a time. The current branch isn't counted a second time by
+  `git status`.
+- **Undo reads the refs at once.** Five commands ran one after another,
+  before and again after every operation.
+- **The check before a commit runs its three diffs at once.** The commit
+  waits for it, and the diffs only read.
+- **After an operation, the refs and the snapshot are read at once.** They
+  were read one after the other, though both only read.
+- **One refresh at a time.** Each file event started a new read and dropped
+  the one going, which still ran to its end: in a repository whose status
+  takes longer than the 200 ms between events, a build kept every snapshot
+  from showing and left several `git status` running. A refresh asked for
+  during another now waits for it, and one more follows.
+- **Edits are noticed.** Editing a file that already has changes leaves
+  status as it was, so the diff on screen stayed old. A snapshot now notes
+  each changed file's size and time, which costs about 10 ms for 10,000
+  changes, off the main thread. A diff that reads the same is left alone.
+
 ## Hosted requests
 
 Measured on 2026-12-09 by `workspace::tests::hosted::open_requests`, which

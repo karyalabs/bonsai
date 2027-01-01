@@ -3,7 +3,7 @@
 //! other lacks, and shows either one commit's diff or everything the head
 //! changed since they split.
 
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use bonsai_git::{CommitInfo, Comparison, DiffTarget, Head, Oid, Snapshot};
 use gpui_icons::{LucideIcon, lucide};
@@ -14,6 +14,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 
+use crate::words::time;
 use crate::{
     activity_panel::ago,
     avatar::avatar,
@@ -382,19 +383,12 @@ impl CompareView {
         cx.emit(CompareEvent::Selected(shown));
     }
 
-    fn current_branch(&self, cx: &gpui_kit::App) -> Option<String> {
-        match &self.model.read(cx).snapshot()?.head {
-            Head::Branch { name, .. } => Some(name.clone()),
-            Head::Detached { .. } => None,
-        }
-    }
-
     /// Merges the head into the base, when the base is the current branch.
     pub fn merge(&mut self, cx: &mut Context<Self>) {
         let Some(head) = self.head.clone() else {
             return;
         };
-        if self.base.is_none() || self.base != self.current_branch(cx) {
+        if self.base.is_none() || self.base != self.model.read(cx).branch_name() {
             return;
         }
         self.refs.update(cx, |refs, cx| refs.merge(head, cx));
@@ -402,7 +396,7 @@ impl CompareView {
 
     /// Cherry-picks a commit onto the current branch.
     pub fn cherry_pick(&mut self, oid: Oid, cx: &mut Context<Self>) {
-        let name = format!("Cherry-pick {}", short(&oid));
+        let name = format!("Cherry-pick {}", oid.short());
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
@@ -454,7 +448,7 @@ impl CompareView {
                     cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()));
                 }),
         ];
-        if let Some(current) = self.current_branch(cx) {
+        if let Some(current) = self.model.read(cx).branch_name() {
             let merge = self.find(&oid).is_some_and(|c| c.parents.len() > 1);
             items.extend([
                 MenuItem::separator(),
@@ -542,14 +536,6 @@ fn picker_items(
     items
 }
 
-fn short(oid: &Oid) -> String {
-    oid.as_str().chars().take(7).collect()
-}
-
-fn time(seconds: i64) -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).unwrap_or(0))
-}
-
 fn commits(count: usize) -> String {
     if count == 1 {
         "1 commit".to_owned()
@@ -626,7 +612,7 @@ impl CompareView {
                             .child(
                                 div()
                                     .font_family(theme.fonts.mono.clone())
-                                    .child(short(&commit.oid)),
+                                    .child(commit.oid.short().to_owned()),
                             )
                             .child(
                                 div()
@@ -663,7 +649,7 @@ impl CompareView {
     /// Cherry-picks `oids`, oldest first, onto the current branch.
     pub fn cherry_pick_missing(&mut self, oids: Vec<Oid>, cx: &mut Context<Self>) {
         let name = if oids.len() == 1 {
-            format!("Cherry-pick {}", short(&oids[0]))
+            format!("Cherry-pick {}", oids[0].short())
         } else {
             format!("Cherry-pick {} commits", oids.len())
         };
@@ -828,7 +814,7 @@ impl Render for CompareView {
         };
         let can_merge = self.comparison().is_some_and(|c| c.ahead_count > 0)
             && self.base.is_some()
-            && self.base == self.current_branch(cx);
+            && self.base == self.model.read(cx).branch_name();
         div()
             .size_full()
             .flex()
@@ -984,7 +970,7 @@ impl CompareView {
             let missing = comparison
                 .missing_from_base()
                 .filter(|missing| !missing.is_empty())
-                .filter(|_| self.current_branch(cx).as_deref() == Some(base.as_str()));
+                .filter(|_| self.model.read(cx).branch_name().as_deref() == Some(base.as_str()));
             let already = comparison.already_in_base.len();
             // Until the pick finishes and Compare reloads, the list is old.
             let busy = self.model.read(cx).running().is_some();
