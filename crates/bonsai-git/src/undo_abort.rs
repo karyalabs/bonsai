@@ -199,11 +199,6 @@ impl Repository {
             || paths.iter().any(|path| path.to_str().is_none())
             || !self.flagged_paths()?.is_disjoint(&paths)
             || !self.can_resume(operation)?
-            // The abort checks out another commit in these.
-            || (!hard
-                && target.is_some()
-                && self.recurses_submodules()?
-                && !submodules.is_disjoint(&paths))
         {
             return Ok(None);
         }
@@ -331,26 +326,26 @@ impl Repository {
         Ok(written.status.success() && std::fs::read(&full).map_err(at(&full))? == written.stdout)
     }
 
-    /// Whether `submodule` has edits or files of its own.
+    /// Whether `submodule` has edits or files of its own, or may have: a file
+    /// marked assume-unchanged or skip-worktree hides them.
     fn has_changes_inside(&self, submodule: &Path) -> Result<bool> {
-        let output = self.git().run(
-            &self
-                .git()
-                .command([
-                    "status",
-                    "--porcelain",
-                    "--untracked-files=all",
-                    "--ignored",
-                    "--ignore-submodules=none",
-                ])
-                .cwd(self.root().join(submodule)),
-        )?;
-        Ok(!output.stdout.is_empty())
-    }
-
-    fn recurses_submodules(&self) -> Result<bool> {
-        let value = self.run_git_unchecked(["config", "--bool", "submodule.recurse"])?;
-        Ok(value.stdout_lossy().trim() == "true")
+        let run = |args: &[&str]| {
+            let command = self.git().command(args.iter().copied());
+            self.git()
+                .run_unchecked(&command.cwd(self.root().join(submodule)))
+        };
+        let status = run(&[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored",
+            "--ignore-submodules=none",
+        ])?;
+        let flags = run(&["ls-files", "-v", "-z"])?;
+        Ok(!status.status.success()
+            || !status.stdout.is_empty()
+            || !flags.status.success()
+            || split(&flags.stdout).any(|e| e[0].is_ascii_lowercase() || e[0] == b'S'))
     }
 
     /// Files only announced with `git add --intent-to-add`: Git says
@@ -520,12 +515,17 @@ impl Repository {
     /// Files among `paths` that Git LFS keeps and that are as the last commit
     /// or the other side has them: it can check them out again, and its name
     /// for one changes with any byte. They are large, so they aren't copied. Any other file
-    /// is, as line endings or a filter can hide an edit from Git.
+    /// is, as line endings or a filter can hide an edit from Git. When the
+    /// attributes are among `paths`, so are these: Git checks them out when
+    /// the attributes aren't back yet, and would write pointers.
     fn unchanged_lfs_files(
         &self,
         paths: &BTreeSet<PathBuf>,
         index: &[u8],
     ) -> Result<BTreeSet<PathBuf>> {
+        if paths.iter().any(|path| path.ends_with(".gitattributes")) {
+            return Ok(BTreeSet::new());
+        }
         let attributes = self.git().run(
             &self
                 .git()

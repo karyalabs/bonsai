@@ -1397,6 +1397,61 @@ fn a_rebase_with_edits_in_a_submodule() {
     abort_and_back(&root, &repository);
 }
 
+/// Nor in a merge that moved the submodule, where the person has a file the
+/// older commit there has too.
+#[test]
+fn a_merge_with_work_in_a_submodule() {
+    for command in ["merge", "cherry-pick"] {
+        for own_commit in [false, true] {
+            let (_d, root, repository) = with_sub("", true);
+            let sub = root.join("sub");
+            for key in ["user.name", "user.email"] {
+                git(&sub, &["config", key, "ada"]);
+            }
+            // `bump` moves to a commit without `x`.
+            git(&root, &["switch", "-qf", "bump"]);
+            git(&sub, &["rm", "-q", "x"]);
+            commit(&sub, &[("y", "y\n")], "three");
+            git(&root, &["add", "sub"]);
+            git(&root, &["commit", "-q", "--amend", "--no-edit"]);
+            git(&root, &["switch", "-q", "main"]);
+            stop(&root, &[command, "bump"]);
+            let staged = git(&root, &["rev-parse", ":sub"]);
+            git(&sub, &["checkout", "-q", staged.trim()]);
+            if own_commit {
+                commit(&sub, &[("y", "fixed\n")], "four");
+                git(&root, &["add", "sub"]);
+            }
+            write(&sub, "x", "an hour of work\n");
+            abort_and_back(&root, &repository);
+        }
+    }
+}
+
+/// Git LFS's attributes came with the files: without them, Git would write
+/// the files as pointers. Line endings stand in for the filter here.
+#[test]
+fn attributes_that_come_with_the_files() {
+    let attributes = (".gitattributes", "*.bin filter=lfs text eol=crlf\n");
+    for command in ["merge", "cherry-pick", "rebase"] {
+        let (_d, root, repository) = repo();
+        if command != "rebase" {
+            git(&root, &["switch", "-qc", "art"]);
+        }
+        let files = [("a.txt", "art\n"), attributes, ("p.bin", "one\r\n")];
+        commit(&root, &files, "art");
+        if command == "rebase" {
+            git(&root, &["switch", "-q", "topic"]);
+            stop(&root, &["rebase", "main"]);
+        } else {
+            git(&root, &["switch", "-q", "main"]);
+            commit(&root, &[("a.txt", "main again\n")], "main again");
+            stop(&root, &[command, "art"]);
+        }
+        abort_and_back(&root, &repository);
+    }
+}
+
 /// What is in a submodule's place isn't one: it is kept, and the undo isn't
 /// offered when a commit has the submodule.
 #[test]
@@ -1470,6 +1525,12 @@ fn a_file_turned_into_a_submodule() {
                 assert_eq!(repository.save_operation().unwrap(), None);
             }
             write(&root, name, "an hour of work\n");
+            if name == "lib/x" {
+                git(
+                    &root.join("lib"),
+                    &["update-index", "--assume-unchanged", "x"],
+                );
+            }
             let error = repository.save_operation().unwrap_err().to_string();
             assert!(error.contains("lib is a folder"), "{command}: {error}");
         }
