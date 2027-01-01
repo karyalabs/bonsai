@@ -55,6 +55,8 @@ pub struct UndoHints {
     pub hard_reset_to: Option<String>,
     /// It settles the conflicts in `backup`, which undo brings back.
     pub settles: bool,
+    /// It aborts the operation in progress, which undo puts back.
+    pub aborts: bool,
     /// It deletes the objects undo would need, as a history rewrite with
     /// `git gc` does: record no undo. Its own backup is the way back.
     pub irreversible: bool,
@@ -62,7 +64,8 @@ pub struct UndoHints {
 
 /// The refs before and after an operation, and the files it changed, as
 /// saved before it and as it left them, and whether it settled conflicts.
-type Recorded = ((RefState, RefState), SavedFiles);
+/// Last, what brings the operation it aborted back.
+type Recorded = ((RefState, RefState), SavedFiles, Option<UndoStep>);
 type SavedFiles = Option<(Vec<FileBackup>, Vec<FileBackup>, bool)>;
 
 /// How an operation relates to the undo history.
@@ -131,6 +134,10 @@ pub struct RepositoryModel {
     refresh_started: Option<Instant>,
     /// Something changed while a refresh was reading: read once more.
     refresh_again: bool,
+    /// An abort is running. Its undo is only known once it's done.
+    aborting: bool,
+    /// Undo was asked for while one was.
+    undo_abort_next: bool,
     operation_task: Option<Task<()>>,
     network: Option<NetworkRun>,
     progress_task: Option<Task<()>>,
@@ -164,6 +171,8 @@ impl RepositoryModel {
             refresh_task: None,
             refresh_started: None,
             refresh_again: false,
+            aborting: false,
+            undo_abort_next: false,
             operation_task: None,
             network: None,
             progress_task: None,
@@ -269,6 +278,9 @@ impl RepositoryModel {
             return;
         };
         if let Some(operation) = self.queue.remove(index) {
+            if operation.hints.aborts {
+                self.undo_abort_next = false;
+            }
             cx.emit(RepositoryEvent::OperationFinished {
                 name: operation.name,
                 error: Some(bonsai_git::Error::Cancelled.to_string().into()),
@@ -433,6 +445,11 @@ impl RepositoryModel {
 
     /// Undoes the newest undoable operation. Returns false when there is none.
     pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
+        // It means the abort, not what came before it.
+        if self.aborting || self.queue.iter().any(|next| next.hints.aborts) {
+            self.undo_abort_next = true;
+            return true;
+        }
         let Some(undo) = self.undo.pop() else {
             return false;
         };
@@ -559,6 +576,7 @@ impl RepositoryModel {
         self.refresh_again = false;
         self.running = Some(operation.name.clone());
         self.network = operation.network;
+        self.aborting = operation.hints.aborts;
         if self.network.is_some() {
             // Redraw progress while the operation runs.
             self.progress_task = Some(cx.spawn(async move |this, cx| {
@@ -590,6 +608,7 @@ impl RepositoryModel {
             reset,
             hard_reset_to,
             settles,
+            aborts,
             ..
         } = operation.hints;
         let run = operation.run;
@@ -612,6 +631,20 @@ impl RepositoryModel {
                     Ok(files) => Some(files),
                     // Without a backup the discard would be final.
                     Err(error) => return (Err(error), repository.snapshot(), None),
+                }
+            };
+            // `None` for what can't come back whole. After an error, the
+            // abort would lose files for good.
+            let saved = match aborts.then(|| repository.save_operation()).transpose() {
+                Ok(saved) => saved.flatten(),
+                Err(error) => {
+                    let error = match error {
+                        bonsai_git::Error::Refused(_) => error,
+                        error => bonsai_git::Error::Refused(format!(
+                            "Nothing was aborted, because Bonsai couldn't save the files that aborting replaces. Aborting in a terminal would lose them.\n\n{error}"
+                        )),
+                    };
+                    return (Err(error), repository.snapshot(), None);
                 }
             };
             let result = run(&repository);
@@ -637,7 +670,10 @@ impl RepositoryModel {
                 let snapshot = repository.snapshot();
                 (after.join().unwrap_or_default(), snapshot)
             });
-            let states = before.zip(after).map(|states| (states, files));
+            let states = before.zip(after).map(|states| {
+                let resume = saved.and_then(|saved| repository.undo_abort(saved, &states.1));
+                (states, files, resume)
+            });
             (result, snapshot, states)
         });
         let name = operation.name;
@@ -649,10 +685,17 @@ impl RepositoryModel {
                 this.running = None;
                 this.network = None;
                 this.progress_task = None;
+                let undo_abort =
+                    std::mem::take(&mut this.aborting) && std::mem::take(&mut this.undo_abort_next);
                 let changes_before = this.snapshot.as_ref().map(|s| s.changes.clone());
                 this.apply_snapshot(snapshot, cx);
                 let changes_after = this.snapshot.as_ref().map(|s| &s.changes);
                 let worktree_changed = changes_before.as_ref() != changes_after;
+                let aborted = undo_abort
+                    && result.is_ok()
+                    && states
+                        .as_ref()
+                        .is_some_and(|(_, _, resume)| resume.is_some());
                 let undo = if result.is_ok() && irreversible {
                     // The objects older undo and redo steps name may be gone.
                     this.undo.clear();
@@ -670,6 +713,12 @@ impl RepositoryModel {
                     quiet,
                     undo,
                 });
+                if aborted {
+                    // Before what is waiting, which can move HEAD.
+                    let waiting = std::mem::take(&mut this.queue);
+                    this.undo(cx);
+                    this.queue.extend(waiting);
+                }
                 this.pump(cx);
                 if this.running.is_none() && std::mem::take(&mut this.refresh_again) {
                     this.refresh(cx);
@@ -690,12 +739,13 @@ impl RepositoryModel {
         match history {
             UndoRole::ReadOnly => UndoNote::None,
             UndoRole::Record => {
-                let Some(((before, after), files)) = states else {
+                let Some(((before, after), files, resume)) = states else {
                     return UndoNote::None;
                 };
                 // Refs first: a reset back refuses over changed files, which
                 // are written back once it's done.
                 let mut steps = plan_undo(&before, &after, worktree_changed, reset);
+                steps.extend(resume);
                 if let Some((files, expect, settled)) =
                     files.filter(|(files, ..)| !files.is_empty())
                 {

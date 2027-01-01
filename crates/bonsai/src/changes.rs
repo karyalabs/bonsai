@@ -1602,8 +1602,12 @@ impl ChangesView {
             OperationAction::Abort => "Abort",
         };
         self.model.update(cx, |model, cx| {
-            model.run(
+            model.run_with(
                 name,
+                UndoHints {
+                    aborts: action == OperationAction::Abort,
+                    ..UndoHints::default()
+                },
                 move |repository| repository.resolve_operation(action).map(|_| ()),
                 cx,
             );

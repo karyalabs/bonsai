@@ -305,6 +305,150 @@ fn finishes_or_aborts_what_is_in_progress(cx: &mut TestAppContext) {
     });
 }
 
+/// Aborting takes half-resolved conflicts away, and ⌘Z brings them back.
+#[gpui_kit::test]
+fn undoes_an_abort(cx: &mut TestAppContext) {
+    for rebase in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = branches(dir.path(), true);
+        let (workspace, cx) = open(cx, &root);
+        let program = bonsai_git::Git::locate(None).unwrap();
+        let start = [if rebase { "rebase" } else { "merge" }, "topic"];
+        assert!(program.run(&program.command(start).cwd(&root)).is_err());
+        std::fs::write(root.join("a.txt"), "half by hand\n").unwrap();
+        cx.dispatch_action(commands::Refresh);
+        settle(cx);
+        let status = git(&root, &["status", "--porcelain=v2", "--branch"]);
+
+        cx.dispatch_action(commands::AbortOperation);
+        settle(cx);
+        let model = workspace.read_with(cx, |w, _| w.active_model().unwrap().clone());
+        model.read_with(cx, |model, _| {
+            assert_eq!(model.snapshot().unwrap().operation, None);
+            assert_eq!(model.undo_name(), Some("Abort"));
+        });
+        assert_eq!(git(&root, &["status", "--porcelain"]), "");
+
+        cx.simulate_keystrokes("secondary-z");
+        settle(cx);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "half by hand\n"
+        );
+        assert_eq!(
+            git(&root, &["status", "--porcelain=v2", "--branch"]),
+            status
+        );
+        model.read_with(cx, |model, _| {
+            let snapshot = model.snapshot().unwrap();
+            assert_eq!(
+                snapshot.operation,
+                Some(if rebase {
+                    InProgress::Rebase
+                } else {
+                    InProgress::Merge
+                })
+            );
+            assert_eq!(model.undo_name(), None);
+            assert_eq!(model.redo_name(), None);
+        });
+    }
+}
+
+/// ⌘Z right after Abort means the abort, also when it's still at work, and
+/// not the commit before it.
+#[gpui_kit::test]
+fn undoes_an_abort_that_is_still_running(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), true);
+    let (workspace, cx) = open(cx, &root);
+    let model = workspace.read_with(cx, |w, _| w.active_model().unwrap().clone());
+    model.update(cx, |model, cx| {
+        let commit = ["commit", "-qm", "before", "--allow-empty"];
+        model.run(
+            "Commit",
+            move |r| {
+                r.git()
+                    .run(&r.git().command(commit).cwd(r.root()))
+                    .map(|_| ())
+            },
+            cx,
+        );
+    });
+    settle(cx);
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    let program = bonsai_git::Git::locate(None).unwrap();
+    assert!(
+        program
+            .run(&program.command(["merge", "topic"]).cwd(&root))
+            .is_err()
+    );
+    std::fs::write(root.join("a.txt"), "half by hand\n").unwrap();
+    cx.dispatch_action(commands::Refresh);
+    settle(cx);
+
+    // All in one go, before the abort is done. What waits behind it runs
+    // after the undo, and is refused in the middle of a merge.
+    workspace.update(cx, |w, cx| {
+        let changes = w.tabs[w.active].changes.clone();
+        changes.update(cx, |changes, cx| {
+            changes.resolve_operation(bonsai_git::OperationAction::Abort, cx);
+        });
+        model.update(cx, |model, cx| {
+            let commit = ["commit", "-qm", "after", "--allow-empty"];
+            model.run(
+                "Commit",
+                move |r| {
+                    r.git()
+                        .run(&r.git().command(commit).cwd(r.root()))
+                        .map(|_| ())
+                },
+                cx,
+            );
+        });
+        w.step_history(false, cx);
+    });
+    settle(cx);
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "half by hand\n"
+    );
+    model.read_with(cx, |model, _| {
+        let snapshot = model.snapshot().unwrap();
+        assert_eq!(snapshot.operation, Some(InProgress::Merge));
+        assert_eq!(model.undo_name(), Some("Commit"));
+    });
+}
+
+/// An abort that would lose what Bonsai can't save doesn't start.
+#[gpui_kit::test]
+fn stops_an_abort_that_would_lose_a_repository(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), true);
+    let (workspace, cx) = open(cx, &root);
+    let program = bonsai_git::Git::locate(None).unwrap();
+    assert!(
+        program
+            .run(&program.command(["rebase", "topic"]).cwd(&root))
+            .is_err()
+    );
+    std::fs::remove_file(root.join("a.txt")).unwrap();
+    git(&root, &["init", "-q", "a.txt"]);
+    cx.dispatch_action(commands::Refresh);
+    settle(cx);
+
+    cx.dispatch_action(commands::AbortOperation);
+    settle(cx);
+    assert!(root.join("a.txt/.git/HEAD").exists());
+    let model = workspace.read_with(cx, |w, _| w.active_model().unwrap().clone());
+    model.read_with(cx, |model, _| {
+        let snapshot = model.snapshot().unwrap();
+        assert_eq!(snapshot.operation, Some(InProgress::Rebase));
+        assert_eq!(model.undo_name(), None);
+    });
+}
+
 #[gpui_kit::test]
 fn opens_the_tag_and_remote_dialogs(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

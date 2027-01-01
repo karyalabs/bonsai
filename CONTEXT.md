@@ -50,8 +50,9 @@ the rewrite can be undone.
 **Undo**:
 Reversing the newest operation Bonsai ran, from the refs it changed and any
 files it saved first: a commit goes back to staged changes, a switch switches
-back, a deleted branch, tag or stash comes back, and a discard writes the
-files back. Each undo checks the repository is still as the operation left
+back, a deleted branch, tag or stash comes back, a discard writes the
+files back, and an aborted merge, rebase, cherry-pick or revert is in progress
+again. Each undo checks the repository is still as the operation left
 it, and Redo runs it again. Changes made outside Bonsai aren't undone.
 _Avoid_: Revert (a new commit that reverses another)
 

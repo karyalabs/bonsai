@@ -8,7 +8,7 @@
 //! still where the operation left it, so an undo never overwrites later work.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     thread,
 };
@@ -16,6 +16,7 @@ use std::{
 use crate::{
     Error, Oid, Repository, ResetMode, Result,
     file_mode::{is_executable, set_mode_bit},
+    path::path_from_bytes,
 };
 
 /// How an undo resets HEAD.
@@ -49,14 +50,14 @@ pub enum HeadRef {
 }
 
 impl HeadRef {
-    fn oid(&self) -> Option<&Oid> {
+    pub(crate) fn oid(&self) -> Option<&Oid> {
         match self {
             Self::Branch(_, oid) => oid.as_ref(),
             Self::Detached(oid) => Some(oid),
         }
     }
 
-    fn branch(&self) -> Option<&str> {
+    pub(crate) fn branch(&self) -> Option<&str> {
         match self {
             Self::Branch(name, _) => Some(name),
             Self::Detached(_) => None,
@@ -99,6 +100,15 @@ pub struct FileBackup {
     pub link: bool,
     /// The conflict it was part of, if it was one.
     pub conflict: Option<FileConflict>,
+}
+
+impl FileBackup {
+    /// Whether both hold the same file, whatever the index says of it.
+    pub(crate) fn same_contents(&self, other: &Self) -> bool {
+        self.blob.is_some()
+            && (&self.path, &self.blob, self.executable, self.link)
+                == (&other.path, &other.blob, other.executable, other.link)
+    }
 }
 
 type Operation = Option<(crate::InProgress, Option<Oid>)>;
@@ -169,6 +179,11 @@ pub enum UndoStep {
         /// It settled conflicts in them: undo makes them conflicts again,
         /// as long as their merge is open.
         settled: bool,
+    },
+    /// Puts an aborted merge, rebase or other operation back in progress.
+    ResumeOperation {
+        saved: Box<crate::SavedOperation>,
+        expect: HeadRef,
     },
 }
 
@@ -390,7 +405,9 @@ impl UndoStep {
                 oid: oid.clone(),
                 message: message.clone(),
             },
-            Self::PopStash { .. } | Self::RestoreFiles { .. } => return None,
+            Self::PopStash { .. } | Self::RestoreFiles { .. } | Self::ResumeOperation { .. } => {
+                return None;
+            }
         })
     }
 }
@@ -481,7 +498,7 @@ impl Repository {
         let mut info = Vec::new();
         for (path, blob) in paths.iter().zip(blobs) {
             info.extend_from_slice(format!("100644 {blob}\t").as_bytes());
-            info.extend_from_slice(path.to_string_lossy().as_bytes());
+            info.extend_from_slice(path.as_os_str().as_encoded_bytes());
             info.push(0);
         }
         let git = self.git().without_log();
@@ -538,11 +555,25 @@ impl Repository {
             }
         }
         let conflicts = self.conflicts_of(&files)?;
-        let mut blobs = Vec::new();
-        if !existing.is_empty() {
+        // Git reads a list of names line by line, and one in quotes as
+        // escaped: those go one at a time.
+        let (odd, plain): (Vec<&PathBuf>, Vec<&PathBuf>) = existing.iter().partition(|path| {
+            let name = path.as_os_str().as_encoded_bytes();
+            name.starts_with(b"\"") || name.contains(&b'\n') || name.contains(&b'\r')
+        });
+        let mut blobs: HashMap<&PathBuf, Oid> = HashMap::new();
+        for path in odd {
+            let mut args: Vec<std::ffi::OsString> = ["hash-object", "-w", "--no-filters", "--"]
+                .map(Into::into)
+                .into();
+            args.push(path.into());
+            let blob = self.git().run(&self.git().command(args).cwd(&root))?;
+            blobs.insert(path, Oid::new(blob.stdout_lossy().trim()));
+        }
+        if !plain.is_empty() {
             let mut stdin = Vec::new();
-            for path in &existing {
-                stdin.extend_from_slice(path.to_string_lossy().as_bytes());
+            for path in &plain {
+                stdin.extend_from_slice(path.as_os_str().as_encoded_bytes());
                 stdin.push(b'\n');
             }
             let output = self.git().run(
@@ -552,14 +583,19 @@ impl Repository {
                     .cwd(&root)
                     .stdin(stdin),
             )?;
-            blobs = output
-                .stdout_lossy()
-                .lines()
-                .map(|line| Oid::new(line.trim()))
-                .collect();
+            let named = output.stdout_lossy();
+            let named = named.lines().map(|line| Oid::new(line.trim()));
+            blobs.extend(plain.into_iter().zip(named));
+        }
+        if !existing.is_empty() {
+            let blobs: Vec<Oid> = existing.iter().map(|path| blobs[path].clone()).collect();
             self.name_backups(&existing, &blobs);
         }
-        let mut blobs = blobs.into_iter();
+        let blobs: HashMap<PathBuf, Oid> = blobs
+            .into_iter()
+            .map(|(path, oid)| (path.clone(), oid))
+            .collect();
+        let conflicts: HashMap<PathBuf, FileConflict> = conflicts.into_iter().collect();
         Ok(files
             .into_iter()
             .map(|path| {
@@ -569,14 +605,11 @@ impl Repository {
                     .ok()
                     .filter(std::fs::Metadata::is_file);
                 let link = links.iter().find(|(link, _)| *link == path);
-                let blob = metadata.as_ref().and_then(|_| blobs.next());
+                let blob = metadata.as_ref().and_then(|_| blobs.get(&path).cloned());
                 FileBackup {
                     executable: metadata.as_ref().is_some_and(is_executable),
                     link: link.is_some(),
-                    conflict: conflicts
-                        .iter()
-                        .find(|(conflict, _)| *conflict == path)
-                        .map(|(_, conflict)| conflict.clone()),
+                    conflict: conflicts.get(&path).cloned(),
                     blob: blob.or_else(|| link.map(|(_, oid)| oid.clone())),
                     path,
                 }
@@ -598,13 +631,13 @@ impl Repository {
             return Ok(Vec::new());
         }
         let (head, operation) = self.conflict_place()?;
+        let files: HashSet<&PathBuf> = files.iter().collect();
         let mut conflicts: Vec<(PathBuf, FileConflict)> = Vec::new();
         for entry in listed.stdout.split_inclusive(|byte| *byte == 0) {
             let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
                 continue;
             };
-            let name = String::from_utf8_lossy(&entry[tab + 1..entry.len() - 1]);
-            let path = PathBuf::from(name.as_ref());
+            let path = path_from_bytes(&entry[tab + 1..entry.len() - 1]);
             if !files.contains(&path) {
                 continue;
             }
@@ -775,6 +808,9 @@ impl Repository {
                     "Bonsai can't undo this because {branch} is {place}."
                 )));
             }
+            if let UndoStep::ResumeOperation { saved, expect } = step {
+                self.check_resume(saved, expect, state)?;
+            }
             match step {
                 UndoStep::Reset { expect, .. } if state.head.oid() != Some(expect) => {
                     return moved("HEAD");
@@ -874,6 +910,11 @@ impl Repository {
                     .position(|(stash, _)| stash == oid)
                     .ok_or_else(|| Error::Refused("The stash is gone.".into()))?;
                 self.stash_drop(index, oid)?;
+            }
+            // Abort is what reverses it.
+            UndoStep::ResumeOperation { saved, expect } => {
+                self.resume_operation(saved, expect)?;
+                return Ok(None);
             }
             UndoStep::PopStash { oid } => {
                 self.stash_ref(0, oid)?;
@@ -999,7 +1040,7 @@ impl Repository {
                 .stdout
                 .split(|byte| *byte == 0)
                 .filter(|path| !path.is_empty())
-                .map(|path| PathBuf::from(String::from_utf8_lossy(path).into_owned()))
+                .map(path_from_bytes)
                 .collect())
         };
         // Against the index and then the commit, for a file that is back to
@@ -1024,7 +1065,9 @@ impl Repository {
     /// Whether `path` is a folder with a repository of its own.
     #[must_use]
     pub fn is_checked_out_submodule(&self, path: &Path) -> bool {
-        self.root().join(path).join(".git").exists()
+        let full = self.root().join(path);
+        // Not through a link, which Git takes for a file.
+        full.symlink_metadata().is_ok_and(|m| m.is_dir()) && full.join(".git").exists()
     }
 
     /// Refuses when one of `files` can't be written back, so that none is.
@@ -1113,41 +1156,47 @@ impl Repository {
     }
 
     fn restore_file(&self, file: &FileBackup) -> Result<()> {
+        if let Some(blob) = &file.blob {
+            let bytes = self.run_git(["cat-file", "blob", blob.as_str()])?.stdout;
+            return self.write_restored(file, &bytes);
+        }
+        let full = self.root().join(&file.path);
+        if self.blocked_by(&file.path).is_some() {
+            return Ok(());
+        }
+        match std::fs::remove_file(&full) {
+            Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
+                Err(Error::Io { path: full, source })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Writes `bytes` to `file`'s path, as the kind of file it was.
+    pub(crate) fn write_restored(&self, file: &FileBackup, bytes: &[u8]) -> Result<()> {
         let full = self.root().join(&file.path);
         let io = |source| Error::Io {
             path: full.clone(),
             source,
         };
-        match &file.blob {
-            Some(blob) => {
-                let bytes = self.run_git(["cat-file", "blob", blob.as_str()])?.stdout;
-                if let Some(parent) = full.parent() {
-                    std::fs::create_dir_all(parent).map_err(io)?;
-                }
-                #[cfg(unix)]
-                if file.link {
-                    if full.symlink_metadata().is_ok() {
-                        std::fs::remove_file(&full).map_err(io)?;
-                    }
-                    let target: std::ffi::OsString =
-                        std::os::unix::ffi::OsStringExt::from_vec(bytes);
-                    return std::os::unix::fs::symlink(target, &full).map_err(io);
-                }
-                // The file takes a link's place, rather than its target's.
-                if full.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-                    std::fs::remove_file(&full).map_err(io)?;
-                }
-                std::fs::write(&full, bytes).map_err(io)?;
-                set_mode_bit(&full, file.executable).map_err(io)?;
-            }
-            None if self.blocked_by(&file.path).is_some() => {}
-            None => match std::fs::remove_file(&full) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(io(error));
-                }
-                _ => {}
-            },
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).map_err(io)?;
         }
+        #[cfg(unix)]
+        if file.link {
+            if full.symlink_metadata().is_ok() {
+                std::fs::remove_file(&full).map_err(io)?;
+            }
+            let target: std::ffi::OsString =
+                std::os::unix::ffi::OsStringExt::from_vec(bytes.to_vec());
+            return std::os::unix::fs::symlink(target, &full).map_err(io);
+        }
+        // The file takes a link's place, rather than its target's.
+        if full.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            std::fs::remove_file(&full).map_err(io)?;
+        }
+        std::fs::write(&full, bytes).map_err(io)?;
+        set_mode_bit(&full, file.executable).map_err(io)?;
         Ok(())
     }
 }
