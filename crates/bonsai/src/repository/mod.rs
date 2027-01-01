@@ -7,7 +7,7 @@ mod watcher;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use std::path::PathBuf;
@@ -24,6 +24,9 @@ pub use local_history::changed_paths;
 
 /// How long the watcher waits for file events to settle before refreshing.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// After this long a refresh no longer holds back the next one.
+const STUCK_REFRESH: Duration = Duration::from_mins(1);
 
 /// How many operations Undo can go back.
 const UNDO_LIMIT: usize = 50;
@@ -118,6 +121,7 @@ pub struct RepositoryModel {
     running: Option<SharedString>,
     refresh_generation: u64,
     refresh_task: Option<Task<()>>,
+    refresh_started: Option<Instant>,
     /// Something changed while a refresh was reading: read once more.
     refresh_again: bool,
     operation_task: Option<Task<()>>,
@@ -151,6 +155,7 @@ impl RepositoryModel {
             running: None,
             refresh_generation: 0,
             refresh_task: None,
+            refresh_started: None,
             refresh_again: false,
             operation_task: None,
             network: None,
@@ -294,10 +299,15 @@ impl RepositoryModel {
         if self.running.is_some() {
             return;
         }
-        if self.refresh_task.is_some() {
+        // One that hangs, as on a lost network volume, isn't waited for.
+        let reading = self
+            .refresh_started
+            .is_some_and(|started| started.elapsed() < STUCK_REFRESH);
+        if self.refresh_task.is_some() && reading {
             self.refresh_again = true;
             return;
         }
+        self.refresh_started = Some(Instant::now());
         self.refresh_generation += 1;
         let generation = self.refresh_generation;
         let repository = self.repository.clone();

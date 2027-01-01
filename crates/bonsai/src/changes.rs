@@ -399,6 +399,9 @@ pub struct ChangesView {
     /// Lines added and removed per file, read after each snapshot.
     counts: Rc<LineCounts>,
     counts_task: Option<Task<()>>,
+    counting: bool,
+    /// A file was edited while lines were being counted.
+    count_again: bool,
     /// The filter field, built on first render.
     filter: Option<(Entity<InputState>, Subscription)>,
     /// Shows only paths containing this text (case-insensitive).
@@ -593,7 +596,7 @@ impl ChangesView {
                 this.load_nested(cx);
                 this.sync(cx);
             } else if matches!(event, RepositoryEvent::FilesEdited) {
-                this.load_counts(cx);
+                this.recount(cx);
             }
         });
         let mut this = Self {
@@ -612,6 +615,8 @@ impl ChangesView {
             hosted: None,
             counts: Rc::default(),
             counts_task: None,
+            counting: false,
+            count_again: false,
             filter: None,
             filter_text: String::new(),
             stopped_to_edit: false,
@@ -841,7 +846,19 @@ impl ChangesView {
         )
     }
 
+    /// Counts again after an edit, once any count that's going is done: a
+    /// file that keeps changing mustn't hold every count back.
+    fn recount(&mut self, cx: &mut Context<Self>) {
+        if self.counting {
+            self.count_again = true;
+        } else {
+            self.load_counts(cx);
+        }
+    }
+
     fn load_counts(&mut self, cx: &mut Context<Self>) {
+        self.counting = false;
+        self.count_again = false;
         let model = self.model.read(cx);
         let Some(snapshot) = model.snapshot() else {
             return;
@@ -856,13 +873,20 @@ impl ChangesView {
             return;
         }
         let repository = model.repository().clone();
+        self.counting = true;
         let algorithm = crate::settings::get(cx).diff_algorithm;
         let task = cx.background_spawn(async move { repository.line_counts(algorithm) });
         self.counts_task = Some(cx.spawn(async move |this, cx| {
-            let Ok(counts) = task.await else { return };
+            let counts = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.counts = Rc::new(counts);
-                cx.notify();
+                this.counting = false;
+                if let Ok(counts) = counts {
+                    this.counts = Rc::new(counts);
+                    cx.notify();
+                }
+                if this.count_again {
+                    this.load_counts(cx);
+                }
             });
         }));
     }

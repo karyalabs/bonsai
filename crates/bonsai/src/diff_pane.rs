@@ -396,6 +396,8 @@ pub struct DiffPane {
     keep_same: bool,
     /// What the last load read is on screen.
     loaded: bool,
+    /// A file was edited while a load was reading: load once more.
+    load_again: bool,
     /// The shown commit's message, people and signature.
     details: Option<CommitDetails>,
     discard: DialogHandle,
@@ -626,7 +628,11 @@ impl DiffPane {
                 }
                 RepositoryEvent::OperationFinished { .. } => false,
             };
-            if reload {
+            if reload && matches!(event, RepositoryEvent::FilesEdited) && !this.loaded {
+                // Let the load that's going finish, or a file that keeps
+                // changing would keep the pane from showing anything.
+                this.load_again = true;
+            } else if reload {
                 // Another file's edit leaves this diff, and what's selected
                 // in it, alone.
                 this.keep_same = matches!(event, RepositoryEvent::FilesEdited);
@@ -664,6 +670,7 @@ impl DiffPane {
             any_size: false,
             keep_same: false,
             loaded: false,
+            load_again: false,
             model,
             state,
             target: None,
@@ -1268,6 +1275,7 @@ impl DiffPane {
     }
 
     fn load(&mut self, any_size: bool, cx: &mut Context<Self>) {
+        self.load_again = false;
         let loaded = std::mem::take(&mut self.loaded);
         let keep_same = std::mem::take(&mut self.keep_same) && loaded;
         self.any_size = any_size;
@@ -1473,11 +1481,25 @@ impl DiffPane {
                     return;
                 }
                 this.loaded = true;
+                if this.load_again {
+                    this.keep_same = true;
+                    let again = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = again.update(cx, |this, cx| {
+                            if this.generation == generation {
+                                this.load(any_size, cx);
+                            }
+                        });
+                    });
+                }
                 if keep_same
                     && this.status == PaneStatus::Ready
-                    && let Ok(Ok((_, patch, _))) = &result
+                    && let Ok(Ok((_, patch, (_, _, _, _, moved, _)))) = &result
                     && this.patch.as_ref() == Some(patch)
                 {
+                    // A search for these that was going ended with this load.
+                    this.moved = Arc::new(moved.clone());
+                    cx.notify();
                     return;
                 }
                 this.details = details;
@@ -6527,6 +6549,42 @@ index 0000000..2222222
         write("f.txt", "a\nthird\n");
         run(&["add", "f.txt"]);
         assert!(refresh(cx).contains("+third"));
+    }
+
+    /// Each edit used to start the load over, so a file written to without
+    /// a pause was never shown.
+    #[gpui_kit::test]
+    fn shows_a_file_that_keeps_changing(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "a\n").unwrap();
+        git.run(&git.command(["add", "."]).cwd(dir.path())).unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let (pane, cx) = cx.add_window_view(|_, cx| DiffPane::new(model.clone(), cx));
+        cx.run_until_parked();
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["f.txt".into()])),
+                "f.txt".into(),
+                cx,
+            );
+        });
+        let mut shown = false;
+        for n in 0..50 {
+            std::fs::write(&file, format!("a\nedit {n}\n")).unwrap();
+            model.update(cx, |_, cx| cx.emit(RepositoryEvent::FilesEdited));
+            cx.executor().tick();
+            shown |= pane.read_with(cx, |pane, _| pane.patch.is_some());
+        }
+        assert!(shown);
+        // And ends with the last edit.
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| {
+            assert!(pane.patch.as_ref().unwrap().contains("+edit 49"));
+        });
     }
 
     #[gpui_kit::test]

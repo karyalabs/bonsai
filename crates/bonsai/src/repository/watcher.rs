@@ -26,26 +26,26 @@ impl Watcher {
         cx: &mut Context<RepositoryModel>,
     ) -> Option<Self> {
         let (sender, mut receiver) = mpsc::unbounded::<Vec<PathBuf>>();
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         // A linked worktree's branches, remotes and config are in the
         // repository it belongs to, which also holds its own git dir.
-        let git_dir = repository.common_dir();
-        let git_dir = git_dir.canonicalize().unwrap_or(git_dir);
-        let filter_dir = git_dir.clone();
+        let common = real(&repository.common_dir());
+        let places = Places {
+            root: real(repository.root()),
+            git_dir: common.clone(),
+        };
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 // Linux also reports reads, which a refresh is full of.
                 if let Ok(event) = event
                     && !event.kind.is_access()
-                    && event
-                        .paths
-                        .iter()
-                        .any(|path| is_relevant(path, &filter_dir))
+                    && event.paths.iter().any(|path| places.is_relevant(path))
                 {
                     // Work tree files that changed, for local history.
                     let work_tree: Vec<PathBuf> = event
                         .paths
                         .iter()
-                        .filter(|path| !path.starts_with(&filter_dir))
+                        .filter(|path| !places.in_git_dir(path))
                         .cloned()
                         .collect();
                     let _ = sender.unbounded_send(work_tree);
@@ -55,9 +55,25 @@ impl Watcher {
         watcher
             .watch(repository.root(), RecursiveMode::Recursive)
             .ok()?;
-        if !git_dir.starts_with(repository.root()) {
+        let git_dir = real(repository.git_dir());
+        if !git_dir.starts_with(real(repository.root())) {
             // A linked worktree's, or a submodule's.
             watcher.watch(&git_dir, RecursiveMode::Recursive).ok()?;
+        }
+        if common != git_dir {
+            // Not all of it: a bare repository can hold its worktrees, and
+            // what is built in the others is nothing to this one.
+            watcher.watch(&common, RecursiveMode::NonRecursive).ok()?;
+            for (dir, mode) in [
+                ("refs", RecursiveMode::Recursive),
+                ("reftable", RecursiveMode::Recursive),
+                ("worktrees", RecursiveMode::NonRecursive),
+            ] {
+                let dir = common.join(dir);
+                if dir.is_dir() {
+                    watcher.watch(&dir, mode).ok()?;
+                }
+            }
         }
 
         let task = cx.spawn(async move |this, cx| {
@@ -88,6 +104,30 @@ impl Watcher {
 
 /// How many changed paths a batch keeps for local history.
 const TOUCHED_SAMPLE: usize = 512;
+
+/// Where a repository's files are, with links resolved as events have them.
+struct Places {
+    root: PathBuf,
+    /// The git dir its worktrees share.
+    git_dir: PathBuf,
+}
+
+impl Places {
+    /// A worktree can be inside the bare repository it belongs to, and its
+    /// files aren't Git's own.
+    fn in_git_dir(&self, path: &Path) -> bool {
+        let inside = self.root != self.git_dir && self.root.starts_with(&self.git_dir);
+        path.starts_with(&self.git_dir) && !(inside && path.starts_with(&self.root))
+    }
+
+    fn is_relevant(&self, path: &Path) -> bool {
+        if self.in_git_dir(path) {
+            is_relevant(path, &self.git_dir)
+        } else {
+            path.extension().is_none_or(|ext| ext != "lock")
+        }
+    }
+}
 
 /// Object writes and lock files never change what a snapshot shows by
 /// themselves; the ref or index update that follows does.
@@ -124,7 +164,8 @@ fn is_relevant(path: &Path, git_dir: &Path) -> bool {
             && !inside.starts_with(bonsai_git::HISTORY_REFS)
             && !inside.starts_with(bonsai_git::PULL_REFS)
             // The folder both are in, made with the first of either.
-            && inside != Path::new("refs/bonsai");
+            && inside != Path::new("refs/bonsai")
+            && !is_test_run(inside);
     }
     true
 }
@@ -220,10 +261,30 @@ mod tests {
         assert!(is_relevant(Path::new("/r/.git/packed-refs"), git_dir));
     }
 
+    #[test]
+    fn a_worktree_inside_its_bare_repository_has_files_of_its_own() {
+        let places = super::Places {
+            root: "/r.git/main".into(),
+            git_dir: "/r.git".into(),
+        };
+        for path in ["/r.git/main/a.txt", "/r.git/main/logs/a.txt"] {
+            assert!(!places.in_git_dir(Path::new(path)), "{path}");
+            assert!(places.is_relevant(Path::new(path)), "{path}");
+        }
+        assert!(places.in_git_dir(Path::new("/r.git/refs/heads/main")));
+        assert!(!places.is_relevant(Path::new("/r.git/objects/ab/cdef")));
+        // A bare repository opened by itself is all git dir.
+        let bare = super::Places {
+            root: "/r.git".into(),
+            git_dir: "/r.git".into(),
+        };
+        assert!(!bare.is_relevant(Path::new("/r.git/logs/HEAD")));
+    }
+
     /// A branch made or fetched elsewhere lands in the main repository's
     /// git dir, which a linked worktree isn't in.
     #[gpui_kit::test]
-    async fn a_linked_worktree_sees_the_shared_refs_change(cx: &mut gpui_kit::TestAppContext) {
+    fn a_linked_worktree_sees_the_shared_refs_change(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::AppContext as _;
         cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
