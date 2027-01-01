@@ -239,7 +239,7 @@ fn set_aside_dir(media: &Path) -> PathBuf {
 
 /// Held while files are set aside, so that no other window or process
 /// puts them back mid-prune. The system lets go of it if Bonsai quits.
-struct SetAsideLock(#[allow(dead_code)] std::fs::File);
+struct SetAsideLock(std::fs::File);
 
 impl SetAsideLock {
     /// `None` while someone else holds it.
@@ -263,6 +263,14 @@ impl SetAsideLock {
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(source)) => Err(io(source)),
         }
+    }
+}
+
+impl Drop for SetAsideLock {
+    /// A command another thread is starting holds a copy of the file for a
+    /// moment; closing this one alone would leave it locked.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
