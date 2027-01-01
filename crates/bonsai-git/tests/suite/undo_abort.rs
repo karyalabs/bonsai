@@ -629,8 +629,6 @@ fn with_broken_filter(root: &Path, repository: &Repository, filter: &str) -> (Un
     for (key, value) in [
         ("clean", "cat"),
         ("smudge", smudge.as_str()),
-        // Instead of what an installed Git LFS has here.
-        ("process", ""),
         ("required", "true"),
     ] {
         git(root, &["config", &format!("filter.{filter}.{key}"), value]);
