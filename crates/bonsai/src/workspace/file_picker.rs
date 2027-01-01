@@ -137,7 +137,7 @@ impl Workspace {
             &self.file_handle,
             move |window, cx| {
                 let state = state.expect("the picker is built before it opens");
-                state.update(cx, |state, cx| state.focus(window, cx));
+                state.update(cx, |state, cx| state.focus_soon(window, cx));
                 command_dialog_popup("workspace.files.popup", &state, cx)
             },
             window,

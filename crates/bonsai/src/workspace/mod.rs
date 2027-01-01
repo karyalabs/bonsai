@@ -12,6 +12,7 @@ mod check;
 mod clean_up;
 mod clone;
 mod conflict_forecast;
+mod daily;
 mod duplicates;
 mod export_rules;
 pub(crate) mod fetch_all;
@@ -421,6 +422,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
+        // What had the keyboard is gone, as when a dialog closes: with it
+        // nowhere, GPUI drops every shortcut until the next click.
+        cx.on_focus_lost(window, |this, window, cx| {
+            let to = window
+                .focus_lost_restore_target(cx)
+                .unwrap_or_else(|| this.focus.clone());
+            window.focus(&to, cx);
+        })
+        .detach();
         window.focus(&focus, cx);
         let git = Git::locate(crate::settings::get(cx).git_path.as_deref())
             .map(crate::askpass::configure)
@@ -5169,8 +5179,17 @@ impl Workspace {
                     .is_some()
             })
         });
-        self.palette_suggestions = palette::suggestions(snapshot.as_ref(), hosted);
         self.palette_hidden = snapshot.as_ref().map_or_default(|s| hidden_commands(s, cx));
+        if let Some(tab) = self.tabs.get(self.active) {
+            self.palette_hidden
+                .extend(daily::hidden_operations(tab.changes.read(cx), cx));
+        }
+        let can_continue = model.is_some() && !self.palette_hidden.contains(&"repository.continue");
+        self.palette_suggestions = palette::suggestions(snapshot.as_ref(), hosted);
+        if can_continue {
+            self.palette_suggestions
+                .insert(0, palette::continue_suggestion(snapshot.as_ref()));
+        }
         self.palette_aliases = snapshot.as_ref().map_or_default(|s| {
             s.aliases
                 .iter()
@@ -7528,7 +7547,7 @@ impl Workspace {
                     (state, subscription)
                 });
                 let state = state.read(cx).0.clone();
-                state.update(cx, |state, cx| state.focus(window, cx));
+                state.update(cx, |state, cx| state.focus_soon(window, cx));
                 // The input border, a step lighter than the surface border,
                 // keeps the palette apart from the overlay in dark mode.
                 command_dialog_popup("workspace.palette.popup", &state, cx)
@@ -7941,26 +7960,6 @@ impl Render for Workspace {
             .id("workspace")
             .key_context("Workspace")
             .track_focus(&self.focus)
-            .capture_key_down(
-                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                    // ⌘F finds in an open CI job log, wherever the focus is,
-                    // before a list takes the letter to select by name.
-                    let keys = &event.keystroke;
-                    if this.section == Section::Runs
-                        && keys.key == "f"
-                        && keys.modifiers.secondary(cx)
-                        && !keys.modifiers.shift
-                        && !keys.modifiers.alt
-                        // Not from a dialog over the view, such as the
-                        // command palette.
-                        && !window.context_stack().iter().any(|c| c.contains("Dialog"))
-                        && let Some(runs) = this.runs_view()
-                        && runs.update(cx, |runs, cx| runs.find_in_log(window, cx))
-                    {
-                        cx.stop_propagation();
-                    }
-                }),
-            )
             .on_action(cx.listener(Self::on_open))
             .on_action(cx.listener(Self::on_new))
             .on_action(cx.listener(Self::on_clone))
@@ -8059,6 +8058,19 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_copy_path))
             .on_action(cx.listener(Self::on_open_recent))
             .on_action(cx.listener(Self::on_clear_recents))
+            .on_action(cx.listener(Self::on_find))
+            .on_action(cx.listener(Self::on_stage_all))
+            .on_action(cx.listener(Self::on_unstage_all))
+            .on_action(cx.listener(Self::on_discard_all))
+            .on_action(cx.listener(Self::on_amend))
+            .on_action(cx.listener(Self::on_merge_branch))
+            .on_action(cx.listener(Self::on_rebase_branch))
+            .on_action(cx.listener(Self::on_new_tag))
+            .on_action(cx.listener(Self::on_add_remote))
+            .on_action(cx.listener(Self::on_apply_latest_stash))
+            .on_action(cx.listener(Self::on_continue_operation))
+            .on_action(cx.listener(Self::on_skip_operation))
+            .on_action(cx.listener(Self::on_abort_operation))
             .size_full()
             .flex()
             .flex_col()

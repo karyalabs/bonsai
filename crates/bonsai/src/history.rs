@@ -3125,6 +3125,15 @@ impl HistoryView {
         items
     }
 
+    /// Puts the keyboard in the search box, its text selected.
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.ensure_search(window, cx);
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+    }
+
     fn ensure_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
         if let Some(input) = &self.search_input {
             return input.clone();

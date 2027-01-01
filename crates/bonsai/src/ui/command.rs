@@ -261,6 +261,14 @@ impl CommandState {
         self.input.read(cx).focus_handle(cx).focus(window, cx);
     }
 
+    /// [`Self::focus`] once the frame being built is done. A dialog's popup
+    /// is built before the dialog notes what had the keyboard, so focusing
+    /// at once would have it return there, a field that's gone, on closing.
+    pub fn focus_soon(&self, window: &mut Window, cx: &mut App) {
+        let focus = self.input.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+    }
+
     fn refilter(&mut self, cx: &mut Context<Self>) {
         let query = self.input.read(cx).value().to_lowercase();
         let query = query.trim();

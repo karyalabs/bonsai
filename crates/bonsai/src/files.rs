@@ -939,6 +939,20 @@ impl FilesView {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn filter_text(&self) -> &str {
+        &self.filter_text
+    }
+
+    /// Puts the keyboard in the filter box, its text selected.
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.ensure_filter(window, cx);
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+    }
+
     fn ensure_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
         if let Some((input, _)) = &self.filter {
             return input.clone();

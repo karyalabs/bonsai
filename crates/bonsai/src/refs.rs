@@ -204,6 +204,24 @@ pub enum RefDialog {
     },
 }
 
+impl RefDialog {
+    /// Whether the dialog shows the name field.
+    fn has_name(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateBranch { .. }
+                | Self::PullFromHere { .. }
+                | Self::StashBranch { .. }
+                | Self::RenameBranch { .. }
+                | Self::CreateTag { .. }
+                | Self::AddRemote
+                | Self::RenameRemote { .. }
+                | Self::AddWorktree { .. }
+                | Self::MovePath { .. }
+        )
+    }
+}
+
 /// How a dropped branch comes into the current one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IntegrateMode {
@@ -1570,10 +1588,7 @@ impl RefsPanel {
                     Some(RebaseOutlook::Ready(preview)) if preview.changed_copies().next().is_some()
                 );
                 if rewritten || changed_copies {
-                    this.integrate_mode = IntegrateMode::Merge;
-                    this.load_merge_preview(revision.clone(), revision.clone(), cx);
-                    this.show(RefDialog::Integrate { revision }, cx);
-                    this.set_integrate_mode(IntegrateMode::Rebase, cx);
+                    this.review_rebase(revision, cx);
                 } else {
                     let reapply = this.reapply_copies_for(&revision);
                     this.rebase(revision, None, reapply, cx);
@@ -1583,12 +1598,28 @@ impl RefsPanel {
         .detach();
     }
 
-    /// Opens the Integrate dialog for merging `revision`, its options
-    /// unfolded.
-    pub fn merge_with_options(&mut self, revision: String, cx: &mut Context<Self>) {
+    #[cfg(test)]
+    pub(crate) fn is_set_to_rebase(&self) -> bool {
+        self.integrate_mode == IntegrateMode::Rebase
+    }
+
+    /// Opens the Integrate dialog for rebasing onto `revision`.
+    pub fn review_rebase(&mut self, revision: String, cx: &mut Context<Self>) {
+        self.review_merge(revision, cx);
+        self.set_integrate_mode(IntegrateMode::Rebase, cx);
+    }
+
+    /// Opens the Integrate dialog for merging `revision`.
+    pub fn review_merge(&mut self, revision: String, cx: &mut Context<Self>) {
         self.integrate_mode = IntegrateMode::Merge;
         self.load_merge_preview(revision.clone(), revision.clone(), cx);
         self.show(RefDialog::Integrate { revision }, cx);
+    }
+
+    /// Opens the Integrate dialog for merging `revision`, its options
+    /// unfolded.
+    pub fn merge_with_options(&mut self, revision: String, cx: &mut Context<Self>) {
+        self.review_merge(revision, cx);
         self.merge_options_open = true;
     }
 
@@ -3598,12 +3629,17 @@ impl RefsPanel {
         name.update(cx, |input, cx| input.set_value(initial, window, cx));
         url.update(cx, |input, cx| input.set_value(initial_url, window, cx));
         // A field takes focus only once it is on screen, which is the next
-        // frame for a dialog that is just opening.
-        let first = if edit_url { url } else { name };
-        window.on_next_frame(move |window, cx| {
-            first.update(cx, |input, cx| input.focus(window, cx));
-            window.refresh();
-        });
+        // frame for a dialog that is just opening. A dialog without one
+        // keeps the keyboard itself: on a field that isn't shown, Escape
+        // wouldn't close it.
+        let named = self.dialog.as_ref().is_some_and(RefDialog::has_name);
+        if edit_url || named {
+            let first = if edit_url { url } else { name };
+            window.on_next_frame(move |window, cx| {
+                first.update(cx, |input, cx| input.focus(window, cx));
+                window.refresh();
+            });
+        }
         let description = match &self.dialog {
             Some(RefDialog::DescribeBranch { name }) => self
                 .snapshot(cx)
@@ -5538,18 +5574,7 @@ impl RefsPanel {
                 true,
             ),
         };
-        let with_name = matches!(
-            open,
-            RefDialog::CreateBranch { .. }
-                | RefDialog::PullFromHere { .. }
-                | RefDialog::StashBranch { .. }
-                | RefDialog::RenameBranch { .. }
-                | RefDialog::CreateTag { .. }
-                | RefDialog::AddRemote
-                | RefDialog::RenameRemote { .. }
-                | RefDialog::AddWorktree { .. }
-                | RefDialog::MovePath { .. }
-        );
+        let with_name = open.has_name();
         let with_url = matches!(
             open,
             RefDialog::AddRemote

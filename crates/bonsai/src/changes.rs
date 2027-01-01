@@ -685,6 +685,15 @@ impl ChangesView {
         &self.list
     }
 
+    /// Puts the keyboard in the filter box, its text selected.
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.ensure_filter(window, cx);
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+    }
+
     fn ensure_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
         if let Some((input, _)) = &self.filter {
             return input.clone();
@@ -1024,6 +1033,31 @@ impl ChangesView {
         });
     }
 
+    /// Stages every unstaged and untracked change listed, as the groups'
+    /// own Stage All do: never a conflict. Returns whether there were any.
+    pub fn stage_listed(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut paths = self.group_paths(Group::Unstaged);
+        paths.extend(self.group_paths(Group::Untracked));
+        let any = !paths.is_empty();
+        if any {
+            self.stage(paths, cx);
+        }
+        any
+    }
+
+    /// Asks before discarding every unstaged and untracked change listed.
+    /// Returns whether there were any.
+    pub fn ask_discard_listed(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let targets = Targets::from_rows(
+            self.rows
+                .iter()
+                .filter(|r| matches!(r.group, Group::Unstaged | Group::Untracked)),
+        );
+        let any = targets.discardable() > 0;
+        self.ask_discard_targets(targets, window, cx);
+        any
+    }
+
     pub fn unstage_all(&mut self, cx: &mut Context<Self>) {
         self.model.update(cx, |model, cx| {
             model.run("Unstage all", bonsai_git::Repository::unstage_all, cx);
@@ -1096,6 +1130,11 @@ impl ChangesView {
                 cx,
             );
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_asking_to_discard(&self) -> bool {
+        self.discard.is_open()
     }
 
     fn ask_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1482,6 +1521,33 @@ impl ChangesView {
         });
     }
 
+    /// Whether `action` is offered for `operation`, now in progress.
+    fn offers(&self, action: OperationAction, operation: InProgress) -> bool {
+        // Skipping after a failed command throws away whatever the
+        // command left in the work tree, and skipping a merge drops
+        // everything it brought in, so it isn't offered there.
+        action.applies_to(operation)
+            && !(action == OperationAction::Skip
+                && (self.stopped_on_command.is_some() || self.stopped_at_merge))
+    }
+
+    /// Whether `action` can be taken now: Continue waits for the conflicts
+    /// to be resolved.
+    #[must_use]
+    pub fn can_resolve(&self, action: OperationAction, cx: &gpui_kit::App) -> bool {
+        let Some(snapshot) = self.model.read(cx).snapshot() else {
+            return false;
+        };
+        snapshot
+            .operation
+            .is_some_and(|operation| self.offers(action, operation))
+            && !(action == OperationAction::Continue
+                && snapshot
+                    .changes
+                    .iter()
+                    .any(|c| matches!(c.kind, ChangeKind::Conflicted(_))))
+    }
+
     /// Continues, skips or aborts the merge, rebase or pick in progress.
     pub fn resolve_operation(&mut self, action: OperationAction, cx: &mut Context<Self>) {
         let name = match action {
@@ -1557,15 +1623,7 @@ impl ChangesView {
             (OperationAction::Skip, "Skip", "changes.op.skip"),
             (OperationAction::Continue, "Continue", "changes.op.continue"),
         ] {
-            if !action.applies_to(operation) {
-                continue;
-            }
-            // Skipping after a failed command throws away whatever the
-            // command left in the work tree, and skipping a merge drops
-            // everything it brought in, so it isn't offered there.
-            if action == OperationAction::Skip
-                && (self.stopped_on_command.is_some() || self.stopped_at_merge)
-            {
+            if !self.offers(action, operation) {
                 continue;
             }
             // Continue can't act with conflicts left: inactive, saying why.
@@ -2620,18 +2678,14 @@ impl ChangesView {
         self.hosted = Some(env);
     }
 
-    /// The commit box, once shown.
-    #[must_use]
-    pub fn composer(&self) -> Option<&Entity<CommitComposer>> {
-        self.composer.as_ref()
-    }
-}
-
-impl Render for ChangesView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The commit box, made on first use.
+    pub(crate) fn ensure_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<CommitComposer> {
         let model = self.model.clone();
-        let composer = self
-            .composer
+        self.composer
             .get_or_insert_with(|| {
                 let hosted = self.hosted.clone();
                 cx.new(|cx| {
@@ -2642,7 +2696,19 @@ impl Render for ChangesView {
                     composer
                 })
             })
-            .clone();
+            .clone()
+    }
+
+    /// The commit box, once shown.
+    #[must_use]
+    pub fn composer(&self) -> Option<&Entity<CommitComposer>> {
+        self.composer.as_ref()
+    }
+}
+
+impl Render for ChangesView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let composer = self.ensure_composer(window, cx);
         let filter = self.ensure_filter(window, cx);
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
