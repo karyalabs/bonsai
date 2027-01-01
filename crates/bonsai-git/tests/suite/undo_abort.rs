@@ -618,29 +618,53 @@ fn rename_conflict() {
     abort_and_back(&root, &repository);
 }
 
-/// A filter that fails while files are written, as Git LFS does over a file
-/// it no longer has, leaves nothing half done.
-#[test]
-fn smudge_fails_halfway() {
-    let (_d, root, repository) = repo();
+/// Stops a merge that brings files of `filter` in, and breaks that filter
+/// once the merge is aborted. Also returns how the merge looked.
+fn with_broken_filter(root: &Path, repository: &Repository, filter: &str) -> (Undo, String) {
     let smudge = exec(
-        &root,
+        root,
         "smudge",
         "[ -e \"$(dirname \"$0\")/broken\" ] && exit 1; cat",
     );
-    git(&root, &["config", "filter.f.clean", "cat"]);
-    git(&root, &["config", "filter.f.smudge", &smudge]);
-    git(&root, &["config", "filter.f.required", "true"]);
-    write(&root, ".git/info/attributes", "deep/* filter=f\n");
-    stop(&root, &["merge", "topic"]);
-    write(&root, "a.txt", "by hand\n");
-    let before = look(&root, &repository);
-    let undo = abort(&repository);
-    write(&root, ".git/broken", "");
+    for (key, value) in [
+        ("clean", "cat"),
+        ("smudge", smudge.as_str()),
+        // Instead of what an installed Git LFS has here.
+        ("process", ""),
+        ("required", "true"),
+    ] {
+        git(root, &["config", &format!("filter.{filter}.{key}"), value]);
+    }
+    let attributes = format!("deep/* filter={filter}\n");
+    write(root, ".git/info/attributes", &attributes);
+    stop(root, &["merge", "topic"]);
+    write(root, "a.txt", "by hand\n");
+    let before = format!("{:?}", look(root, repository));
+    let undo = abort(repository);
+    write(root, ".git/broken", "");
+    (undo, before)
+}
+
+/// Git LFS fails while files are written when it no longer has one of them.
+/// That leaves nothing half done.
+#[test]
+fn smudge_fails_halfway() {
+    let (_d, root, repository) = repo();
+    let (undo, before) = with_broken_filter(&root, &repository, "lfs");
     refused(&root, &repository, &undo, "");
     std::fs::remove_file(root.join(".git/broken")).unwrap();
     repository.apply_undo(&undo).unwrap();
-    assert_eq!(look(&root, &repository), before);
+    assert_eq!(format!("{:?}", look(&root, &repository)), before);
+}
+
+/// Files of any other filter come back from Bonsai's own copies, so a filter
+/// that fails is not in the way.
+#[test]
+fn a_broken_filter_is_not_needed() {
+    let (_d, root, repository) = repo();
+    let (undo, before) = with_broken_filter(&root, &repository, "f");
+    repository.apply_undo(&undo).unwrap();
+    assert_eq!(format!("{:?}", look(&root, &repository)), before);
 }
 
 #[test]
