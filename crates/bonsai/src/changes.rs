@@ -1509,6 +1509,7 @@ impl ChangesView {
                 name,
                 UndoHints {
                     backup: vec![path.clone(), PathBuf::from(".gitattributes")],
+                    settles: true,
                     ..UndoHints::default()
                 },
                 move |repository| repository.set_merge_rule(&path, rule),

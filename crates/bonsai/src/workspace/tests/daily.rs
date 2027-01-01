@@ -1213,3 +1213,41 @@ fn stash_conflict_after_a_finished_rebase_can_be_undone(cx: &mut TestAppContext)
         "merged by hand\n"
     );
 }
+
+fn undo_keep_both_lines(cx: &mut TestAppContext, finish: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), true);
+    stop_on_conflict(&root, &["merge", "topic"]);
+    let before = std::fs::read_to_string(root.join("a.txt")).unwrap();
+    let (workspace, cx) = open(cx, &root);
+    let changes = workspace.read_with(cx, |w, _| w.tabs[w.active].changes.clone());
+    changes.update(cx, |c, cx| {
+        c.set_merge_rule("a.txt".into(), Some(bonsai_git::MergeRule::Union), cx);
+    });
+    settle(cx);
+    let merged = std::fs::read_to_string(root.join("a.txt")).unwrap();
+    if finish {
+        cx.dispatch_action(commands::ContinueOperation);
+        settle(cx);
+    }
+    cx.dispatch_action(commands::Undo);
+    settle(cx);
+    let now = std::fs::read_to_string(root.join("a.txt")).unwrap();
+    let status = git(&root, &["status", "--porcelain"]);
+    if finish {
+        assert_eq!(now, merged);
+    } else {
+        assert_eq!(now, before);
+        assert!(status.contains("UU a.txt"), "{status}");
+    }
+}
+
+#[gpui_kit::test]
+fn undoing_keep_both_lines_brings_the_conflict_back(cx: &mut TestAppContext) {
+    undo_keep_both_lines(cx, false);
+}
+
+#[gpui_kit::test]
+fn undoing_keep_both_lines_after_the_merge(cx: &mut TestAppContext) {
+    undo_keep_both_lines(cx, true);
+}
