@@ -158,7 +158,12 @@ impl Workspace {
         };
         let snapshot = self.active_snapshot(cx);
         // What a merge staged is part of it: the commit would leave it out.
-        if snapshot.as_ref().is_some_and(|s| s.operation.is_some()) {
+        if snapshot.as_ref().is_some_and(|s| {
+            matches!(
+                s.operation,
+                Some(InProgress::Merge | InProgress::CherryPick | InProgress::Revert)
+            )
+        }) {
             return self.say_nothing_to_do(
                 "Finish the operation in progress before unstaging everything",
                 cx,

@@ -97,8 +97,38 @@ pub struct FileBackup {
     pub executable: bool,
     /// It was a symbolic link, and the blob holds where it pointed.
     pub link: bool,
-    /// Git listed it as a conflict.
-    pub conflicted: bool,
+    /// The conflict it was part of, if it was one.
+    pub conflict: Option<FileConflict>,
+}
+
+/// A conflicted file's entries in the index, and where they belong: a merge
+/// that has ended has no use for them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileConflict {
+    head: Option<Oid>,
+    /// The commits being merged or replayed; empty for a conflict outside
+    /// an operation, as `git stash pop` leaves.
+    operation: Vec<Oid>,
+    /// Each side, as `git ls-files -u -z` lists them.
+    stages: Vec<u8>,
+}
+
+impl FileConflict {
+    /// Whether it came up in a merge, rebase or other operation that ends.
+    #[must_use]
+    pub fn in_operation(&self) -> bool {
+        !self.operation.is_empty()
+    }
+}
+
+/// How far an undo got before it failed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UndoProgress {
+    /// What is left to do, to try again: the steps that ran would refuse to
+    /// run twice.
+    pub left: Option<Undo>,
+    /// What reverses the steps that ran, when they can be.
+    pub reverse: Option<Undo>,
 }
 
 /// One change an undo makes. Each names what it expects to find, and
@@ -500,13 +530,7 @@ impl Repository {
                 links.push((path.clone(), Oid::new(blob.stdout_lossy().trim())));
             }
         }
-        let conflicted = self.run_git(["diff", "--name-only", "-z", "--diff-filter=U"])?;
-        let conflicted: Vec<PathBuf> = conflicted
-            .stdout_lossy()
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .collect();
+        let conflicts = self.conflicts_of(&files)?;
         let mut blobs = Vec::new();
         if !existing.is_empty() {
             let mut stdin = Vec::new();
@@ -542,7 +566,10 @@ impl Repository {
                 FileBackup {
                     executable: metadata.as_ref().is_some_and(is_executable),
                     link: link.is_some(),
-                    conflicted: conflicted.contains(&path),
+                    conflict: conflicts
+                        .iter()
+                        .find(|(conflict, _)| *conflict == path)
+                        .map(|(_, conflict)| conflict.clone()),
                     blob: blob.or_else(|| link.map(|(_, oid)| oid.clone())),
                     path,
                 }
@@ -554,15 +581,73 @@ impl Repository {
     /// as the operation left it. Returns the undo that reverses it, for
     /// redo, when every step can be reversed.
     pub fn apply_undo(&self, undo: &Undo) -> Result<Option<Undo>> {
-        self.apply_undo_noting(undo, &mut 0)
+        self.apply_undo_noting(undo, &mut UndoProgress::default())
     }
 
-    /// [`Self::apply_undo`], counting in `done` the steps that ran, so that
-    /// after an error the others can be tried again on their own.
+    /// The conflicts among `files`.
+    fn conflicts_of(&self, files: &[PathBuf]) -> Result<Vec<(PathBuf, FileConflict)>> {
+        let listed = self.run_git(["ls-files", "-u", "-z"])?;
+        if listed.stdout.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (head, operation) = self.conflict_place()?;
+        let mut conflicts: Vec<(PathBuf, FileConflict)> = Vec::new();
+        for entry in listed.stdout.split_inclusive(|byte| *byte == 0) {
+            let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let name = String::from_utf8_lossy(&entry[tab + 1..entry.len() - 1]);
+            let path = PathBuf::from(name.as_ref());
+            if !files.contains(&path) {
+                continue;
+            }
+            if let Some((last, conflict)) = conflicts.last_mut()
+                && *last == path
+            {
+                conflict.stages.extend_from_slice(entry);
+            } else {
+                conflicts.push((
+                    path,
+                    FileConflict {
+                        head: head.clone(),
+                        operation: operation.clone(),
+                        stages: entry.to_vec(),
+                    },
+                ));
+            }
+        }
+        Ok(conflicts)
+    }
+
+    /// The commit checked out and the ones being merged or replayed.
+    fn conflict_place(&self) -> Result<(Option<Oid>, Vec<Oid>)> {
+        let read = |name: &str| -> Result<Option<Oid>> {
+            let output = self.run_git_unchecked(["rev-parse", "-q", "--verify", name])?;
+            let oid = output.stdout_lossy().trim().to_owned();
+            Ok((!oid.is_empty()).then(|| Oid::new(&oid)))
+        };
+        let mut operation = Vec::new();
+        for name in [
+            "MERGE_HEAD",
+            "REBASE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+        ] {
+            operation.extend(read(name)?);
+        }
+        Ok((read("HEAD")?, operation))
+    }
+
+    /// [`Self::apply_undo`], saying in `progress` after an error what is left
+    /// to do and how to reverse what was done.
     ///
     /// # Errors
     /// As [`Self::apply_undo`].
-    pub fn apply_undo_noting(&self, undo: &Undo, done: &mut usize) -> Result<Option<Undo>> {
+    pub fn apply_undo_noting(
+        &self,
+        undo: &Undo,
+        progress: &mut UndoProgress,
+    ) -> Result<Option<Undo>> {
         let state = self.ref_state()?;
         // Files alone can come back in the middle of a merge: that's when a
         // discarded resolution is wanted.
@@ -576,22 +661,64 @@ impl Repository {
             ));
         }
         self.check_undo(&undo.steps, &state)?;
-        let mut redo = Some(Vec::new());
-        for step in &undo.steps {
-            let inverse = self.apply_step(step)?;
-            *done += 1;
-            match (&mut redo, inverse) {
-                (Some(steps), Some(inverse)) => steps.push(inverse),
-                _ => redo = None,
-            }
-        }
-        Ok(redo.map(|mut steps| {
-            steps.reverse();
+        let named = |mut steps: Vec<UndoStep>| -> Undo {
+            self.expect_as_now(&mut steps);
             Undo {
                 name: undo.name.clone(),
                 steps,
             }
+        };
+        let mut redo = Some(Vec::new());
+        for (done, step) in undo.steps.iter().enumerate() {
+            let saved = match step {
+                UndoStep::RestoreFiles { files, .. } => {
+                    let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+                    Some((self.back_up_files(&paths)?, paths))
+                }
+                _ => None,
+            };
+            match self.apply_step(step) {
+                Ok(inverse) => match (&mut redo, inverse) {
+                    (Some(steps), Some(inverse)) => steps.push(inverse),
+                    _ => redo = None,
+                },
+                Err(error) => {
+                    // Some of the files may have been written.
+                    let mut reverse = redo.unwrap_or_default();
+                    if let Some((files, paths)) = saved
+                        && self.back_up_files(&paths).ok().as_ref() != Some(&files)
+                    {
+                        reverse.push(UndoStep::RestoreFiles {
+                            files,
+                            expect: Vec::new(),
+                        });
+                    }
+                    if done > 0 || !reverse.is_empty() {
+                        reverse.reverse();
+                        progress.left = Some(named(undo.steps[done..].to_vec()));
+                        progress.reverse = (!reverse.is_empty()).then(|| named(reverse));
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(redo.map(|mut steps| {
+            steps.reverse();
+            named(steps)
         }))
+    }
+
+    /// Takes the files as they are now for how the operation left them: a
+    /// reset among the steps changes files that another step saved.
+    fn expect_as_now(&self, steps: &mut [UndoStep]) {
+        for step in steps {
+            if let UndoStep::RestoreFiles { files, expect } = step {
+                let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+                if let Ok(now) = self.back_up_files(&paths) {
+                    *expect = now;
+                }
+            }
+        }
     }
 
     /// Checks the steps that read state up front, so nothing runs when the
@@ -604,6 +731,7 @@ impl Repository {
         };
         for step in steps {
             if let UndoStep::RestoreFiles { files, expect } = step {
+                self.check_conflicts_open(files, expect)?;
                 self.check_unedited(files, expect)?;
             }
             // Git's own plumbing would move a branch under another
@@ -672,6 +800,9 @@ impl Repository {
     fn apply_step(&self, step: &UndoStep) -> Result<Option<UndoStep>> {
         match step {
             UndoStep::Reset { target, mode, .. } => {
+                // Files written back a moment ago look changed to Git until
+                // it reads them, and it refuses to reset over those.
+                self.run_git_unchecked(["update-index", "-q", "--refresh"])?;
                 self.run_git(["reset", "-q", mode.flag(), target.as_str()])?;
             }
             UndoStep::Switch { target, .. } => match target {
@@ -741,31 +872,51 @@ impl Repository {
         Ok(step.inverse())
     }
 
-    /// Lists files that were conflicts as conflicts again, or as resolved
-    /// again on redo. Only in the middle of the operation they belong to.
-    fn restore_conflicts(&self, files: &[FileBackup], expect: &[FileBackup]) -> Result<()> {
-        if !self.ref_state()?.busy {
-            return Ok(());
-        }
-        for file in files {
-            let left = expect
-                .iter()
-                .any(|e| e.path == file.path && e.conflicted != file.conflicted);
-            if !left {
-                continue;
+    /// Refuses to bring back a conflict, or settle one again, once the merge
+    /// it was part of has ended: its markers would land in a finished file.
+    fn check_conflicts_open(&self, files: &[FileBackup], expect: &[FileBackup]) -> Result<()> {
+        let mut place = None;
+        for (file, conflict) in files
+            .iter()
+            .chain(expect)
+            .filter_map(|file| Some((file, file.conflict.as_ref()?)))
+        {
+            let (head, operation) = match &mut place {
+                Some(place) => place,
+                none => none.insert(self.conflict_place()?),
+            };
+            if *head != conflict.head || *operation != conflict.operation {
+                return Err(Error::Refused(format!(
+                    "The conflict in {} is over, so undoing would put its markers back into a finished file.",
+                    file.path.display()
+                )));
             }
-            let path = file.path.as_os_str().to_owned();
-            if file.conflicted {
-                // Git keeps both sides until the merge is committed. When
-                // it hasn't, the text is back all the same.
-                self.run_git_unchecked([
-                    "update-index".into(),
-                    "--unresolve".into(),
-                    "--".into(),
-                    path,
-                ])?;
-            } else {
-                self.stage(std::slice::from_ref(&file.path))?;
+        }
+        Ok(())
+    }
+
+    /// Lists files that were conflicts as conflicts again, or as resolved
+    /// again on redo.
+    fn restore_conflicts(&self, files: &[FileBackup], expect: &[FileBackup]) -> Result<()> {
+        for file in files {
+            let left = expect.iter().find(|left| left.path == file.path);
+            match (&file.conflict, left.and_then(|left| left.conflict.as_ref())) {
+                (Some(conflict), None) => {
+                    let zero = "0".repeat(conflict.head.as_ref().map_or(40, |h| h.as_str().len()));
+                    let mut entries = format!("0 {zero}\t").into_bytes();
+                    entries.extend_from_slice(file.path.to_string_lossy().as_bytes());
+                    entries.push(0);
+                    entries.extend_from_slice(&conflict.stages);
+                    self.git().run(
+                        &self
+                            .git()
+                            .command(["update-index", "-z", "--index-info"])
+                            .cwd(self.root())
+                            .stdin(entries),
+                    )?;
+                }
+                (None, Some(_)) => self.stage(std::slice::from_ref(&file.path))?,
+                _ => {}
             }
         }
         Ok(())
@@ -809,6 +960,7 @@ impl Repository {
     pub fn files_lost_by_hard_reset(&self, target: &str) -> Result<Vec<PathBuf>> {
         let list = |args: &[&str]| -> Result<Vec<PathBuf>> {
             let mut full = vec!["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff"];
+            full.push("--ignore-submodules=dirty");
             full.extend_from_slice(args);
             let output = self.run_git(full)?;
             Ok(output
@@ -823,6 +975,8 @@ impl Repository {
         let mut files = list(&["--"])?;
         files.extend(list(&["--cached", "--"])?);
         let root = self.root();
+        // A reset leaves what is inside a submodule alone.
+        files.retain(|path| !self.is_checked_out_submodule(path));
         for path in list(&["--cached", "--diff-filter=D", target, "--"])? {
             if let Some((blocker, _)) = self.blocked_by(&path) {
                 files.push(blocker);
@@ -833,6 +987,12 @@ impl Repository {
         files.sort();
         files.dedup();
         Ok(files)
+    }
+
+    /// Whether `path` is a folder with a repository of its own.
+    #[must_use]
+    pub fn is_checked_out_submodule(&self, path: &Path) -> bool {
+        self.root().join(path).join(".git").exists()
     }
 
     /// Refuses when one of `files` can't be written back, so that none is.

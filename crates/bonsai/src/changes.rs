@@ -1533,7 +1533,7 @@ impl ChangesView {
             model.run_with(
                 name,
                 UndoHints {
-                    backup: paths.clone(),
+                    backup: resolution_backup(model.repository(), &paths),
                     ..UndoHints::default()
                 },
                 move |repository| {
@@ -3252,6 +3252,19 @@ fn clean_state(snapshot: &bonsai_git::Snapshot, theme: &UiTheme) -> impl IntoEle
                 )
                 .child(next),
         )
+}
+
+/// The files to save before settling conflicts in `paths`. A submodule is a
+/// repository of its own, which isn't saved file by file.
+pub(crate) fn resolution_backup(
+    repository: &bonsai_git::Repository,
+    paths: &[PathBuf],
+) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .filter(|path| !repository.is_checked_out_submodule(path))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]

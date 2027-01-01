@@ -2754,10 +2754,24 @@ impl DiffPane {
     /// Text the diff couldn't read as UTF-8 shows as replacement characters,
     /// and a patch of them would write those into the file.
     fn refuse_unreadable(&mut self, partial: &str, cx: &mut Context<Self>) -> bool {
-        let unreadable = partial.contains(char::REPLACEMENT_CHARACTER);
+        let shows = |line: &str| line.contains(char::REPLACEMENT_CHARACTER);
+        // A file that is UTF-8 on disk can hold that character itself.
+        let on_disk = match &self.target {
+            Some(DiffTarget::Unstaged(paths)) => {
+                let root = self.model.read(cx).repository().root();
+                paths.iter().all(|path| {
+                    std::fs::read(root.join(path))
+                        .is_ok_and(|bytes| std::str::from_utf8(&bytes).is_ok())
+                })
+            }
+            _ => false,
+        };
+        let unreadable = partial
+            .lines()
+            .any(|line| (line.starts_with('-') || !on_disk) && shows(line));
         if unreadable {
             self.error = Some(
-                "Some of these lines aren't UTF-8 text, so Bonsai can't take only them. Stage or discard the whole file instead."
+                "Some of these lines may not be UTF-8 text, so Bonsai can't take only them. Stage or discard the whole file instead."
                     .into(),
             );
             cx.notify();

@@ -13,8 +13,8 @@ use std::{
 use std::path::PathBuf;
 
 use bonsai_git::{
-    CancelToken, CloneProgress, CommandRecord, FileBackup, Head, Progress, RefState, Repository,
-    ResetMode, Snapshot, Undo, UndoStep, plan_undo,
+    CancelToken, CloneProgress, CommandRecord, FileBackup, FileConflict, Head, Progress, RefState,
+    Repository, ResetMode, Snapshot, Undo, UndoProgress, UndoStep, plan_undo,
 };
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 
@@ -71,9 +71,9 @@ enum UndoRole {
     /// undo, and the undo history stays as it is.
     ReadOnly,
     /// Undoing one: its reverse becomes the redo.
-    Undo(Undo, Arc<Mutex<Option<Undo>>>),
+    Undo(Undo, Arc<Mutex<UndoProgress>>),
     /// Redoing one: its reverse becomes the undo again.
-    Redo(Undo, Arc<Mutex<Option<Undo>>>),
+    Redo(Undo, Arc<Mutex<UndoProgress>>),
 }
 
 /// What a finished operation means for undo, so the workspace can offer it.
@@ -450,28 +450,23 @@ impl RepositoryModel {
     fn queue_history(
         &mut self,
         name: String,
-        role: fn(Undo, Arc<Mutex<Option<Undo>>>) -> UndoRole,
+        role: fn(Undo, Arc<Mutex<UndoProgress>>) -> UndoRole,
         undo: Undo,
         cx: &mut Context<Self>,
     ) {
-        let slot = Arc::new(Mutex::new(None));
+        let slot = Arc::new(Mutex::new(UndoProgress::default()));
         let result = slot.clone();
         let steps = undo.clone();
         self.queue.push_back(PendingOperation {
             name: name.into(),
             run: Box::new(move |repository| {
-                let mut done = 0;
-                let reverse = repository.apply_undo_noting(&steps, &mut done);
+                let mut progress = UndoProgress::default();
+                let reverse = repository.apply_undo_noting(&steps, &mut progress);
                 if let Ok(mut slot) = result.lock() {
-                    *slot = match &reverse {
-                        Ok(reverse) => reverse.clone(),
-                        // What's left, to try again: the steps that ran
-                        // would refuse to run twice.
-                        Err(_) => Some(Undo {
-                            name: steps.name.clone(),
-                            steps: steps.steps[done..].to_vec(),
-                        }),
-                    };
+                    if let Ok(reverse) = &reverse {
+                        progress.reverse.clone_from(reverse);
+                    }
+                    *slot = progress;
                 }
                 reverse.map(|_| ())
             }),
@@ -617,15 +612,18 @@ impl RepositoryModel {
                 }
             };
             let result = run(&repository);
-            // Files it left as they were need no restoring, and an undo of
-            // nothing but them would be an empty step.
-            let files = files.map(|files| {
-                let left = repository.back_up_files(&backup).unwrap_or_default();
-                if result.is_ok() && left == files {
-                    (Vec::new(), Vec::new())
-                } else {
-                    (files, left)
-                }
+            // Files it left as they were need no restoring: an undo would
+            // stop over what was changed in them since.
+            let files = files.map(|mut files| {
+                let mut left = repository.back_up_files(&backup).unwrap_or_default();
+                let same: Vec<_> = files
+                    .iter()
+                    .filter(|file| left.contains(file))
+                    .map(|file| file.path.clone())
+                    .collect();
+                files.retain(|file| !same.contains(&file.path));
+                left.retain(|file| !same.contains(&file.path));
+                (files, left)
             });
             // Both only read what the operation left, so they go at once.
             let (after, snapshot) = std::thread::scope(|scope| {
@@ -722,14 +720,14 @@ impl RepositoryModel {
                 });
                 UndoNote::Undoable
             }
-            UndoRole::Undo(_, slot) => match slot.lock().ok().and_then(|mut slot| slot.take()) {
+            UndoRole::Undo(_, slot) => match take_progress(&slot).reverse {
                 Some(redo) => {
                     self.redo.push(redo);
                     UndoNote::Redoable
                 }
                 None => UndoNote::None,
             },
-            UndoRole::Redo(_, slot) => match slot.lock().ok().and_then(|mut slot| slot.take()) {
+            UndoRole::Redo(_, slot) => match take_progress(&slot).reverse {
                 Some(undo) => {
                     self.push_undo(undo);
                     UndoNote::Undoable
@@ -744,9 +742,40 @@ impl RepositoryModel {
     fn restore_history(&mut self, history: UndoRole) {
         match history {
             UndoRole::Record | UndoRole::ReadOnly => {}
-            UndoRole::Undo(undo, left) => self.undo.push(steps_left(&left).unwrap_or(undo)),
-            UndoRole::Redo(redo, left) => self.redo.push(steps_left(&left).unwrap_or(redo)),
+            // What did run is in the other list, so that the files it
+            // replaced are never out of reach.
+            UndoRole::Undo(undo, slot) => {
+                let progress = take_progress(&slot);
+                self.undo.push(progress.left.unwrap_or(undo));
+                self.redo.extend(progress.reverse);
+            }
+            UndoRole::Redo(redo, slot) => {
+                let progress = take_progress(&slot);
+                self.redo.push(progress.left.unwrap_or(redo));
+                self.undo.extend(progress.reverse);
+            }
         }
+        self.drop_ended_conflicts();
+    }
+
+    /// Forgets how to bring back the conflicts of an operation that has
+    /// ended, which would also keep older steps from being undone.
+    fn drop_ended_conflicts(&mut self) {
+        if self.snapshot.as_ref().is_none_or(|s| s.operation.is_some()) {
+            return;
+        }
+        let open = |undo: &Undo| {
+            !undo.steps.iter().any(|step| match step {
+                UndoStep::RestoreFiles { files, expect } => files
+                    .iter()
+                    .chain(expect)
+                    .filter_map(|file| file.conflict.as_ref())
+                    .any(FileConflict::in_operation),
+                _ => false,
+            })
+        };
+        self.undo.retain(open);
+        self.redo.retain(open);
     }
 
     fn push_undo(&mut self, undo: Undo) {
@@ -771,6 +800,7 @@ impl RepositoryModel {
                             .as_ref()
                             .is_none_or(|before| before.changes != snapshot.changes);
                     self.snapshot = Some(snapshot);
+                    self.drop_ended_conflicts();
                     cx.emit(RepositoryEvent::SnapshotChanged);
                     self.note_status_changed(status_changed, cx);
                 } else if edited {
@@ -789,9 +819,9 @@ impl RepositoryModel {
     }
 }
 
-/// What an undo that failed left to do.
-fn steps_left(slot: &Mutex<Option<Undo>>) -> Option<Undo> {
-    slot.lock().ok()?.take()
+fn take_progress(slot: &Mutex<UndoProgress>) -> UndoProgress {
+    slot.lock()
+        .map_or_default(|mut slot| std::mem::take(&mut *slot))
 }
 
 #[cfg(test)]

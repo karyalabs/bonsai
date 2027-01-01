@@ -187,14 +187,10 @@ fn what_an_undo_had_left_can_be_tried_again() {
     std::fs::remove_file(root.join("a.txt")).unwrap();
     std::fs::create_dir(root.join("a.txt")).unwrap();
     std::fs::write(root.join("a.txt/inside"), "x").unwrap();
-    let mut done = 0;
-    assert!(repository.apply_undo_noting(&undo, &mut done).is_err());
-    assert_eq!(done, 1);
+    let mut progress = bonsai_git::UndoProgress::default();
+    assert!(repository.apply_undo_noting(&undo, &mut progress).is_err());
     std::fs::rename(root.join("a.txt"), root.join("moved")).unwrap();
-    let left = Undo {
-        name: undo.name.clone(),
-        steps: undo.steps[done..].to_vec(),
-    };
+    let left = progress.left.unwrap();
     repository.apply_undo(&left).unwrap();
     assert_eq!(read(&root, "a.txt"), "precious\n");
 }
@@ -274,4 +270,124 @@ fn merging_by_full_name_writes_the_message_git_writes_for_the_short_one() {
             .unwrap();
         assert_eq!(git(&root, &["log", "-1", "--format=%B"]).trim(), message);
     }
+}
+
+#[test]
+fn a_hard_reset_can_be_undone_redone_and_undone_again() {
+    let (_dir, root, repository) = repo();
+    commit(&root, "a.txt", "two\n");
+    std::fs::write(root.join("a.txt"), "precious\n").unwrap();
+    let undo = hard_reset(&repository, "HEAD~1");
+    let redo = repository.apply_undo(&undo).unwrap().unwrap();
+    assert_eq!(read(&root, "a.txt"), "precious\n");
+    let again = repository.apply_undo(&redo).unwrap().unwrap();
+    assert_eq!(read(&root, "a.txt"), "base\n");
+    repository.apply_undo(&again).unwrap();
+    assert_eq!(read(&root, "a.txt"), "precious\n");
+}
+
+#[test]
+fn undoing_a_resolution_after_a_stash_pop_brings_the_conflict_back() {
+    let (_dir, root, repository) = repo();
+    std::fs::write(root.join("a.txt"), "stashed\n").unwrap();
+    git(&root, &["stash"]);
+    commit(&root, "a.txt", "other\n");
+    let program = Git::locate(None).unwrap();
+    let _ = program.run(&program.command(["stash", "pop"]).cwd(&root));
+    assert_eq!(git(&root, &["status", "--porcelain"]), "UU a.txt\n");
+    let paths = [PathBuf::from("a.txt")];
+    let files = repository.back_up_files(&paths).unwrap();
+    let segments = repository.read_conflicts(&paths[0]).unwrap();
+    repository
+        .write_resolution(&paths[0], &segments, &[Some(Resolution::Ours)])
+        .unwrap();
+    let expect = repository.back_up_files(&paths).unwrap();
+    repository
+        .apply_undo(&Undo {
+            name: "R".into(),
+            steps: vec![UndoStep::RestoreFiles { files, expect }],
+        })
+        .unwrap();
+    assert!(read(&root, "a.txt").contains("<<<<<<<"));
+    assert_eq!(git(&root, &["status", "--porcelain"]), "UU a.txt\n");
+}
+
+#[test]
+fn keeping_a_deletion_can_be_undone_and_redone() {
+    let (_dir, root, repository) = repo();
+    git(&root, &["switch", "-qc", "topic"]);
+    git(&root, &["rm", "-q", "a.txt"]);
+    git(&root, &["commit", "-qm", "rm"]);
+    git(&root, &["switch", "-q", "main"]);
+    commit(&root, "a.txt", "main\n");
+    let program = Git::locate(None).unwrap();
+    let _ = program.run(&program.command(["merge", "topic"]).cwd(&root));
+    let before = git(&root, &["status", "--porcelain"]);
+    let paths = [PathBuf::from("a.txt")];
+    let files = repository.back_up_files(&paths).unwrap();
+    repository.resolve_with(&paths, Side::Theirs).unwrap();
+    let resolved = git(&root, &["status", "--porcelain"]);
+    let expect = repository.back_up_files(&paths).unwrap();
+    let redo = repository
+        .apply_undo(&Undo {
+            name: "R".into(),
+            steps: vec![UndoStep::RestoreFiles { files, expect }],
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(git(&root, &["status", "--porcelain"]), before);
+    repository.apply_undo(&redo).unwrap();
+    assert_eq!(git(&root, &["status", "--porcelain"]), resolved);
+}
+
+#[test]
+fn undoing_a_hard_reset_leaves_work_in_a_submodule_alone() {
+    let (dir, root, repository) = repo();
+    let sub = dir.path().join("sub");
+    Repository::init(&Git::locate(None).unwrap(), &sub, Some("main")).unwrap();
+    git(&sub, &["config", "user.name", "a"]);
+    git(&sub, &["config", "user.email", "a@b"]);
+    commit(&sub, "s.txt", "s\n");
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            sub.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    git(&root, &["commit", "-qm", "sub"]);
+    commit(&root, "a.txt", "two\n");
+    std::fs::write(root.join("sub/s.txt"), "dirty\n").unwrap();
+    std::fs::write(root.join("a.txt"), "precious\n").unwrap();
+    assert!(repository.is_checked_out_submodule(Path::new("sub")));
+    let undo = hard_reset(&repository, "HEAD~1");
+    // work goes on in the submodule, which the reset never touched
+    std::fs::write(root.join("sub/s.txt"), "dirtier\n").unwrap();
+    repository.apply_undo(&undo).unwrap();
+    assert_eq!(read(&root, "a.txt"), "precious\n");
+}
+
+#[test]
+fn the_rest_of_a_half_done_undo_runs_once_its_way_is_clear() {
+    let (_dir, root, repository) = repo();
+    commit(&root, "z.txt", "z\n");
+    commit(&root, "a.txt", "two\n");
+    std::fs::write(root.join("a.txt"), "precious\n").unwrap();
+    std::fs::write(root.join("z.txt"), "precious z\n").unwrap();
+    let undo = hard_reset(&repository, "HEAD~1");
+    std::fs::remove_file(root.join("z.txt")).unwrap();
+    std::fs::create_dir(root.join("z.txt")).unwrap();
+    std::fs::write(root.join("z.txt/inside"), "x").unwrap();
+    let mut progress = bonsai_git::UndoProgress::default();
+    assert!(repository.apply_undo_noting(&undo, &mut progress).is_err());
+    assert!(progress.reverse.is_some(), "what ran can be reversed");
+    std::fs::rename(root.join("z.txt"), root.join("moved")).unwrap();
+    repository.apply_undo(&progress.left.unwrap()).unwrap();
+    assert_eq!(read(&root, "a.txt"), "precious\n");
+    assert_eq!(read(&root, "z.txt"), "precious z\n");
 }

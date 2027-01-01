@@ -252,7 +252,9 @@ pub use sync::{
 };
 pub use tag_check::{CommitSignatureCheck, TagCheck, TagSignature};
 pub use trailers::{TRAILER_KINDS, TRAILER_VALUES, TrailerKind};
-pub use undo::{FileBackup, HeadRef, RefState, Undo, UndoReset, UndoStep, plan_undo};
+pub use undo::{
+    FileBackup, FileConflict, HeadRef, RefState, Undo, UndoProgress, UndoReset, UndoStep, plan_undo,
+};
 pub use version::GitVersion;
 pub use word_diff::{WordFile, WordHunk, WordKind, WordLine, parse_word_diff};
 pub use worktree::{IgnoreRule, case_collisions, move_problem};

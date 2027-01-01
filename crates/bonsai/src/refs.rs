@@ -2355,6 +2355,7 @@ impl RefsPanel {
                     .filter(|branch| branch.name != "HEAD")
                     .map(|branch| format!("{}/{}", branch.remote, branch.name)),
             )
+            .map(|name| self.branch_revision(&name, cx))
             .collect();
         if let Some(revision) = &revision
             && !candidates.contains(revision)

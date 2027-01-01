@@ -931,3 +931,168 @@ fn merging_a_branch_takes_it_and_not_a_tag_of_its_name(cx: &mut TestAppContext) 
         "Merge branch 'topic'"
     );
 }
+
+#[gpui_kit::test]
+fn edits_survive_redoing_a_hard_reset(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    std::fs::write(root.join("a.txt"), "precious\n").unwrap();
+    let (workspace, cx) = open(cx, &root);
+    let refs = workspace.read_with(cx, |w, _| w.active_refs().unwrap());
+    refs.update(cx, |r, cx| {
+        r.reset("HEAD~1".into(), bonsai_git::ResetMode::Hard, cx);
+    });
+    settle(cx);
+    cx.dispatch_action(commands::Undo);
+    settle(cx);
+    cx.dispatch_action(commands::Redo);
+    settle(cx);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "base
+"
+    );
+    cx.dispatch_action(commands::Undo);
+    settle(cx);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "precious\n"
+    );
+}
+
+#[gpui_kit::test]
+fn undo_leaves_a_finished_merges_files_alone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), true);
+    stop_on_conflict(&root, &["merge", "topic"]);
+    let (workspace, cx) = open(cx, &root);
+    let conflict = conflict_view(&workspace, cx);
+    conflict.update(cx, |c, cx| {
+        c.resolve(0, Some(by_hand("merged\n")), cx);
+        c.save(cx);
+    });
+    settle(cx);
+    cx.dispatch_action(commands::ContinueOperation);
+    settle(cx);
+    cx.dispatch_action(commands::Undo);
+    settle(cx);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "merged\n"
+    );
+}
+
+fn twins(dir: &Path) -> PathBuf {
+    let root = branches(dir, false);
+    let text = |x: &str| format!("{x}\n1\n2\n3\n4\n5\n6\n7\n8\n{x}\n");
+    for (branch, x) in [("topic", "T"), ("main", "M")] {
+        git(&root, &["switch", "-q", branch]);
+        for name in ["twin.txt", "z.txt"] {
+            std::fs::write(root.join(name), text(x)).unwrap();
+        }
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", x]);
+    }
+    stop_on_conflict(&root, &["merge", "topic"]);
+    root
+}
+
+#[gpui_kit::test]
+fn a_choice_stays_with_its_own_of_two_identical_conflicts(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = twins(dir.path());
+    // Both files fully conflict as add/add; make two separate regions.
+    let region = "<<<<<<< HEAD\nM\n=======\nT\n>>>>>>> topic\n";
+    std::fs::write(root.join("twin.txt"), format!("{region}1\n2\n3\n{region}")).unwrap();
+    let (workspace, cx) = open(cx, &root);
+    let conflict = conflict_view(&workspace, cx);
+    let kind = bonsai_git::ConflictKind::BothAdded;
+    let show = |path: &str, cx: &mut VisualTestContext| {
+        conflict.update(cx, |c, cx| c.show(path.into(), kind, cx));
+        settle(cx);
+    };
+    show("twin.txt", cx);
+    conflict.update(cx, |c, cx| {
+        c.resolve(1, Some(bonsai_git::Resolution::Theirs), cx);
+    });
+    show("z.txt", cx);
+    show("twin.txt", cx);
+    conflict.update(cx, crate::conflict_view::ConflictView::save);
+    settle(cx);
+    assert!(
+        std::fs::read_to_string(root.join("twin.txt"))
+            .unwrap()
+            .starts_with("<<<<<<<")
+    );
+}
+
+#[gpui_kit::test]
+fn choices_survive_a_file_that_is_empty_for_a_moment(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), true);
+    stop_on_conflict(&root, &["merge", "topic"]);
+    let (workspace, cx) = open(cx, &root);
+    let conflict = conflict_view(&workspace, cx);
+    conflict.update(cx, |c, cx| {
+        c.resolve(0, Some(by_hand("an hour of typing\n")), cx);
+    });
+    let text = std::fs::read(root.join("a.txt")).unwrap();
+    std::fs::write(root.join("a.txt"), "").unwrap();
+    cx.dispatch_action(commands::Refresh);
+    settle(cx);
+    std::fs::write(root.join("a.txt"), text).unwrap();
+    cx.dispatch_action(commands::Refresh);
+    settle(cx);
+    conflict.read_with(cx, |c, _| {
+        assert_eq!(c.resolutions(), [Some(by_hand("an hour of typing\n"))]);
+    });
+}
+
+#[gpui_kit::test]
+fn merging_several_takes_branches_and_not_tags_of_their_names(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    git(&root, &["tag", "topic", "main"]);
+    let (workspace, cx) = open(cx, &root);
+    let refs = workspace.read_with(cx, |w, _| w.active_refs().unwrap());
+    refs.update(cx, |r, cx| {
+        r.merge_several(None, cx);
+        r.choose_for_merge("refs/heads/topic", true, cx);
+    });
+    cx.update(|window, cx| refs.update(cx, |r, cx| r.confirm(window, cx)));
+    settle(cx);
+    assert!(root.join("t.txt").exists());
+}
+
+#[gpui_kit::test]
+fn unstage_all_works_during_a_bisect(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    git(&root, &["bisect", "start"]);
+    std::fs::write(root.join("a.txt"), "x\n").unwrap();
+    git(&root, &["add", "a.txt"]);
+    let (_workspace, cx) = open(cx, &root);
+    cx.dispatch_action(commands::UnstageAll);
+    settle(cx);
+    assert_eq!(git(&root, &["diff", "--cached", "--name-only"]), "");
+}
+
+#[gpui_kit::test]
+fn undo_leaves_the_next_stop_of_a_rebase_alone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = rebase_with_two_stops(dir.path());
+    let (workspace, cx) = open(cx, &root);
+    let conflict = conflict_view(&workspace, cx);
+    // resolve stop 1, go on to stop 2, press Undo
+    conflict.update(cx, |c, cx| {
+        c.resolve(0, Some(bonsai_git::Resolution::Ours), cx);
+        c.save(cx);
+    });
+    settle(cx);
+    cx.dispatch_action(commands::ContinueOperation);
+    settle(cx);
+    let before = std::fs::read_to_string(root.join("a.txt")).unwrap();
+    cx.dispatch_action(commands::Undo);
+    settle(cx);
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), before);
+}

@@ -82,6 +82,30 @@ fn conflicts_in(segments: &[Segment]) -> impl Iterator<Item = &bonsai_git::Confl
     })
 }
 
+/// Where each of `choices`' conflicts is in `conflicts`. Of several that read
+/// the same, the first is the first and so on; when their number changed
+/// there is no telling which is which, so none is matched.
+fn match_up(choices: &Choices, conflicts: &[&bonsai_git::Conflict]) -> Vec<Option<usize>> {
+    let same = |conflict: &bonsai_git::Conflict| -> Vec<usize> {
+        (0..conflicts.len())
+            .filter(|at| conflicts[*at] == conflict)
+            .collect()
+    };
+    choices
+        .iter()
+        .enumerate()
+        .map(|(index, (conflict, _))| {
+            let places = same(conflict);
+            let twins = choices.iter().filter(|(c, _)| c == conflict).count();
+            let before = choices[..index]
+                .iter()
+                .filter(|(c, _)| c == conflict)
+                .count();
+            (places.len() == twins).then(|| places[before])
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     Idle,
@@ -207,7 +231,9 @@ impl ConflictView {
         };
         let choices = self.choices();
         if choices.iter().any(|(_, choice)| choice.is_some()) {
-            self.aside.insert(path, choices);
+            let waiting = self.aside.entry(path).or_default();
+            waiting.retain(|(conflict, _)| !choices.iter().any(|(c, _)| c == conflict));
+            waiting.extend(choices);
         }
     }
 
@@ -294,51 +320,68 @@ impl ConflictView {
         shown_anew: bool,
         cx: &mut Context<Self>,
     ) {
-        let aside = self.path.as_ref().and_then(|path| self.aside.remove(path));
         // Redrawing closes an open menu, so not without a reason.
-        if !shown_anew && aside.is_none() && status == self.status && remembered == self.remembered
-        {
+        let waiting = self
+            .path
+            .as_ref()
+            .is_some_and(|path| self.aside.contains_key(path));
+        if !shown_anew && !waiting && status == self.status && remembered == self.remembered {
             return;
         }
         self.remembered = remembered;
-        let mut before: Vec<_> = self
-            .choices()
-            .into_iter()
-            .enumerate()
-            .map(|(index, (conflict, choice))| (Some(index), conflict, choice))
-            .collect();
-        before.extend(
-            aside
-                .into_iter()
-                .flatten()
-                .map(|(conflict, choice)| (None, conflict, choice)),
-        );
-        let editing = self.editing.take();
-        self.resolutions.clear();
-        if let Status::Ready(segments) = &status {
-            for (index, conflict) in conflicts_in(segments).enumerate() {
-                let same = |choice: &(Option<usize>, _, _)| choice.1 == *conflict;
-                let mut choice = None;
-                if let Some(at) = before.iter().position(same) {
-                    let (was_at, _, chosen) = before.remove(at);
-                    choice = chosen;
-                    if let Some((edited, input)) = &editing
-                        && was_at == Some(*edited)
-                    {
-                        self.editing = Some((index, input.clone()));
-                    }
-                }
-                // What was set aside, where the screen had no choice yet.
-                if choice.is_none()
-                    && let Some(at) = before
-                        .iter()
-                        .position(|c| c.0.is_none() && c.2.is_some() && same(c))
-                {
-                    choice = before.remove(at).2;
-                }
-                self.resolutions.push(choice);
+        let conflicts: Vec<_> = match &status {
+            Status::Ready(segments) => conflicts_in(segments).collect(),
+            _ => Vec::new(),
+        };
+        let shown = self.choices();
+        let aside = self
+            .path
+            .as_ref()
+            .and_then(|path| self.aside.remove(path))
+            .unwrap_or_default();
+        let places = match_up(&shown, &conflicts);
+        let mut resolutions = vec![None; conflicts.len()];
+        for (place, (_, choice)) in places.iter().zip(&shown) {
+            if let Some(at) = place {
+                resolutions[*at].clone_from(choice);
             }
         }
+        // Conflicts that aren't in the file now may be back in a moment: a
+        // tool may be writing it.
+        let mut later: Choices = Vec::new();
+        let editing = self.editing.take();
+        for (index, (place, (conflict, choice))) in places.iter().zip(&shown).enumerate() {
+            let edit = editing.as_ref().filter(|(at, _)| *at == index);
+            match (place, edit) {
+                (Some(at), Some((_, input))) => self.editing = Some((*at, input.clone())),
+                (Some(_), None) => {}
+                (None, edit) => {
+                    let typed = edit
+                        .map(|(_, input)| input.read(cx).value().to_string())
+                        .filter(|text| !bonsai_git::Conflict::has_markers(text))
+                        .map(|text| conflict.custom(&text));
+                    later.push((conflict.clone(), typed.or_else(|| choice.clone())));
+                }
+            }
+        }
+        if later.iter().all(|(_, choice)| choice.is_none()) {
+            later.clear();
+        }
+        let places = match_up(&aside, &conflicts);
+        for (place, (conflict, choice)) in places.into_iter().zip(aside) {
+            match place {
+                Some(at) if resolutions[at].is_none() => resolutions[at] = choice,
+                Some(_) => {}
+                None if later.iter().any(|(other, _)| *other == conflict) => {}
+                None => later.push((conflict, choice)),
+            }
+        }
+        if let Some(path) = &self.path
+            && !later.is_empty()
+        {
+            self.aside.insert(path.clone(), later);
+        }
+        self.resolutions = resolutions;
         if self.editing.is_none() {
             self.edit_error = None;
         }
@@ -599,7 +642,10 @@ impl ConflictView {
             model.run_with(
                 name,
                 UndoHints {
-                    backup: vec![path.clone()],
+                    backup: crate::changes::resolution_backup(
+                        model.repository(),
+                        std::slice::from_ref(&path),
+                    ),
                     ..UndoHints::default()
                 },
                 move |repository| {
