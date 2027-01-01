@@ -1088,17 +1088,26 @@ fn a_locked_index_is_left_alone() {
 }
 
 /// On a Mac's disk, the old name is there when the new one is looked for.
+/// Git leaves the old one on such a disk; the person may have corrected it.
 #[test]
 fn a_rename_of_case_alone() {
-    let (_d, root, repository) = repo();
-    commit(&root, &[("Readme.md", "read\n")], "readme");
-    git(&root, &["switch", "-qc", "cased"]);
-    git(&root, &["mv", "Readme.md", "README.md"]);
-    commit(&root, &[("a.txt", "cased\n")], "cased");
-    git(&root, &["switch", "-q", "main"]);
-    commit(&root, &[("a.txt", "main again\n")], "main again");
-    stop(&root, &["merge", "cased"]);
-    abort_and_back(&root, &repository);
+    for by_hand in [false, true] {
+        let (_d, root, repository) = repo();
+        commit(&root, &[("dir/Readme.md", "read\n")], "readme");
+        git(&root, &["switch", "-qc", "cased"]);
+        git(&root, &["mv", "dir/Readme.md", "dir/README.md"]);
+        commit(&root, &[("a.txt", "cased\n")], "cased");
+        git(&root, &["switch", "-q", "main"]);
+        commit(&root, &[("a.txt", "main again\n")], "main again");
+        stop(&root, &["merge", "cased"]);
+        if by_hand {
+            let new = root.join("dir/README.md");
+            let aside = root.join("dir/aside");
+            std::fs::rename(&new, &aside).unwrap();
+            std::fs::rename(&aside, &new).unwrap();
+        }
+        abort_and_back(&root, &repository);
+    }
 }
 
 /// What is there by then is the person's own, and ignored.

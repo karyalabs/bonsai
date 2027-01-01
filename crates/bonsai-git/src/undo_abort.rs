@@ -7,7 +7,8 @@
 //! back needs no help from Git.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, HashSet},
+    ffi::OsString,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -122,7 +123,7 @@ impl Repository {
             .filter(|path| self.blocked_by(path).is_none())
             .cloned()
             .collect();
-        let files = self.back_up_files(&on_disk)?;
+        let files = self.back_up_files(&self.without_other_spellings(on_disk))?;
         // The names go to Git and back as text.
         if paths.iter().any(|path| path.to_str().is_none())
             || !self.flagged_paths()?.is_disjoint(&paths)
@@ -235,6 +236,43 @@ impl Repository {
             .filter(|entry| entry[0].is_ascii_lowercase() || entry[0] == b'S')
             .filter_map(|entry| Some(path_from_bytes(entry.get(2..)?)))
             .collect())
+    }
+
+    /// `paths` without those that only find a file because the disk takes
+    /// another of them for the same name, as a Mac's does with `a` and `A`.
+    fn without_other_spellings(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        let mut spellings: HashMap<String, usize> = HashMap::new();
+        for path in &paths {
+            *spellings.entry(any_case(path)).or_default() += 1;
+        }
+        let mut folders: HashMap<PathBuf, HashSet<OsString>> = HashMap::new();
+        let mut exact = |path: &Path| {
+            path.ancestors().all(|path| {
+                let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+                    return true;
+                };
+                folders
+                    .entry(folder.to_path_buf())
+                    .or_insert_with(|| {
+                        std::fs::read_dir(self.root().join(folder))
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .map(|entry| entry.file_name())
+                            .collect()
+                    })
+                    .contains(name)
+            })
+        };
+        let on_disk: HashSet<String> = paths
+            .iter()
+            .filter(|path| spellings[&any_case(path)] > 1 && exact(path))
+            .map(|path| any_case(path))
+            .collect();
+        paths
+            .into_iter()
+            .filter(|path| !on_disk.contains(&any_case(path)) || exact(path))
+            .collect()
     }
 
     /// Files among `paths` that Git LFS keeps and that are as the other side
@@ -580,10 +618,13 @@ impl Repository {
         std::fs::copy(self.git_dir().join("index"), &index).map_err(at(&index))?;
 
         // What the abort left as it was stays, and isn't this undo's to
-        // delete if it fails.
+        // delete if it fails. A file about to be set aside under another
+        // spelling of its name isn't one of them.
+        let old: HashSet<String> = plan.old.iter().map(|path| any_case(path)).collect();
         let there: Vec<PathBuf> = plan
             .new
-            .difference(&plan.old)
+            .iter()
+            .filter(|path| !old.contains(&any_case(path)))
             .filter(|path| {
                 let full = self.root().join(path);
                 self.blocked_by(path).is_none()
@@ -904,6 +945,11 @@ fn move_file(from: &Path, to: &Path) -> Result<()> {
     }
     std::fs::copy(from, to).map_err(at(from))?;
     std::fs::remove_file(from).map_err(at(from))
+}
+
+/// The same for two paths a disk that ignores case takes for one.
+fn any_case(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 fn split_lines(list: &[u8]) -> impl Iterator<Item = &[u8]> {
