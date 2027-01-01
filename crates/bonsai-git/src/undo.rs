@@ -11,6 +11,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     path::{Path, PathBuf},
+    thread,
 };
 
 use crate::{Error, Oid, Repository, ResetMode, Result};
@@ -367,13 +368,31 @@ impl Repository {
 
     /// Reads HEAD, branches, tags and stashes.
     pub fn ref_state(&self) -> Result<RefState> {
-        let refs = self
-            .undo_git([
-                "for-each-ref",
-                "--format=%(objectname) %(refname)",
-                "refs/heads",
-                "refs/tags",
-            ])?
+        // Read at once: this runs before and after every operation.
+        let (refs, symbolic, oid, stashes, reflog) = thread::scope(|scope| {
+            let refs = scope.spawn(|| {
+                self.undo_git([
+                    "for-each-ref",
+                    "--format=%(objectname) %(refname)",
+                    "refs/heads",
+                    "refs/tags",
+                ])
+            });
+            let read =
+                |args: &'static [&'static str]| scope.spawn(move || self.undo_git_unchecked(args));
+            let symbolic = read(&["symbolic-ref", "-q", "HEAD"]);
+            let oid = read(&["rev-parse", "-q", "--verify", "HEAD"]);
+            let stashes = read(&["stash", "list", "--format=%H%x00%gs"]);
+            let reflog = read(&["reflog", "-1", "--format=%gs"]);
+            (
+                refs.join().expect("refs thread"),
+                symbolic.join().expect("HEAD thread"),
+                oid.join().expect("commit thread"),
+                stashes.join().expect("stash thread"),
+                reflog.join().expect("reflog thread"),
+            )
+        });
+        let refs = refs?
             .stdout_lossy()
             .lines()
             .filter_map(|line| {
@@ -381,8 +400,7 @@ impl Repository {
                 Some((name.to_owned(), Oid::new(oid)))
             })
             .collect();
-        let symbolic = self.undo_git_unchecked(["symbolic-ref", "-q", "HEAD"])?;
-        let oid = self.undo_git_unchecked(["rev-parse", "-q", "--verify", "HEAD"])?;
+        let (symbolic, oid) = (symbolic?, oid?);
         let oid = oid
             .status
             .success()
@@ -397,8 +415,7 @@ impl Repository {
         } else {
             HeadRef::Detached(oid.ok_or_else(|| Error::Refused("HEAD is unreadable.".into()))?)
         };
-        let stashes = self
-            .undo_git_unchecked(["stash", "list", "--format=%H%x00%gs"])?
+        let stashes = stashes?
             .stdout_lossy()
             .lines()
             .filter_map(|line| {
@@ -406,7 +423,7 @@ impl Repository {
                 Some((Oid::new(oid), message.to_owned()))
             })
             .collect();
-        let reflog = self.undo_git_unchecked(["reflog", "-1", "--format=%gs"])?;
+        let reflog = reflog?;
         let reflog = reflog
             .status
             .success()
