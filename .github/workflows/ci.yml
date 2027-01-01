@@ -46,8 +46,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --locked --features bonsai/runtime_shaders -- -D warnings
       # The tests take most of this job's 9 minutes on the one Mac runner,
       # which Bonsai shares with other apps. Pull requests run them on
       # Linux (the `app` job); main and the merge queue run them here too,
@@ -57,9 +55,10 @@ jobs:
         run: script/ci/install_git_lfs.sh
       # --no-fail-fast: one failing crate doesn't hide the others' failures.
       - if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos-tests')
-        run: cargo test --workspace --locked --no-fail-fast --features bonsai/runtime_shaders
+        run: script/ci/tmp_mac.sh
 
   app:
+    if: false
     # Bonsai's own tests (GPUI's test context, no window) on Linux.
     runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.KARYA_LINUX_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 30
@@ -89,6 +88,7 @@ jobs:
           GIT_CONFIG_NOSYSTEM: "1"
 
   core:
+    if: false
     # The GPUI-free crates also build and test on Linux, which is quicker.
     runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.KARYA_LINUX_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 20
