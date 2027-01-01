@@ -1300,6 +1300,7 @@ fn a_hidden_edit_since_the_abort() {
     git(&root, &["add", "-A"]);
     refused(&root, &repository, &undo, "c.txt was changed since");
     std::fs::remove_file(root.join("c.txt")).unwrap();
+    refused(&root, &repository, &undo, "c.txt was changed since");
     write(&root, "c.txt", "base\n");
     repository.apply_undo(&undo).unwrap();
     assert_eq!(look(&root, &repository), before);
@@ -1372,22 +1373,171 @@ fn a_repository_where_the_abort_puts_a_file() {
     }
 }
 
-/// With `submodule.recurse`, the abort resets submodules as well.
-#[test]
-fn a_rebase_that_resets_submodules() {
-    let (_d, root, repository) = with_sub("none", false);
+/// A rebase of `late` onto `main` that stopped over `a.txt`, with `sub` in
+/// both and `current`, a link to it.
+fn late() -> (tempfile::TempDir, PathBuf, Repository) {
+    let (dir, root, repository) = with_sub("", false);
+    std::os::unix::fs::symlink("sub", root.join("current")).unwrap();
+    commit(&root, &[], "link");
     git(&root, &["switch", "-qc", "late"]);
     commit(&root, &[("a.txt", "late\n")], "late");
     git(&root, &["switch", "-q", "main"]);
     commit(&root, &[("a.txt", "main late\n")], "main late");
     git(&root, &["switch", "-q", "late"]);
-    git(&root, &["config", "submodule.recurse", "true"]);
     stop(&root, &["rebase", "main"]);
+    (dir, root, repository)
+}
+
+/// `submodule.recurse` doesn't let the abort reach edits in a submodule.
+#[test]
+fn a_rebase_with_edits_in_a_submodule() {
+    let (_d, root, repository) = late();
+    git(&root, &["config", "submodule.recurse", "true"]);
     write(&root, "sub/x", "my edit\n");
-    let error = repository.save_operation().unwrap_err().to_string();
-    assert!(error.contains("The submodule sub has changes"), "{error}");
-    git(&root.join("sub"), &["checkout", "-q", "."]);
     abort_and_back(&root, &repository);
+}
+
+/// What is in a submodule's place isn't one: it is kept, and the undo isn't
+/// offered when a commit has the submodule.
+#[test]
+fn something_else_in_a_submodules_place() {
+    for staged in [false, true] {
+        let (_d, root, repository) = late();
+        std::fs::remove_dir_all(root.join("sub")).unwrap();
+        write(&root, "sub", "a file of mine\n");
+        if staged {
+            git(&root, &["add", "sub"]);
+        }
+        assert_eq!(repository.save_operation().unwrap(), None);
+        assert!(stored(&root, "sub"));
+    }
+    let (dir, root, repository) = late();
+    std::fs::remove_dir_all(root.join("sub")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("inner"), root.join("sub")).unwrap();
+    assert_eq!(repository.save_operation().unwrap(), None);
+
+    // A tracked link that now leads to another repository.
+    let (dir, root, repository) = late();
+    std::fs::remove_file(root.join("current")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("inner"), root.join("current")).unwrap();
+    abort_and_back(&root, &repository);
+}
+
+/// The other side put a file where the submodule was.
+#[test]
+fn a_submodule_replaced_by_a_file() {
+    let (_d, root, repository) = with_sub("", false);
+    git(&root, &["switch", "-qc", "file"]);
+    git(&root, &["rm", "-q", "sub"]);
+    commit(&root, &[("a.txt", "file\n"), ("sub", "a file\n")], "file");
+    std::fs::remove_file(root.join("sub")).unwrap();
+    git(&root, &["switch", "-qf", "main"]);
+    commit(&root, &[("a.txt", "main late\n")], "main late");
+    stop(&root, &["merge", "file"]);
+    write(&root, "sub", "a file, edited\n");
+    assert_eq!(repository.save_operation().unwrap(), None);
+    assert!(stored(&root, "sub"));
+}
+
+/// The other side turned `lib` into a submodule. The abort deletes its
+/// folder to put the file back, so what is in there stops it.
+#[test]
+fn a_file_turned_into_a_submodule() {
+    for command in ["merge", "cherry-pick", "rebase"] {
+        for (name, checked_out) in [
+            ("lib/x", true),
+            ("lib/notes", true),
+            ("lib/build.o", true),
+            ("lib/notes", false),
+        ] {
+            let (dir, root, repository) = with_sub("", false);
+            let inner = dir.path().canonicalize().unwrap().join("inner");
+            commit(&root, &[("lib", "a file\n")], "lib");
+            git(&root, &["switch", "-qc", "turned"]);
+            git(&root, &["rm", "-q", "lib"]);
+            let allow = ["-c", "protocol.file.allow=always", "submodule", "-q"];
+            let add = ["add", inner.to_str().unwrap(), "lib"];
+            git(&root, &[&allow[..], &add].concat());
+            commit(&root, &[("a.txt", "turned\n")], "lib is a submodule");
+            std::fs::remove_dir_all(root.join("lib")).unwrap();
+            git(&root, &["switch", "-qf", "main"]);
+            commit(&root, &[("a.txt", "main late\n")], "late");
+            stop(&root, &[command, "turned"]);
+            if checked_out {
+                git(&root, &[&allow[..], &["update", "--init", "lib"]].concat());
+                write(&root, ".git/modules/lib/info/exclude", "*.o\n");
+                // Nothing of its own yet: it can go, and be checked out again.
+                assert_eq!(repository.save_operation().unwrap(), None);
+            }
+            write(&root, name, "an hour of work\n");
+            let error = repository.save_operation().unwrap_err().to_string();
+            assert!(error.contains("lib is a folder"), "{command}: {error}");
+        }
+    }
+}
+
+/// An ignored repository where the merge deleted a file.
+#[test]
+fn an_ignored_repository_where_a_merge_deleted_a_file() {
+    for command in ["merge", "cherry-pick"] {
+        for inner in ["tools", "tools/lib"] {
+            let (_d, root, repository) = repo();
+            commit(&root, &[("tools", "a script\n")], "tools");
+            git(&root, &["switch", "-qc", "gone"]);
+            git(&root, &["rm", "-q", "tools"]);
+            commit(
+                &root,
+                &[("a.txt", "gone\n"), (".gitignore", "/tools/\n")],
+                "a folder now",
+            );
+            git(&root, &["switch", "-q", "main"]);
+            commit(&root, &[("a.txt", "main again\n")], "main again");
+            stop(&root, &[command, "gone"]);
+            std::fs::create_dir_all(root.join(inner)).unwrap();
+            git(&root.join(inner), &["init", "-q"]);
+            let error = repository.save_operation().unwrap_err().to_string();
+            assert!(error.contains("tools is a folder"), "{error}");
+        }
+    }
+}
+
+/// A rebase's abort takes back edits Git was told not to look for.
+#[test]
+fn an_edit_marked_assume_unchanged() {
+    for args in [&["rebase", "main"][..], &["rebase", "--apply", "main"]] {
+        let (_d, root, repository) = repo();
+        git(&root, &["switch", "-q", "topic"]);
+        write(&root, "o.txt", "my local settings\n");
+        git(&root, &["update-index", "--assume-unchanged", "o.txt"]);
+        stop(&root, args);
+        assert_eq!(repository.save_operation().unwrap(), None);
+        assert!(stored(&root, "o.txt"));
+    }
+    // One that wasn't edited is in nobody's way.
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-q", "topic"]);
+    git(&root, &["update-index", "--assume-unchanged", "o.txt"]);
+    stop(&root, &["rebase", "main"]);
+    abort_and_back(&root, &repository);
+}
+
+/// The abort leaves a file whose line endings hide an edit, and an undo that
+/// fails moves it away and back. That isn't a change since the abort.
+#[test]
+fn undone_again_after_a_failure() {
+    let (_d, root, repository) = repo();
+    write(&root, ".git/info/attributes", "* text=auto\n");
+    git(&root, &["switch", "-q", "topic"]);
+    stop(&root, &["rebase", "main"]);
+    write(&root, "deep/new.txt", "new\r\n");
+    git(&root, &["add", "deep/new.txt"]);
+    let before = look(&root, &repository);
+    let undo = abort(&repository);
+    write(&root, ".git/REBASE_HEAD.lock", "");
+    refused(&root, &repository, &undo, "");
+    std::fs::remove_file(root.join(".git/REBASE_HEAD.lock")).unwrap();
+    repository.apply_undo(&undo).unwrap();
+    assert_eq!(look(&root, &repository), before);
 }
 
 /// `git add -N` of a file the last commit has, conflicted or taken out.

@@ -58,19 +58,15 @@ pub struct SavedOperation {
     left: Vec<(PathBuf, Option<Stamp>)>,
 }
 
-/// What changes whenever a file is written: its size, inode and times.
-type Stamp = (u64, u64, (i64, i64), (i64, i64));
+/// What changes whenever a file is written, but not when it is moved away
+/// and back: its size, inode and time.
+type Stamp = (u64, u64, i64, i64);
 
 #[cfg(unix)]
 fn stamp(path: &Path) -> Option<Stamp> {
     use std::os::unix::fs::MetadataExt as _;
     let file = path.symlink_metadata().ok()?;
-    Some((
-        file.len(),
-        file.ino(),
-        (file.mtime(), file.mtime_nsec()),
-        (file.ctime(), file.ctime_nsec()),
-    ))
+    Some((file.len(), file.ino(), file.mtime(), file.mtime_nsec()))
 }
 
 #[cfg(not(unix))]
@@ -82,8 +78,7 @@ fn stamp(path: &Path) -> Option<Stamp> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
     let seconds = i64::try_from(written.as_secs()).ok()?;
-    let time = (seconds, i64::from(written.subsec_nanos()));
-    Some((file.len(), 0, time, time))
+    Some((file.len(), 0, seconds, i64::from(written.subsec_nanos())))
 }
 
 impl Repository {
@@ -119,7 +114,6 @@ impl Repository {
         }
         if hard {
             let target = target.as_ref().unwrap_or(&commit);
-            self.refuse_lost_repositories(target)?;
             paths.extend(self.files_lost_by_hard_reset(target.as_str())?);
             // Written since Git last looked: a hard reset does these too.
             let written =
@@ -140,7 +134,44 @@ impl Repository {
                 .collect()
         };
         let known = submodules_in(&committed);
-        let mut submodules = &known | &submodules_in(&index);
+        let links = &known | &submodules_in(&index);
+        let back_to = target.as_ref().unwrap_or(&commit);
+        let replaced = self.run_git(["ls-tree", "-r", "-z", back_to.as_str()])?;
+        let replaced = replaced.stdout;
+        self.refuse_lost_folders(&replaced, &links, (!hard).then_some(&paths))?;
+        // Where a submodule takes the place of a file or the other way
+        // around, or something else is in its folder's place.
+        let file_in = |list: &[u8]| {
+            entries_of(list)
+                .any(|(path, e)| links.contains(&path) && !e.starts_with(SUBMODULE.as_bytes()))
+        };
+        let in_its_place: Vec<PathBuf> = links
+            .iter()
+            .filter(|path| paths.contains(*path) && self.blocked_by(path).is_none())
+            .filter(|path| {
+                let full = self.root().join(path);
+                full.symlink_metadata().is_ok_and(|m| !m.is_dir())
+            })
+            .cloned()
+            .collect();
+        let mixed = !in_its_place.is_empty()
+            || [&committed, &index, &replaced]
+                .into_iter()
+                .any(|list| file_in(list))
+            || entries_of(&replaced).any(|(path, e)| {
+                e.starts_with(SUBMODULE.as_bytes())
+                    && paths.contains(&path)
+                    && !links.contains(&path)
+                    && self.root().join(&path).symlink_metadata().is_ok()
+                    && !self.is_checked_out_submodule(&path)
+            });
+        let flagged = if hard {
+            self.edited_behind_a_flag()?
+        } else {
+            BTreeSet::new()
+        };
+        paths.extend(flagged);
+        let mut submodules = links;
         submodules.extend(
             paths
                 .iter()
@@ -160,14 +191,17 @@ impl Repository {
             .iter()
             .filter(|path| self.blocked_by(path).is_none())
             .cloned()
+            .chain(in_its_place)
             .collect();
         let files = self.back_up_files(&self.without_other_spellings(on_disk))?;
         // The names go to Git and back as text.
-        if paths.iter().any(|path| path.to_str().is_none())
+        if mixed
+            || paths.iter().any(|path| path.to_str().is_none())
             || !self.flagged_paths()?.is_disjoint(&paths)
             || !self.can_resume(operation)?
             // The abort checks out another commit in these.
-            || (target.is_some()
+            || (!hard
+                && target.is_some()
                 && self.recurses_submodules()?
                 && !submodules.is_disjoint(&paths))
         {
@@ -215,52 +249,100 @@ impl Repository {
         Ok(None)
     }
 
-    /// Refuses when a hard reset to `target` would delete a repository in a
-    /// folder where `target` has a file, or edits inside a submodule.
-    fn refuse_lost_repositories(&self, target: &Oid) -> Result<()> {
-        let listed = self
-            .run_git(["ls-tree", "-r", "-z", target.as_str()])?
-            .stdout;
-        let files = entries_of(&listed).filter(|(_, e)| !e.starts_with(SUBMODULE.as_bytes()));
-        for (path, _) in files {
+    /// Refuses when Git would delete a folder to put a file in its place,
+    /// and there is something in it that can't be saved: another repository,
+    /// or what is in a submodule's folder. `target` lists what the abort goes
+    /// back to, and it only writes those of `written`, when given.
+    fn refuse_lost_folders(
+        &self,
+        target: &[u8],
+        submodules: &BTreeSet<PathBuf>,
+        written: Option<&BTreeSet<PathBuf>>,
+    ) -> Result<()> {
+        for (path, entry) in entries_of(target) {
             let full = self.root().join(&path);
-            if self.blocked_by(&path).is_some()
+            if entry.starts_with(SUBMODULE.as_bytes())
+                || written.is_some_and(|written| !written.contains(&path))
+                || self.blocked_by(&path).is_some()
                 || !full.symlink_metadata().is_ok_and(|m| m.is_dir())
             {
                 continue;
             }
             // A submodule's own repository is in this one's Git folder.
-            let spare = full.join(".git").is_file()
-                && !self.has_changes_inside(&path, &["--untracked-files=all", "--ignored"])?;
-            if !spare && holds_repository(&full) {
+            let spare = full.join(".git").is_file() && !self.has_changes_inside(&path)?;
+            let in_use = std::fs::read_dir(&full).is_ok_and(|mut entries| entries.next().is_some());
+            if !spare && (holds_repository(&full) || (submodules.contains(&path) && in_use)) {
                 return Err(Error::Refused(format!(
-                    "{0} is a folder with a Git repository in it, and aborting would delete it to put a file there. Move {0} out of the way, then abort again.",
+                    "{0} is a folder now, and aborting would delete it with everything in it to put a file there. Move {0} out of the way, then abort again.",
                     path.display()
                 )));
-            }
-        }
-        if self.recurses_submodules()? {
-            let index = self.run_git(["ls-files", "-s", "-z"])?.stdout;
-            for (path, entry) in entries_of(&index) {
-                if entry.starts_with(SUBMODULE.as_bytes())
-                    && self.is_checked_out_submodule(&path)
-                    && self.has_changes_inside(&path, &["--untracked-files=no"])?
-                {
-                    return Err(Error::Refused(format!(
-                        "The submodule {} has changes, and aborting would discard them because submodule.recurse is on. Commit or stash them there, then abort again.",
-                        path.display()
-                    )));
-                }
             }
         }
         Ok(())
     }
 
-    fn has_changes_inside(&self, submodule: &Path, args: &[&str]) -> Result<bool> {
+    /// Files marked assume-unchanged that were edited. Git says nothing of
+    /// the edit, and a hard reset takes it back all the same.
+    fn edited_behind_a_flag(&self) -> Result<BTreeSet<PathBuf>> {
+        let listed = self.run_git(["ls-files", "-v", "-z"])?.stdout;
+        let flagged: Vec<PathBuf> = split(&listed)
+            .filter(|entry| entry[0].is_ascii_lowercase())
+            .filter_map(|entry| Some(path_from_bytes(entry.get(2..)?)))
+            .filter(|path| self.blocked_by(path).is_none())
+            .filter(|path| !self.is_checked_out_submodule(path))
+            .collect();
+        if flagged.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let index = self.run_git(["ls-files", "-s", "-z"])?.stdout;
+        let index: HashMap<PathBuf, String> = entries_of(&index)
+            .filter_map(|(path, entry)| Some((path, entry_fields(entry)?.1)))
+            .collect();
+        let mut edited = BTreeSet::new();
+        for file in self.back_up_files(&flagged)? {
+            if !self.is_as_checked_out(&file, index.get(&file.path), "")? {
+                edited.insert(file.path);
+            }
+        }
+        Ok(edited)
+    }
+
+    /// Whether `file` holds what Git writes for `object`, the file of that
+    /// name in `tree`, or in the index when that is empty.
+    fn is_as_checked_out(
+        &self,
+        file: &FileBackup,
+        object: Option<&String>,
+        tree: &str,
+    ) -> Result<bool> {
+        let (Some(blob), Some(object)) = (&file.blob, object) else {
+            return Ok(false);
+        };
+        if blob.as_str() == object || file.link {
+            return Ok(blob.as_str() == object);
+        }
+        let mut name = OsString::from(format!("{tree}:"));
+        name.push(&file.path);
+        let args = [OsString::from("cat-file"), "--filters".into(), name];
+        let written = self
+            .git()
+            .run_unchecked(&self.git().command(args).cwd(self.root()))?;
+        let full = self.root().join(&file.path);
+        Ok(written.status.success() && std::fs::read(&full).map_err(at(&full))? == written.stdout)
+    }
+
+    /// Whether `submodule` has edits or files of its own.
+    fn has_changes_inside(&self, submodule: &Path) -> Result<bool> {
         let output = self.git().run(
             &self
                 .git()
-                .command([&["status", "--porcelain"], args].concat())
+                .command([
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignored",
+                    "--ignore-submodules=none",
+                ])
                 .cwd(self.root().join(submodule)),
         )?;
         Ok(!output.stdout.is_empty())
@@ -699,27 +781,12 @@ impl Repository {
         let committed = self.run_git(["ls-tree", "-r", "-z", now.as_str()])?.stdout;
         let committed: HashMap<PathBuf, String> = entries_of(&committed)
             .filter_map(|(path, entry)| {
-                let object = entry_fields(entry)?.2;
-                Some((path, object))
+                // `<mode> blob <object>`
+                Some((path, entry_fields(entry)?.2))
             })
             .collect();
         for file in self.back_up_files(&written)? {
-            let same = file.blob.as_ref().map(Oid::as_str)
-                == committed.get(&file.path).map(String::as_str);
-            if same {
-                continue;
-            }
-            let mut name = std::ffi::OsString::from(format!("{now}:"));
-            name.push(&file.path);
-            let args = [OsString::from("cat-file"), "--filters".into(), name];
-            let checked_out = self
-                .git()
-                .run_unchecked(&self.git().command(args).cwd(self.root()))?;
-            let full = self.root().join(&file.path);
-            if file.link
-                || !checked_out.status.success()
-                || std::fs::read(&full).map_err(at(&full))? != checked_out.stdout
-            {
+            if !self.is_as_checked_out(&file, committed.get(&file.path), now.as_str())? {
                 return Ok(Some(file.path));
             }
         }

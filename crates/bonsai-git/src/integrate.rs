@@ -1005,8 +1005,13 @@ impl Repository {
         if action == OperationAction::Abort {
             // Git refuses over edits it would lose, with the conflicts still
             // there: that isn't an abort that stopped.
-            self.git()
-                .run(&self.git().command([command, flag]).cwd(self.root()))?;
+            let mut args = vec![command, flag];
+            if matches!(operation, InProgress::Rebase | InProgress::ApplyMailbox) {
+                // A hard reset that reached into submodules would discard
+                // the edits there.
+                args.splice(0..0, ["-c", "submodule.recurse=false"]);
+            }
+            self.git().run(&self.git().command(args).cwd(self.root()))?;
             return Ok(Integration::Completed);
         }
         let result = self.integrate(with_comment_char(

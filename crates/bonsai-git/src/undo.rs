@@ -1065,7 +1065,9 @@ impl Repository {
     /// Whether `path` is a folder with a repository of its own.
     #[must_use]
     pub fn is_checked_out_submodule(&self, path: &Path) -> bool {
-        self.root().join(path).join(".git").exists()
+        let full = self.root().join(path);
+        // Not through a link, which Git takes for a file.
+        full.symlink_metadata().is_ok_and(|m| m.is_dir()) && full.join(".git").exists()
     }
 
     /// Refuses when one of `files` can't be written back, so that none is.
