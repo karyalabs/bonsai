@@ -1531,8 +1531,26 @@ fn a_file_turned_into_a_submodule() {
                     &["update-index", "--assume-unchanged", "x"],
                 );
             }
-            let error = repository.save_operation().unwrap_err().to_string();
-            assert!(error.contains("lib is a folder"), "{command}: {error}");
+            let refuses = || {
+                let error = repository.save_operation().unwrap_err().to_string();
+                assert!(error.contains("lib is a folder"), "{command}: {error}");
+            };
+            refuses();
+            if name == "lib/x" {
+                // A submodule in it, whose commits are nowhere else.
+                let lib = root.join("lib");
+                git(&lib, &["update-index", "--no-assume-unchanged", "x"]);
+                git(&lib, &["checkout", "-q", "x"]);
+                let inside = lib.join("nested");
+                git(&lib, &["init", "-q", "nested"]);
+                let name = ["-c", "user.name=ada", "-c", "user.email=ada"];
+                let commit = ["commit", "-q", "--allow-empty", "-m", "nested"];
+                git(&inside, &[&name[..], &commit].concat());
+                git(&lib, &["add", "nested"]);
+                git(&lib, &[&name[..], &commit[..2], &["-m", "add"]].concat());
+                assert_eq!(git(&lib, &["status", "--porcelain"]), "");
+                refuses();
+            }
         }
     }
 }

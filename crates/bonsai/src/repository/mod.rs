@@ -134,6 +134,10 @@ pub struct RepositoryModel {
     refresh_started: Option<Instant>,
     /// Something changed while a refresh was reading: read once more.
     refresh_again: bool,
+    /// An abort is running. Its undo is only known once it's done.
+    aborting: bool,
+    /// Undo was asked for while one was.
+    undo_abort_next: bool,
     operation_task: Option<Task<()>>,
     network: Option<NetworkRun>,
     progress_task: Option<Task<()>>,
@@ -167,6 +171,8 @@ impl RepositoryModel {
             refresh_task: None,
             refresh_started: None,
             refresh_again: false,
+            aborting: false,
+            undo_abort_next: false,
             operation_task: None,
             network: None,
             progress_task: None,
@@ -436,6 +442,11 @@ impl RepositoryModel {
 
     /// Undoes the newest undoable operation. Returns false when there is none.
     pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
+        // It means the abort, not what came before it.
+        if self.aborting || self.queue.iter().any(|next| next.hints.aborts) {
+            self.undo_abort_next = true;
+            return true;
+        }
         let Some(undo) = self.undo.pop() else {
             return false;
         };
@@ -562,6 +573,7 @@ impl RepositoryModel {
         self.refresh_again = false;
         self.running = Some(operation.name.clone());
         self.network = operation.network;
+        self.aborting = operation.hints.aborts;
         if self.network.is_some() {
             // Redraw progress while the operation runs.
             self.progress_task = Some(cx.spawn(async move |this, cx| {
@@ -670,10 +682,17 @@ impl RepositoryModel {
                 this.running = None;
                 this.network = None;
                 this.progress_task = None;
+                let undo_abort =
+                    std::mem::take(&mut this.aborting) && std::mem::take(&mut this.undo_abort_next);
                 let changes_before = this.snapshot.as_ref().map(|s| s.changes.clone());
                 this.apply_snapshot(snapshot, cx);
                 let changes_after = this.snapshot.as_ref().map(|s| &s.changes);
                 let worktree_changed = changes_before.as_ref() != changes_after;
+                let aborted = undo_abort
+                    && result.is_ok()
+                    && states
+                        .as_ref()
+                        .is_some_and(|(_, _, resume)| resume.is_some());
                 let undo = if result.is_ok() && irreversible {
                     // The objects older undo and redo steps name may be gone.
                     this.undo.clear();
@@ -691,6 +710,9 @@ impl RepositoryModel {
                     quiet,
                     undo,
                 });
+                if aborted {
+                    this.undo(cx);
+                }
                 this.pump(cx);
                 if this.running.is_none() && std::mem::take(&mut this.refresh_again) {
                     this.refresh(cx);

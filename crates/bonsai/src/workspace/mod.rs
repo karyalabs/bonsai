@@ -6142,7 +6142,7 @@ impl Workspace {
                 toasts.push(
                     "workspace.done",
                     Notice::new(title)
-                        .description("Bonsai can undo commits, switches, discards, branch, tag and stash changes, merges, pulls and resets it made.")
+                        .description("Bonsai can undo commits, switches, discards, branch, tag and stash changes, merges, pulls and resets it made, and aborts.")
                         .timeout(std::time::Duration::from_secs(4)),
                     cx,
                 );

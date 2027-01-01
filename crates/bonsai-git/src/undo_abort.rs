@@ -263,8 +263,11 @@ impl Repository {
             {
                 continue;
             }
-            // A submodule's own repository is in this one's Git folder.
-            let spare = full.join(".git").is_file() && !self.has_changes_inside(&path)?;
+            // A submodule's own repository is in this one's Git folder. One
+            // further in may have its own right there.
+            let spare = full.join(".git").is_file()
+                && !holds_repository_below(&full)
+                && !self.has_changes_inside(&path)?;
             let in_use = std::fs::read_dir(&full).is_ok_and(|mut entries| entries.next().is_some());
             if !spare && (holds_repository(&full) || (submodules.contains(&path) && in_use)) {
                 return Err(Error::Refused(format!(
@@ -1238,14 +1241,18 @@ fn move_file(from: &Path, to: &Path) -> Result<()> {
 
 /// Whether there is a Git repository in `folder` or below it.
 fn holds_repository(folder: &Path) -> bool {
+    folder.join(".git").symlink_metadata().is_ok() || holds_repository_below(folder)
+}
+
+fn holds_repository_below(folder: &Path) -> bool {
     std::fs::read_dir(folder)
         .into_iter()
         .flatten()
         .flatten()
         .any(|entry| {
-            entry.file_name() == ".git"
-                || (entry.file_type().is_ok_and(|kind| kind.is_dir())
-                    && holds_repository(&entry.path()))
+            entry.file_name() != ".git"
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && holds_repository(&entry.path())
         })
 }
 
