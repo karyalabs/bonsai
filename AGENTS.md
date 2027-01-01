@@ -13,6 +13,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | release notes exist for the version | `./script/release_notes.sh --check` |
 | format check | `cargo fmt --all -- --check` |
 | test the GPUI-free crates | `cargo test --locked -p bonsai-git -p bonsai-graph -p bonsai-providers -p bonsai-keychain` |
+| run one file of `bonsai-git`'s or `bonsai-providers`' tests | `cargo test -p bonsai-git --test suite stash::` |
 | test the app (macOS or Linux) | `cargo test --locked -p bonsai --features bonsai/runtime_shaders` |
 | everything CI runs, on a Mac | `make check` |
 

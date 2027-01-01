@@ -26,6 +26,12 @@ needless_pass_by_value = "allow"
 [profile.dev]
 debug = 1
 
+# Drawing a window with unoptimized GPUI took most of the app tests' time:
+# this makes the slow ones three to four times faster. Debug assertions and
+# overflow checks stay on. Only a build from nothing takes longer.
+[profile.dev.package."*"]
+opt-level = 1
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
