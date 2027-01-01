@@ -25,7 +25,8 @@ Options considered:
 A hybrid inside a GPUI-free `bonsai-git` crate:
 
 - **All mutations and all network go through the system `git`**
-  (`/usr/bin/git` or a configured path, minimum version checked at start):
+  (`/usr/bin/git` or a configured path, minimum version checked at start;
+  behind `/usr/bin/git`, Bonsai starts the developer tools' Git itself):
   commit, checkout, merge, rebase, cherry-pick, revert, reset, stash, fetch,
   pull, push, clone, and the plumbing used by purge. Commands run with
   `GIT_TERMINAL_PROMPT=0`, a Bonsai askpass helper (ADR 3), `-c

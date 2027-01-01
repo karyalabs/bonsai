@@ -150,6 +150,9 @@ impl CancelToken {
 #[derive(Clone)]
 pub struct Git {
     program: PathBuf,
+    /// The Git that macOS's `/usr/bin/git` starts, to start it directly.
+    /// `program` is used again when it's gone, as after moving Xcode.
+    direct: Option<PathBuf>,
     version: GitVersion,
     askpass: Option<PathBuf>,
     /// Extra environment for every command.
@@ -163,6 +166,7 @@ impl std::fmt::Debug for Git {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Git")
             .field("program", &self.program)
+            .field("direct", &self.direct)
             .field("version", &self.version)
             .field("askpass", &self.askpass)
             .finish_non_exhaustive()
@@ -197,6 +201,12 @@ impl Git {
             });
         }
         Ok(Self {
+            // A path set in Settings is used as it is.
+            direct: if configured.is_none() {
+                std::env::var_os("PATH").and_then(|path| behind_launcher(&path))
+            } else {
+                None
+            },
             program,
             version,
             askpass: None,
@@ -475,7 +485,25 @@ impl Git {
     }
 
     fn spawn(&self, command: &GitCommand) -> Result<std::process::Child> {
-        let mut process = Command::new(&self.program);
+        let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+        let child = match &self.direct {
+            Some(direct) => match self.process(direct, command).spawn() {
+                Err(error) if missing(&error) => self.process(&self.program, command).spawn(),
+                child => child,
+            },
+            None => self.process(&self.program, command).spawn(),
+        };
+        child.map_err(|error| {
+            if missing(&error) {
+                Error::GitNotFound
+            } else {
+                Error::Spawn(error)
+            }
+        })
+    }
+
+    fn process(&self, program: &Path, command: &GitCommand) -> Command {
+        let mut process = Command::new(program);
         process
             .args(["-c", "color.ui=never", "-c", "core.quotepath=false"])
             .args(&command.args)
@@ -507,14 +535,32 @@ impl Git {
             process.env(key, value);
         }
 
-        process.spawn().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Error::GitNotFound
-            } else {
-                Error::Spawn(error)
-            }
-        })
+        process
     }
+}
+
+/// The Git that `git` on `path` starts, when that is macOS's `/usr/bin/git`:
+/// a launcher that looks up the developer tools each time, which takes
+/// longer than most of Bonsai's commands. Asked only once `git version`
+/// worked, since without the tools the lookup offers to install them.
+fn behind_launcher(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let first = std::env::split_paths(path)
+        .map(|folder| folder.join("git"))
+        .find(|git| git.is_file())?;
+    if first != Path::new("/usr/bin/git") {
+        return None;
+    }
+    let output = Command::new("/usr/bin/xcrun")
+        .args(["--find", "git"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let found = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
+    (found.is_absolute() && found != first && found.is_file()).then_some(found)
 }
 
 /// A running command's output, read a record at a time. Dropping it stops
@@ -823,5 +869,46 @@ impl Output {
     #[must_use]
     pub fn stdout_lossy(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goes_back_to_the_git_on_path_when_the_direct_one_is_gone() {
+        let mut git = Git::locate(None).unwrap();
+        git.direct = Some("/nowhere/Xcode.app/git".into());
+        let output = git.run(&git.command(["version"])).unwrap();
+        assert!(output.stdout_lossy().starts_with("git version"));
+        // A folder that's gone isn't taken for a missing Git twice over.
+        let gone = git.command(["version"]).cwd("/nowhere");
+        assert!(git.run(&gone).is_err());
+    }
+
+    #[test]
+    fn a_configured_git_is_started_as_it_is() {
+        let git = Git::locate(Some(Path::new("/usr/bin/git"))).unwrap();
+        assert_eq!(git.direct, None);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn finds_the_git_behind_the_launcher() {
+        // As for an app opened from Finder.
+        let direct = behind_launcher("/usr/bin:/bin".as_ref()).expect("developer tools");
+        let version = |program: &Path| {
+            let output = Command::new(program).arg("version").output().unwrap();
+            assert!(output.status.success());
+            output.stdout
+        };
+        assert_eq!(version(&direct), version(Path::new("/usr/bin/git")));
+        // Another Git first on `PATH` is someone's choice.
+        let chosen = direct.parent().unwrap().join(":/usr/bin");
+        assert_eq!(
+            behind_launcher(chosen.to_str().unwrap().replace("/:", ":").as_ref()),
+            None
+        );
     }
 }

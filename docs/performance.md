@@ -126,6 +126,25 @@ the two columns rather than read either as what a Mac takes.
 | Check for secrets, large files and conflict markers before a commit: one file (p50, p95) | 99 to 101 ms, 102 to 103 ms | 39 to 40 ms, 41 to 43 ms |
 | The same with 2,000 files staged | 297 to 301 ms, 301 to 305 ms | 177 to 178 ms, 181 to 183 ms |
 
+Run on 2027-01-01 on the Mac that runs the checks (10 cores, macOS's Git
+2.54), busy with other work at a load of 22 to 34. A repository with 500
+files, the two ways of starting Git in turn, 40 times each, in two runs; p50,
+then p95.
+
+| What | `/usr/bin/git` | Xcode's Git |
+|---|---|---|
+| Start Git (`--version`) | 15 to 16 ms, 18 ms | 8 ms, 10 ms |
+| Refresh | 15 to 20 ms, 39 to 42 ms | 8 to 9 ms, 20 to 24 ms |
+| Stage one file, until it shows | 49 to 65 ms, 138 to 194 ms | 24 to 37 ms, 68 to 83 ms |
+| Commit, until it shows | 50 to 83 ms, 152 to 195 ms | 28 to 37 ms, 68 to 94 ms |
+| One file's diff | 10 to 13 ms, 39 ms | 4 to 6 ms, 16 to 22 ms |
+| Open a repository, until its first snapshot | 37 to 54 ms, 111 to 140 ms | 16 to 24 ms, 49 to 51 ms |
+
+- **Bonsai starts the Git behind `/usr/bin/git` itself.** That one is a
+  launcher: it looks up Xcode's or the command line tools' Git each time and
+  starts it. Bonsai asks `xcrun --find git` once per window, which takes
+  8 to 9 ms, and goes back to the launcher when that Git is gone. A path set
+  in Settings, or another Git first on `PATH`, is used as it is.
 - **Waiting for Git follows how long it has run.** Bonsai looked every
   5 ms whether a command had ended, so one that took 1 ms took 5. It now
   waits a tenth of the time the command has run, between 0.1 and 5 ms.
