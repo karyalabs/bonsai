@@ -16,7 +16,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  CARGO_INCREMENTAL: "0"
+  # The self-hosted runners keep target/, so a pull request's next push only
+  # rebuilds what changed. main and the merge queue build without it.
+  CARGO_INCREMENTAL: ${{ github.event_name == 'pull_request' && '1' || '0' }}
   CARGO_TERM_COLOR: always
 
 # Jobs run on Karya's self-hosted runners when the organization variables
@@ -55,9 +57,8 @@ jobs:
       # here sooner.
       - if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos-tests')
         run: script/ci/install_git_lfs.sh
-      # --no-fail-fast: one failing crate doesn't hide the others' failures.
       - if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos-tests')
-        run: cargo test --workspace --locked --no-fail-fast --features bonsai/runtime_shaders
+        run: script/ci/mac_tests.sh --workspace --locked --features bonsai/runtime_shaders
 
   app:
     # Bonsai's own tests (GPUI's test context, no window) on Linux.
