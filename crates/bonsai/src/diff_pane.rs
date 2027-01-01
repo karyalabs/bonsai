@@ -2756,16 +2756,17 @@ impl DiffPane {
     fn refuse_unreadable(&mut self, partial: &str, cx: &mut Context<Self>) -> bool {
         let shows = |line: &str| line.contains(char::REPLACEMENT_CHARACTER);
         // A file that is UTF-8 on disk can hold that character itself.
-        let on_disk = match &self.target {
-            Some(DiffTarget::Unstaged(paths)) => {
-                let root = self.model.read(cx).repository().root();
-                paths.iter().all(|path| {
-                    std::fs::read(root.join(path))
-                        .is_ok_and(|bytes| std::str::from_utf8(&bytes).is_ok())
-                })
-            }
-            _ => false,
+        let paths = match &self.target {
+            Some(DiffTarget::Unstaged(paths)) => paths.as_slice(),
+            Some(DiffTarget::Untracked(path)) => std::slice::from_ref(path),
+            _ => &[],
         };
+        let root = self.model.read(cx).repository().root();
+        let on_disk = !paths.is_empty()
+            && paths.iter().all(|path| {
+                std::fs::read(root.join(path))
+                    .is_ok_and(|bytes| std::str::from_utf8(&bytes).is_ok())
+            });
         let unreadable = partial
             .lines()
             .any(|line| (line.starts_with('-') || !on_disk) && shows(line));

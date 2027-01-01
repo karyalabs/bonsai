@@ -121,6 +121,7 @@ fn restores_discarded_and_deleted_files_and_redoes_the_discard() {
         steps: vec![UndoStep::RestoreFiles {
             files,
             expect: Vec::new(),
+            settled: false,
         }],
     };
     let redo = repository.apply_undo(&undo).unwrap().expect("redoable");
@@ -238,6 +239,7 @@ fn undoing_a_discard_doesnt_write_through_a_link_out_of_the_work_tree() {
         steps: vec![UndoStep::RestoreFiles {
             files,
             expect: Vec::new(),
+            settled: false,
         }],
     };
     repository.apply_undo(&undo).unwrap();
@@ -278,6 +280,7 @@ fn undoing_a_discard_refuses_a_folder_that_is_now_a_link() {
         steps: vec![UndoStep::RestoreFiles {
             files,
             expect: Vec::new(),
+            settled: false,
         }],
     };
     assert!(repository.apply_undo(&undo).is_err());

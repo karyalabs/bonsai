@@ -101,14 +101,16 @@ pub struct FileBackup {
     pub conflict: Option<FileConflict>,
 }
 
+type Operation = Option<(crate::InProgress, Option<Oid>)>;
+
 /// A conflicted file's entries in the index, and where they belong: a merge
 /// that has ended has no use for them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileConflict {
     head: Option<Oid>,
-    /// The commits being merged or replayed; empty for a conflict outside
-    /// an operation, as `git stash pop` leaves.
-    operation: Vec<Oid>,
+    /// What was in progress and the commit being merged or replayed; `None`
+    /// for a conflict outside an operation, as `git stash pop` leaves.
+    operation: Operation,
     /// Each side, as `git ls-files -u -z` lists them.
     stages: Vec<u8>,
 }
@@ -117,7 +119,7 @@ impl FileConflict {
     /// Whether it came up in a merge, rebase or other operation that ends.
     #[must_use]
     pub fn in_operation(&self) -> bool {
-        !self.operation.is_empty()
+        self.operation.is_some()
     }
 }
 
@@ -129,6 +131,8 @@ pub struct UndoProgress {
     pub left: Option<Undo>,
     /// What reverses the steps that ran, when they can be.
     pub reverse: Option<Undo>,
+    /// It can't be tried again: the conflict it would bring back is over.
+    pub over: bool,
 }
 
 /// One change an undo makes. Each names what it expects to find, and
@@ -162,6 +166,9 @@ pub enum UndoStep {
     RestoreFiles {
         files: Vec<FileBackup>,
         expect: Vec<FileBackup>,
+        /// It settled conflicts in them: undo makes them conflicts again,
+        /// as long as their merge is open.
+        settled: bool,
     },
 }
 
@@ -619,22 +626,28 @@ impl Repository {
         Ok(conflicts)
     }
 
-    /// The commit checked out and the ones being merged or replayed.
-    fn conflict_place(&self) -> Result<(Option<Oid>, Vec<Oid>)> {
+    /// The commit checked out, and what is being merged or replayed on it.
+    fn conflict_place(&self) -> Result<(Option<Oid>, Operation)> {
+        use crate::InProgress::{ApplyMailbox, Bisect, CherryPick, Merge, Rebase, Revert};
         let read = |name: &str| -> Result<Option<Oid>> {
             let output = self.run_git_unchecked(["rev-parse", "-q", "--verify", name])?;
             let oid = output.stdout_lossy().trim().to_owned();
             Ok((!oid.is_empty()).then(|| Oid::new(&oid)))
         };
-        let mut operation = Vec::new();
-        for name in [
-            "MERGE_HEAD",
-            "REBASE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-        ] {
-            operation.extend(read(name)?);
-        }
+        // Git leaves `REBASE_HEAD` behind when a rebase is done.
+        let operation = match self.in_progress() {
+            None | Some(Bisect) => None,
+            Some(operation) => {
+                let name = match operation {
+                    Merge => "MERGE_HEAD",
+                    Rebase => "REBASE_HEAD",
+                    CherryPick => "CHERRY_PICK_HEAD",
+                    Revert => "REVERT_HEAD",
+                    ApplyMailbox | Bisect => "HEAD",
+                };
+                Some((operation, read(name)?))
+            }
+        };
         Ok((read("HEAD")?, operation))
     }
 
@@ -659,6 +672,18 @@ impl Repository {
             return Err(Error::Refused(
                 "Finish the operation in progress before undoing.".into(),
             ));
+        }
+        for step in &undo.steps {
+            if let UndoStep::RestoreFiles {
+                files,
+                expect,
+                settled: true,
+            } = step
+                && let Err(error) = self.check_conflicts_open(files, expect)
+            {
+                progress.over = matches!(error, Error::Refused(_));
+                return Err(error);
+            }
         }
         self.check_undo(&undo.steps, &state)?;
         let named = |mut steps: Vec<UndoStep>| -> Undo {
@@ -691,6 +716,7 @@ impl Repository {
                         reverse.push(UndoStep::RestoreFiles {
                             files,
                             expect: Vec::new(),
+                            settled: matches!(step, UndoStep::RestoreFiles { settled: true, .. }),
                         });
                     }
                     if done > 0 || !reverse.is_empty() {
@@ -712,7 +738,7 @@ impl Repository {
     /// reset among the steps changes files that another step saved.
     fn expect_as_now(&self, steps: &mut [UndoStep]) {
         for step in steps {
-            if let UndoStep::RestoreFiles { files, expect } = step {
+            if let UndoStep::RestoreFiles { files, expect, .. } = step {
                 let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
                 if let Ok(now) = self.back_up_files(&paths) {
                     *expect = now;
@@ -730,8 +756,7 @@ impl Repository {
             )))
         };
         for step in steps {
-            if let UndoStep::RestoreFiles { files, expect } = step {
-                self.check_conflicts_open(files, expect)?;
+            if let UndoStep::RestoreFiles { files, expect, .. } = step {
                 self.check_unedited(files, expect)?;
             }
             // Git's own plumbing would move a branch under another
@@ -854,7 +879,11 @@ impl Repository {
                 self.stash_ref(0, oid)?;
                 self.run_git(["stash", "pop", "-q", "--index", "stash@{0}"])?;
             }
-            UndoStep::RestoreFiles { files, expect } => {
+            UndoStep::RestoreFiles {
+                files,
+                expect,
+                settled,
+            } => {
                 let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
                 let current = self.back_up_files(&paths)?;
                 // Before the first is written, so a refusal changes nothing.
@@ -862,10 +891,13 @@ impl Repository {
                 for file in files {
                     self.restore_file(file)?;
                 }
-                self.restore_conflicts(files, expect)?;
+                if *settled {
+                    self.restore_conflicts(files, expect)?;
+                }
                 return Ok(Some(UndoStep::RestoreFiles {
                     files: current,
                     expect: files.clone(),
+                    settled: *settled,
                 }));
             }
         }

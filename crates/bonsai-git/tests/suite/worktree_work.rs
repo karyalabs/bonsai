@@ -202,6 +202,7 @@ fn an_undo_that_meets_a_link_writes_nothing() {
         steps: vec![UndoStep::RestoreFiles {
             files,
             expect: Vec::new(),
+            settled: false,
         }],
     });
     assert!(res.is_err());
@@ -378,6 +379,7 @@ fn an_undo_that_meets_a_folder_or_file_writes_nothing() {
                 UndoStep::RestoreFiles {
                     files,
                     expect: Vec::new(),
+                    settled: false,
                 },
             ],
         };

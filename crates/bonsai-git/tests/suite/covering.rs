@@ -153,6 +153,7 @@ fn undoes_a_discard_where_a_file_had_replaced_a_folder() {
             steps: vec![UndoStep::RestoreFiles {
                 files,
                 expect: Vec::new(),
+                settled: false,
             }],
         })
         .unwrap();

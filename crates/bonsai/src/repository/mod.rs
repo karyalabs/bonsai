@@ -53,15 +53,17 @@ pub struct UndoHints {
     /// A hard reset to this revision: what it would overwrite is worked out
     /// and saved as it runs, since the lists on screen can be behind.
     pub hard_reset_to: Option<String>,
+    /// It settles the conflicts in `backup`, which undo brings back.
+    pub settles: bool,
     /// It deletes the objects undo would need, as a history rewrite with
     /// `git gc` does: record no undo. Its own backup is the way back.
     pub irreversible: bool,
 }
 
 /// The refs before and after an operation, and the files it changed, as
-/// saved before it and as it left them.
+/// saved before it and as it left them, and whether it settled conflicts.
 type Recorded = ((RefState, RefState), SavedFiles);
-type SavedFiles = Option<(Vec<FileBackup>, Vec<FileBackup>)>;
+type SavedFiles = Option<(Vec<FileBackup>, Vec<FileBackup>, bool)>;
 
 /// How an operation relates to the undo history.
 enum UndoRole {
@@ -587,6 +589,7 @@ impl RepositoryModel {
             mut backup,
             reset,
             hard_reset_to,
+            settles,
             ..
         } = operation.hints;
         let run = operation.run;
@@ -623,7 +626,7 @@ impl RepositoryModel {
                     .collect();
                 files.retain(|file| !same.contains(&file.path));
                 left.retain(|file| !same.contains(&file.path));
-                (files, left)
+                (files, left, settles)
             });
             // Both only read what the operation left, so they go at once.
             let (after, snapshot) = std::thread::scope(|scope| {
@@ -693,7 +696,9 @@ impl RepositoryModel {
                 // Refs first: a reset back refuses over changed files, which
                 // are written back once it's done.
                 let mut steps = plan_undo(&before, &after, worktree_changed, reset);
-                if let Some((files, expect)) = files.filter(|(files, _)| !files.is_empty()) {
+                if let Some((files, expect, settled)) =
+                    files.filter(|(files, ..)| !files.is_empty())
+                {
                     // The saved files bring back what a new stash took, as
                     // Stash Lines does; popping it as well would apply it
                     // twice, so the stash is just dropped.
@@ -708,7 +713,11 @@ impl RepositoryModel {
                             };
                         }
                     }
-                    steps.push(UndoStep::RestoreFiles { files, expect });
+                    steps.push(UndoStep::RestoreFiles {
+                        files,
+                        expect,
+                        settled,
+                    });
                 }
                 if steps.is_empty() {
                     return UndoNote::None;
@@ -746,12 +755,16 @@ impl RepositoryModel {
             // replaced are never out of reach.
             UndoRole::Undo(undo, slot) => {
                 let progress = take_progress(&slot);
-                self.undo.push(progress.left.unwrap_or(undo));
+                if !progress.over {
+                    self.undo.push(progress.left.unwrap_or(undo));
+                }
                 self.redo.extend(progress.reverse);
             }
             UndoRole::Redo(redo, slot) => {
                 let progress = take_progress(&slot);
-                self.redo.push(progress.left.unwrap_or(redo));
+                if !progress.over {
+                    self.redo.push(progress.left.unwrap_or(redo));
+                }
                 self.undo.extend(progress.reverse);
             }
         }
@@ -766,7 +779,11 @@ impl RepositoryModel {
         }
         let open = |undo: &Undo| {
             !undo.steps.iter().any(|step| match step {
-                UndoStep::RestoreFiles { files, expect } => files
+                UndoStep::RestoreFiles {
+                    files,
+                    expect,
+                    settled: true,
+                } => files
                     .iter()
                     .chain(expect)
                     .filter_map(|file| file.conflict.as_ref())

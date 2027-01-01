@@ -59,7 +59,11 @@ fn hard_reset(repository: &Repository, target: &str) -> Undo {
     let after = repository.ref_state().unwrap();
     let mut steps = plan_undo(&before, &after, true, Some(ResetMode::Hard));
     let expect = repository.back_up_files(&paths).unwrap();
-    steps.push(UndoStep::RestoreFiles { files, expect });
+    steps.push(UndoStep::RestoreFiles {
+        files,
+        expect,
+        settled: false,
+    });
     Undo {
         name: "Reset".into(),
         steps,
@@ -138,7 +142,11 @@ fn undoing_a_discard_keeps_work_written_since() {
     let expect = repository.back_up_files(&paths).unwrap();
     let undo = Undo {
         name: "Discard".into(),
-        steps: vec![UndoStep::RestoreFiles { files, expect }],
+        steps: vec![UndoStep::RestoreFiles {
+            files,
+            expect,
+            settled: false,
+        }],
     };
     std::fs::write(root.join("a.txt"), "later work\n").unwrap();
     let error = repository.apply_undo(&undo).unwrap_err().to_string();
@@ -166,7 +174,11 @@ fn a_discarded_link_comes_back() {
     let redo = repository
         .apply_undo(&Undo {
             name: "Discard".into(),
-            steps: vec![UndoStep::RestoreFiles { files, expect }],
+            steps: vec![UndoStep::RestoreFiles {
+                files,
+                expect,
+                settled: false,
+            }],
         })
         .unwrap()
         .unwrap();
@@ -208,7 +220,11 @@ fn files_come_back_in_the_middle_of_a_merge() {
     repository
         .apply_undo(&Undo {
             name: "Keep our version".into(),
-            steps: vec![UndoStep::RestoreFiles { files, expect }],
+            steps: vec![UndoStep::RestoreFiles {
+                files,
+                expect,
+                settled: false,
+            }],
         })
         .unwrap();
     assert_eq!(read(&root, "a.txt"), "merged by hand\n");
@@ -305,7 +321,11 @@ fn undoing_a_resolution_after_a_stash_pop_brings_the_conflict_back() {
     repository
         .apply_undo(&Undo {
             name: "R".into(),
-            steps: vec![UndoStep::RestoreFiles { files, expect }],
+            steps: vec![UndoStep::RestoreFiles {
+                files,
+                expect,
+                settled: true,
+            }],
         })
         .unwrap();
     assert!(read(&root, "a.txt").contains("<<<<<<<"));
@@ -331,7 +351,11 @@ fn keeping_a_deletion_can_be_undone_and_redone() {
     let redo = repository
         .apply_undo(&Undo {
             name: "R".into(),
-            steps: vec![UndoStep::RestoreFiles { files, expect }],
+            steps: vec![UndoStep::RestoreFiles {
+                files,
+                expect,
+                settled: true,
+            }],
         })
         .unwrap()
         .unwrap();
@@ -390,4 +414,42 @@ fn the_rest_of_a_half_done_undo_runs_once_its_way_is_clear() {
     repository.apply_undo(&progress.left.unwrap()).unwrap();
     assert_eq!(read(&root, "a.txt"), "precious\n");
     assert_eq!(read(&root, "z.txt"), "precious z\n");
+}
+
+#[test]
+fn hard_reset_out_of_a_merge_keeps_hand_work() {
+    let (_dir, root, repository) = repo();
+    commit(&root, "other.txt", "o\n");
+    conflict(&root);
+    std::fs::write(root.join("a.txt"), "merged by hand\n").unwrap();
+    std::fs::write(root.join("other.txt"), "unrelated edits\n").unwrap();
+    let paths = repository.files_lost_by_hard_reset("HEAD").unwrap();
+    let files = repository.back_up_files(&paths).unwrap();
+    repository.reset("HEAD", ResetMode::Hard).unwrap();
+    let expect = repository.back_up_files(&paths).unwrap();
+    let undo = Undo {
+        name: "Reset".into(),
+        steps: vec![UndoStep::RestoreFiles {
+            files,
+            expect,
+            settled: false,
+        }],
+    };
+    repository.apply_undo(&undo).unwrap();
+    assert_eq!(read(&root, "a.txt"), "merged by hand\n");
+    assert_eq!(read(&root, "other.txt"), "unrelated edits\n");
+}
+
+#[test]
+fn hard_reset_to_another_commit_over_a_stash_conflict() {
+    let (_dir, root, repository) = repo();
+    std::fs::write(root.join("a.txt"), "stashed\n").unwrap();
+    git(&root, &["stash"]);
+    commit(&root, "a.txt", "other\n");
+    let program = Git::locate(None).unwrap();
+    let _ = program.run(&program.command(["stash", "pop"]).cwd(&root));
+    std::fs::write(root.join("a.txt"), "merged by hand\n").unwrap();
+    let undo = hard_reset(&repository, "HEAD~1");
+    repository.apply_undo(&undo).unwrap();
+    assert_eq!(read(&root, "a.txt"), "merged by hand\n");
 }

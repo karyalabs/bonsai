@@ -1534,6 +1534,7 @@ impl ChangesView {
                 name,
                 UndoHints {
                     backup: resolution_backup(model.repository(), &paths),
+                    settles: true,
                     ..UndoHints::default()
                 },
                 move |repository| {

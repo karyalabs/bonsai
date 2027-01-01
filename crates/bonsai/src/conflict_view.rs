@@ -320,19 +320,20 @@ impl ConflictView {
         shown_anew: bool,
         cx: &mut Context<Self>,
     ) {
-        // Redrawing closes an open menu, so not without a reason.
-        let waiting = self
-            .path
-            .as_ref()
-            .is_some_and(|path| self.aside.contains_key(path));
-        if !shown_anew && !waiting && status == self.status && remembered == self.remembered {
-            return;
-        }
-        self.remembered = remembered;
         let conflicts: Vec<_> = match &status {
             Status::Ready(segments) => conflicts_in(segments).collect(),
             _ => Vec::new(),
         };
+        // Redrawing closes an open menu, so not without a reason.
+        let waiting = self
+            .path
+            .as_ref()
+            .and_then(|path| self.aside.get(path))
+            .is_some_and(|aside| match_up(aside, &conflicts).iter().any(Option::is_some));
+        if !shown_anew && !waiting && status == self.status && remembered == self.remembered {
+            return;
+        }
+        self.remembered = remembered;
         let shown = self.choices();
         let aside = self
             .path
@@ -510,6 +511,7 @@ impl ConflictView {
                 name,
                 UndoHints {
                     backup: vec![path.clone()],
+                    settles: true,
                     ..UndoHints::default()
                 },
                 move |repository| repository.write_resolution(&path, &segments, &resolutions),
@@ -646,6 +648,7 @@ impl ConflictView {
                         model.repository(),
                         std::slice::from_ref(&path),
                     ),
+                    settles: true,
                     ..UndoHints::default()
                 },
                 move |repository| {

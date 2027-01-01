@@ -1096,3 +1096,120 @@ fn undo_leaves_the_next_stop_of_a_rebase_alone(cx: &mut TestAppContext) {
     settle(cx);
     assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), before);
 }
+
+#[gpui_kit::test]
+fn hard_reset_out_of_a_merge_can_be_undone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), true);
+    stop_on_conflict(&root, &["merge", "topic"]);
+    std::fs::write(root.join("a.txt"), "merged by hand\n").unwrap();
+    let (workspace, cx) = open(cx, &root);
+    let refs = workspace.read_with(cx, |w, _| w.active_refs().unwrap());
+    refs.update(cx, |r, cx| {
+        r.reset("HEAD".into(), bonsai_git::ResetMode::Hard, cx);
+    });
+    settle(cx);
+    let model = workspace.read_with(cx, |w, _| w.active_model().unwrap().clone());
+    model.read_with(cx, |m, _| eprintln!("undo offered: {:?}", m.undo_name()));
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "main\n"
+    );
+    cx.dispatch_action(commands::Undo);
+    settle(cx);
+    model.read_with(cx, |m, _| eprintln!("after undo: {:?}", m.undo_name()));
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "merged by hand\n"
+    );
+}
+
+#[gpui_kit::test]
+fn undo_is_not_stuck_after_a_terminal_commit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    std::fs::write(root.join("n.txt"), "n\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "n"]);
+    std::fs::write(root.join("a.txt"), "stashed\n").unwrap();
+    git(&root, &["stash"]);
+    std::fs::write(root.join("a.txt"), "moved on\n").unwrap();
+    git(&root, &["commit", "-qam", "moved on"]);
+    std::fs::write(root.join("n.txt"), "precious\n").unwrap();
+    let (workspace, cx) = open(cx, &root);
+    let model = workspace.read_with(cx, |w, _| w.active_model().unwrap().clone());
+    model.update(cx, |m, cx| {
+        m.run_with(
+            "Discard n.txt",
+            crate::repository::UndoHints {
+                backup: vec!["n.txt".into()],
+                ..Default::default()
+            },
+            |r| r.discard(&["n.txt".into()]),
+            cx,
+        );
+    });
+    settle(cx);
+    stop_on_conflict(&root, &["stash", "pop"]);
+    cx.dispatch_action(commands::Refresh);
+    settle(cx);
+    let conflict = conflict_view(&workspace, cx);
+    conflict.update(cx, |c, cx| {
+        c.show("a.txt".into(), bonsai_git::ConflictKind::BothModified, cx);
+    });
+    settle(cx);
+    conflict.update(cx, |c, cx| {
+        c.resolve(0, Some(by_hand("both\n")), cx);
+        c.save(cx);
+    });
+    settle(cx);
+    model.read_with(cx, |m, _| eprintln!("undo: {:?}", m.undo_name()));
+    git(&root, &["commit", "-qam", "from a terminal"]);
+    cx.dispatch_action(commands::Refresh);
+    settle(cx);
+    for _ in 0..3 {
+        cx.dispatch_action(commands::Undo);
+        settle(cx);
+        model.read_with(cx, |m, _| eprintln!("undo: {:?}", m.undo_name()));
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("n.txt")).unwrap(),
+        "precious\n"
+    );
+}
+
+#[gpui_kit::test]
+fn stash_conflict_after_a_finished_rebase_can_be_undone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), true);
+    // A rebase that stopped on a conflict, and finished.
+    stop_on_conflict(&root, &["rebase", "topic"]);
+    std::fs::write(root.join("a.txt"), "rebased\n").unwrap();
+    git(&root, &["add", "a.txt"]);
+    git(&root, &["-c", "core.editor=true", "rebase", "--continue"]);
+    std::fs::write(root.join("a.txt"), "stashed\n").unwrap();
+    git(&root, &["stash"]);
+    std::fs::write(root.join("a.txt"), "moved on\n").unwrap();
+    git(&root, &["commit", "-qam", "moved on"]);
+    stop_on_conflict(&root, &["stash", "pop"]);
+    std::fs::write(root.join("a.txt"), "merged by hand\n").unwrap();
+    let (workspace, cx) = open(cx, &root);
+    let model = workspace.read_with(cx, |w, _| w.active_model().unwrap().clone());
+    model.read_with(cx, |m, _| assert_eq!(m.snapshot().unwrap().operation, None));
+    let conflict = conflict_view(&workspace, cx);
+    conflict.update(cx, |c, cx| {
+        c.show("a.txt".into(), bonsai_git::ConflictKind::BothModified, cx);
+    });
+    settle(cx);
+    conflict.update(cx, |c, cx| c.take_side(bonsai_git::Side::Ours, cx));
+    settle(cx);
+    std::fs::write(root.join("new.txt"), "x").unwrap();
+    cx.dispatch_action(commands::Refresh);
+    settle(cx);
+    cx.dispatch_action(commands::Undo);
+    settle(cx);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "merged by hand\n"
+    );
+}
