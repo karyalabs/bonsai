@@ -95,6 +95,7 @@ mod subtree;
 mod sync;
 mod tag_check;
 mod undo;
+mod undo_abort;
 mod worktree;
 mod worktree_work;
 mod worktrees;

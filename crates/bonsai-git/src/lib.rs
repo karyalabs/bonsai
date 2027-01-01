@@ -95,6 +95,7 @@ mod sync;
 mod tag_check;
 mod trailers;
 mod undo;
+mod undo_abort;
 mod version;
 mod word_diff;
 mod worktree;
@@ -255,6 +256,7 @@ pub use trailers::{TRAILER_KINDS, TRAILER_VALUES, TrailerKind};
 pub use undo::{
     FileBackup, FileConflict, HeadRef, RefState, Undo, UndoProgress, UndoReset, UndoStep, plan_undo,
 };
+pub use undo_abort::{SavedOperation, undo_abort};
 pub use version::GitVersion;
 pub use word_diff::{WordFile, WordHunk, WordKind, WordLine, parse_word_diff};
 pub use worktree::{IgnoreRule, case_collisions, move_problem};

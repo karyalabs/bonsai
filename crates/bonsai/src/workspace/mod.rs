@@ -7727,6 +7727,7 @@ pub fn past_tense(operation: &str) -> String {
         ("Move", "Moved"),
         ("Sign", "Signed"),
         ("Skip", "Skipped"),
+        ("Abort", "Aborted"),
         ("Reset", "Reset"),
         ("Fetch all remotes", "Fetched all remotes"),
         ("Fetch", "Fetched"),

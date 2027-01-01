@@ -49,14 +49,14 @@ pub enum HeadRef {
 }
 
 impl HeadRef {
-    fn oid(&self) -> Option<&Oid> {
+    pub(crate) fn oid(&self) -> Option<&Oid> {
         match self {
             Self::Branch(_, oid) => oid.as_ref(),
             Self::Detached(oid) => Some(oid),
         }
     }
 
-    fn branch(&self) -> Option<&str> {
+    pub(crate) fn branch(&self) -> Option<&str> {
         match self {
             Self::Branch(name, _) => Some(name),
             Self::Detached(_) => None,
@@ -169,6 +169,11 @@ pub enum UndoStep {
         /// It settled conflicts in them: undo makes them conflicts again,
         /// as long as their merge is open.
         settled: bool,
+    },
+    /// Puts an aborted merge, rebase or other operation back in progress.
+    ResumeOperation {
+        saved: Box<crate::SavedOperation>,
+        expect: HeadRef,
     },
 }
 
@@ -390,7 +395,9 @@ impl UndoStep {
                 oid: oid.clone(),
                 message: message.clone(),
             },
-            Self::PopStash { .. } | Self::RestoreFiles { .. } => return None,
+            Self::PopStash { .. } | Self::RestoreFiles { .. } | Self::ResumeOperation { .. } => {
+                return None;
+            }
         })
     }
 }
@@ -775,6 +782,9 @@ impl Repository {
                     "Bonsai can't undo this because {branch} is {place}."
                 )));
             }
+            if let UndoStep::ResumeOperation { saved, expect } = step {
+                self.check_resume(saved, expect, state)?;
+            }
             match step {
                 UndoStep::Reset { expect, .. } if state.head.oid() != Some(expect) => {
                     return moved("HEAD");
@@ -874,6 +884,11 @@ impl Repository {
                     .position(|(stash, _)| stash == oid)
                     .ok_or_else(|| Error::Refused("The stash is gone.".into()))?;
                 self.stash_drop(index, oid)?;
+            }
+            // Abort is what reverses it.
+            UndoStep::ResumeOperation { saved, expect } => {
+                self.resume_operation(saved, expect)?;
+                return Ok(None);
             }
             UndoStep::PopStash { oid } => {
                 self.stash_ref(0, oid)?;
@@ -1112,7 +1127,7 @@ impl Repository {
         }))
     }
 
-    fn restore_file(&self, file: &FileBackup) -> Result<()> {
+    pub(crate) fn restore_file(&self, file: &FileBackup) -> Result<()> {
         let full = self.root().join(&file.path);
         let io = |source| Error::Io {
             path: full.clone(),

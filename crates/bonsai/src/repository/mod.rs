@@ -14,7 +14,8 @@ use std::path::PathBuf;
 
 use bonsai_git::{
     CancelToken, CloneProgress, CommandRecord, FileBackup, FileConflict, Head, Progress, RefState,
-    Repository, ResetMode, Snapshot, Undo, UndoProgress, UndoStep, plan_undo,
+    Repository, ResetMode, SavedOperation, Snapshot, Undo, UndoProgress, UndoStep, plan_undo,
+    undo_abort,
 };
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 
@@ -55,6 +56,8 @@ pub struct UndoHints {
     pub hard_reset_to: Option<String>,
     /// It settles the conflicts in `backup`, which undo brings back.
     pub settles: bool,
+    /// It aborts the operation in progress, which undo puts back.
+    pub aborts: bool,
     /// It deletes the objects undo would need, as a history rewrite with
     /// `git gc` does: record no undo. Its own backup is the way back.
     pub irreversible: bool,
@@ -62,7 +65,8 @@ pub struct UndoHints {
 
 /// The refs before and after an operation, and the files it changed, as
 /// saved before it and as it left them, and whether it settled conflicts.
-type Recorded = ((RefState, RefState), SavedFiles);
+/// Last, the operation it aborted.
+type Recorded = ((RefState, RefState), SavedFiles, Option<SavedOperation>);
 type SavedFiles = Option<(Vec<FileBackup>, Vec<FileBackup>, bool)>;
 
 /// How an operation relates to the undo history.
@@ -590,6 +594,7 @@ impl RepositoryModel {
             reset,
             hard_reset_to,
             settles,
+            aborts,
             ..
         } = operation.hints;
         let run = operation.run;
@@ -614,6 +619,10 @@ impl RepositoryModel {
                     Err(error) => return (Err(error), repository.snapshot(), None),
                 }
             };
+            // Without it, aborting still works and can't be undone.
+            let saved = aborts
+                .then(|| repository.save_operation().ok().flatten())
+                .flatten();
             let result = run(&repository);
             // Files it left as they were need no restoring: an undo would
             // stop over what was changed in them since.
@@ -637,7 +646,7 @@ impl RepositoryModel {
                 let snapshot = repository.snapshot();
                 (after.join().unwrap_or_default(), snapshot)
             });
-            let states = before.zip(after).map(|states| (states, files));
+            let states = before.zip(after).map(|states| (states, files, saved));
             (result, snapshot, states)
         });
         let name = operation.name;
@@ -690,12 +699,13 @@ impl RepositoryModel {
         match history {
             UndoRole::ReadOnly => UndoNote::None,
             UndoRole::Record => {
-                let Some(((before, after), files)) = states else {
+                let Some(((before, after), files, saved)) = states else {
                     return UndoNote::None;
                 };
                 // Refs first: a reset back refuses over changed files, which
                 // are written back once it's done.
                 let mut steps = plan_undo(&before, &after, worktree_changed, reset);
+                steps.extend(saved.and_then(|saved| undo_abort(saved, &after)));
                 if let Some((files, expect, settled)) =
                     files.filter(|(files, ..)| !files.is_empty())
                 {
