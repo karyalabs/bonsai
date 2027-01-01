@@ -387,10 +387,26 @@ fn undoes_an_abort_that_is_still_running(cx: &mut TestAppContext) {
     cx.dispatch_action(commands::Refresh);
     settle(cx);
 
-    cx.dispatch_action(commands::AbortOperation);
-    workspace.update(cx, |w, cx| w.step_history(false, cx));
-    model.read_with(cx, |model, _| {
-        assert_eq!(model.undo_name(), Some("Commit"), "not done yet");
+    // All in one go, before the abort is done. What waits behind it runs
+    // after the undo, and is refused in the middle of a merge.
+    workspace.update(cx, |w, cx| {
+        let changes = w.tabs[w.active].changes.clone();
+        changes.update(cx, |changes, cx| {
+            changes.resolve_operation(bonsai_git::OperationAction::Abort, cx);
+        });
+        model.update(cx, |model, cx| {
+            let commit = ["commit", "-qm", "after", "--allow-empty"];
+            model.run(
+                "Commit",
+                move |r| {
+                    r.git()
+                        .run(&r.git().command(commit).cwd(r.root()))
+                        .map(|_| ())
+                },
+                cx,
+            );
+        });
+        w.step_history(false, cx);
     });
     settle(cx);
     assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);

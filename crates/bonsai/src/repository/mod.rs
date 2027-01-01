@@ -278,6 +278,9 @@ impl RepositoryModel {
             return;
         };
         if let Some(operation) = self.queue.remove(index) {
+            if operation.hints.aborts {
+                self.undo_abort_next = false;
+            }
             cx.emit(RepositoryEvent::OperationFinished {
                 name: operation.name,
                 error: Some(bonsai_git::Error::Cancelled.to_string().into()),
@@ -711,7 +714,10 @@ impl RepositoryModel {
                     undo,
                 });
                 if aborted {
+                    // Before what is waiting, which can move HEAD.
+                    let waiting = std::mem::take(&mut this.queue);
                     this.undo(cx);
+                    this.queue.extend(waiting);
                 }
                 this.pump(cx);
                 if this.running.is_none() && std::mem::take(&mut this.refresh_again) {
