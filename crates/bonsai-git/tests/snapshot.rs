@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+};
 
 use bonsai_git::{ChangeKind, ConflictKind, EntryStatus, Git, Head, InProgress, Oid, Repository};
 
@@ -414,14 +417,16 @@ fn counts_many_branches_against_their_upstreams() {
         })
         .collect();
     for n in 0..100 {
-        refs.push_str(&format!("create refs/heads/many/b{n} {}\n", commits[n % 4]));
-        config.push_str(&format!(
-            "[branch \"many/b{n}\"]\n\tremote = .\n\tmerge = refs/heads/{head}\n"
-        ));
+        let _ = writeln!(refs, "create refs/heads/many/b{n} {}", commits[n % 4]);
+        let _ = writeln!(
+            config,
+            "[branch \"many/b{n}\"]\n\tremote = .\n\tmerge = refs/heads/{head}"
+        );
     }
-    config.push_str(&format!(
-        "[branch \"{head}\"]\n\tremote = .\n\tmerge = refs/heads/many/b2\n"
-    ));
+    let _ = writeln!(
+        config,
+        "[branch \"{head}\"]\n\tremote = .\n\tmerge = refs/heads/many/b2"
+    );
     std::fs::write(repo.git_dir().join("config"), config).unwrap();
     let list = repo.git_dir().join("list");
     std::fs::write(&list, refs).unwrap();
