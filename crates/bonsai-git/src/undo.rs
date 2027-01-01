@@ -101,6 +101,15 @@ pub struct FileBackup {
     pub conflict: Option<FileConflict>,
 }
 
+impl FileBackup {
+    /// Whether both hold the same file, whatever the index says of it.
+    pub(crate) fn same_contents(&self, other: &Self) -> bool {
+        self.blob.is_some()
+            && (&self.path, &self.blob, self.executable, self.link)
+                == (&other.path, &other.blob, other.executable, other.link)
+    }
+}
+
 type Operation = Option<(crate::InProgress, Option<Oid>)>;
 
 /// A conflicted file's entries in the index, and where they belong: a merge

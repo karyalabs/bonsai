@@ -80,6 +80,11 @@ impl Repository {
             let target = self.git_dir().join("rebase-merge/orig-head");
             if let Ok(target) = std::fs::read_to_string(target) {
                 paths.extend(self.files_lost_by_hard_reset(target.trim())?);
+                // Written since Git last looked: a hard reset does these too,
+                // and a filter can hide from `git diff` that they changed.
+                let written =
+                    self.run_git(["diff-files", "--name-only", "-z", "--ignore-submodules=all"])?;
+                paths.extend(split(&written.stdout).map(path_from_bytes));
             }
         }
 
@@ -103,22 +108,15 @@ impl Repository {
                 .filter(|path| self.is_checked_out_submodule(path))
                 .cloned(),
         );
-        // What came from the other side as it is, and is still so, Git can
-        // check out again. Everything else is kept as on disk: line endings
-        // or a filter could make it come back different.
-        let edited = self.differing_paths(&["--ignore-submodules=all"])?;
-        let not_theirs = match self.other_side()? {
-            Some(other) => staged(&[other.as_str()])?,
-            None => paths.clone(),
-        };
-        let own: Vec<PathBuf> = paths
+        let large = self.unchanged_lfs_files(&paths, &index)?;
+        let mut own = &(&paths - &submodules) - &large;
+        // A link or file that took a folder's place, instead of what was in
+        // the folder.
+        let blockers: Vec<PathBuf> = own
             .iter()
-            .filter(|path| !submodules.contains(*path))
-            .filter(|path| edited.contains(*path) || not_theirs.contains(*path))
-            .cloned()
+            .filter_map(|path| Some(self.blocked_by(path)?.0))
             .collect();
-        // Inside a link that took a folder's place, there is nothing of its
-        // own to save.
+        own.extend(blockers);
         let on_disk: Vec<PathBuf> = own
             .iter()
             .filter(|path| self.blocked_by(path).is_none())
@@ -133,7 +131,6 @@ impl Repository {
             return Ok(None);
         }
 
-        let own: BTreeSet<PathBuf> = own.into_iter().collect();
         let theirs = &(&paths - &own) - &known;
         let tree = self.tree_to_check_out(&commit, &committed, &index, &own, &theirs)?;
         let visible = staged(&["--ita-visible-in-index", commit.as_str()])?;
@@ -237,6 +234,47 @@ impl Repository {
         Ok(split(&output.stdout)
             .filter(|entry| entry[0].is_ascii_lowercase() || entry[0] == b'S')
             .filter_map(|entry| Some(path_from_bytes(entry.get(2..)?)))
+            .collect())
+    }
+
+    /// Files among `paths` that Git LFS keeps and that are as the other side
+    /// has them: it can check them out again, and its name for one changes
+    /// with any byte. They are large, so they aren't copied. Any other file
+    /// is, as line endings or a filter can hide an edit from Git.
+    fn unchanged_lfs_files(
+        &self,
+        paths: &BTreeSet<PathBuf>,
+        index: &[u8],
+    ) -> Result<BTreeSet<PathBuf>> {
+        let attributes = self.git().run(
+            &self
+                .git()
+                .command(["check-attr", "-z", "--stdin", "filter"])
+                .cwd(self.root())
+                .stdin(listed(paths.iter())),
+        )?;
+        // The path, `filter` and its value, over and over.
+        let fields: Vec<&[u8]> = attributes.stdout.split(|byte| *byte == 0).collect();
+        let lfs: BTreeSet<PathBuf> = fields
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|field| field[2] == b"lfs")
+            .map(|field| path_from_bytes(field[0]))
+            .collect();
+        let Some(other) = self.other_side()?.filter(|_| !lfs.is_empty()) else {
+            return Ok(BTreeSet::new());
+        };
+        let edited = self.differing_paths(&["--ignore-submodules=all"])?;
+        let not_theirs = self.differing_paths(&["--cached", other.as_str()])?;
+        Ok(entries_of(index)
+            .filter(|(path, entry)| {
+                is_settled(entry)
+                    && lfs.contains(path)
+                    && !edited.contains(path)
+                    && !not_theirs.contains(path)
+            })
+            .map(|(path, _)| path)
             .collect())
     }
 
@@ -527,7 +565,7 @@ impl Repository {
         let (Some(now), Some(target)) = (expect.oid(), saved.head.oid()) else {
             return Err(Error::Refused("There's no commit to go back to.".into()));
         };
-        let plan = self.resume_plan(saved, now)?;
+        let mut plan = self.resume_plan(saved, now)?;
         // No other Git changes the index until this is dropped.
         let _lock = self.lock_index()?;
         // What needs room on the disk comes first.
@@ -540,6 +578,24 @@ impl Repository {
         let index = staging.0.join("index");
         make_parent(&index)?;
         std::fs::copy(self.git_dir().join("index"), &index).map_err(at(&index))?;
+
+        // What the abort left as it was stays, and isn't this undo's to
+        // delete if it fails.
+        let there: Vec<PathBuf> = plan
+            .new
+            .difference(&plan.old)
+            .filter(|path| {
+                let full = self.root().join(path);
+                self.blocked_by(path).is_none()
+                    && full.symlink_metadata().is_ok_and(|m| !m.is_dir())
+            })
+            .cloned()
+            .collect();
+        for now in self.back_up_files(&there)? {
+            if saved.files.iter().any(|file| file.same_contents(&now)) {
+                plan.new.remove(&now.path);
+            }
+        }
 
         let mut done = Done::default();
         let resumed = self.resume_in(saved, expect, (now, target), &plan, &staging.0, &mut done);
@@ -606,12 +662,16 @@ impl Repository {
             &["read-tree", "-m", "-u", now.as_str(), saved.tree.as_str()],
             Vec::new(),
         )?;
-        self.restore_files(&saved.files)?;
+        self.restore_files(&saved.files, plan)?;
         git(
             &["update-index", "--replace", "-z", "--index-info"],
             saved.entries.clone(),
         )?;
-        if !saved.announced.is_empty() {
+        let announced: Vec<PathBuf> = split(&saved.announced)
+            .map(path_from_bytes)
+            .filter(|path| self.root().join(path).symlink_metadata().is_ok())
+            .collect();
+        if !announced.is_empty() {
             git(
                 &[
                     "--literal-pathspecs",
@@ -621,7 +681,7 @@ impl Repository {
                     "--pathspec-from-file=-",
                     "--pathspec-file-nul",
                 ],
-                saved.announced.clone(),
+                listed(announced.iter()),
             )?;
         }
         // Git reads the files again, or they would look changed. It fails
@@ -651,39 +711,60 @@ impl Repository {
         std::fs::rename(&index, &real).map_err(at(&real))
     }
 
-    /// Writes files back, reading some at a time: starting Git for each
-    /// would take long after a large merge.
-    fn restore_files(&self, files: &[FileBackup]) -> Result<()> {
-        let files: Vec<(&FileBackup, &Oid)> = files
+    /// Writes files back, reading many at a time, but not too much at once:
+    /// starting Git for each would take long after a large merge.
+    fn restore_files(&self, files: &[FileBackup], plan: &Plan) -> Result<()> {
+        const AT_ONCE: usize = 64 << 20;
+        let files: Vec<(&FileBackup, &str)> = files
             .iter()
-            .filter_map(|file| Some((file, file.blob.as_ref()?)))
+            .filter(|file| plan.new.contains(&file.path))
+            .filter_map(|file| Some((file, file.blob.as_ref()?.as_str())))
             .collect();
-        for files in files.chunks(50) {
-            let names: Vec<&str> = files.iter().map(|(_, blob)| blob.as_str()).collect();
-            let output = self.git().run(
+        let read = |kind: &str, files: &[(&FileBackup, &str)]| {
+            let names: Vec<&str> = files.iter().map(|(_, blob)| *blob).collect();
+            self.git().run(
                 &self
                     .git()
-                    .command(["cat-file", "--batch"])
+                    .command(["cat-file", kind])
                     .cwd(self.root())
                     .stdin(names.join("\n") + "\n"),
-            )?;
-            // `<object> blob <size>`, then that many bytes and a line end.
-            let mut rest = output.stdout.as_slice();
-            for (file, _) in files {
-                let found = rest.iter().position(|byte| *byte == b'\n').and_then(|end| {
-                    let header = String::from_utf8_lossy(&rest[..end]);
-                    let size: usize = header.split(' ').nth(2)?.parse().ok()?;
-                    let bytes = rest.get(end + 1..end + 1 + size)?;
-                    Some((bytes, end + size + 2))
-                });
-                let Some((bytes, read)) = found else {
-                    return Err(Error::Refused(
-                        "Bonsai can't undo this because its copy of a file is gone.".into(),
-                    ));
-                };
-                self.write_restored(file, bytes)?;
-                rest = rest.get(read..).unwrap_or_default();
+            )
+        };
+        // `<object> blob <size>`
+        let size = |line: &[u8]| -> Option<usize> {
+            String::from_utf8_lossy(line)
+                .split(' ')
+                .nth(2)?
+                .parse()
+                .ok()
+        };
+        let gone =
+            || Error::Refused("Bonsai can't undo this because its copy of a file is gone.".into());
+        if files.is_empty() {
+            return Ok(());
+        }
+        let sizes: Vec<usize> = split_lines(&read("--batch-check", &files)?.stdout)
+            .map(|line| size(line).ok_or_else(gone))
+            .collect::<Result<_>>()?;
+        let mut start = 0;
+        while start < files.len() {
+            let mut end = start + 1;
+            let mut total = sizes[start];
+            while end < files.len() && end - start < 1000 && total + sizes[end] <= AT_ONCE {
+                total += sizes[end];
+                end += 1;
             }
+            let output = read("--batch", &files[start..end])?;
+            // That line, then as many bytes and a line end.
+            let mut rest = output.stdout.as_slice();
+            for (file, _) in &files[start..end] {
+                let line = rest.iter().position(|b| *b == b'\n').ok_or_else(gone)?;
+                let last = line + 1 + size(&rest[..line]).ok_or_else(gone)?;
+                let bytes = rest.get(line + 1..last).ok_or_else(gone)?;
+                self.write_restored(file, bytes)?;
+                rest = rest.get(last + 1..).unwrap_or_default();
+            }
+            start = end;
         }
         Ok(())
     }
@@ -697,6 +778,21 @@ impl Repository {
         plan: &Plan,
         done: &Done,
     ) -> Result<()> {
+        if done.writing {
+            // All of these were checked not to be there before.
+            for path in &plan.new {
+                let full = self.root().join(path);
+                if self.blocked_by(path).is_none()
+                    && full.symlink_metadata().is_ok_and(|m| !m.is_dir())
+                {
+                    std::fs::remove_file(&full).map_err(at(&full))?;
+                    self.remove_empty_parents(&full);
+                }
+            }
+        }
+        for (from, aside) in done.set_aside.iter().rev() {
+            move_file(aside, from)?;
+        }
         if done.state {
             for name in STATE_FILES.iter().rev().chain(&STATE_FOLDERS) {
                 let path = self.git_dir().join(name);
@@ -717,21 +813,6 @@ impl Repository {
             } else if self.ref_state()?.head != *expect {
                 self.run_git(["update-ref", "-m", reason, "HEAD", now.as_str()])?;
             }
-        }
-        if done.writing {
-            // All of these were checked not to be there before.
-            for path in &plan.new {
-                let full = self.root().join(path);
-                if self.blocked_by(path).is_none()
-                    && full.symlink_metadata().is_ok_and(|m| !m.is_dir())
-                {
-                    std::fs::remove_file(&full).map_err(at(&full))?;
-                    self.remove_empty_parents(&full);
-                }
-            }
-        }
-        for (from, aside) in done.set_aside.iter().rev() {
-            move_file(aside, from)?;
         }
         Ok(())
     }
@@ -823,6 +904,11 @@ fn move_file(from: &Path, to: &Path) -> Result<()> {
     }
     std::fs::copy(from, to).map_err(at(from))?;
     std::fs::remove_file(from).map_err(at(from))
+}
+
+fn split_lines(list: &[u8]) -> impl Iterator<Item = &[u8]> {
+    list.split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
 }
 
 fn split(list: &[u8]) -> impl Iterator<Item = &[u8]> {

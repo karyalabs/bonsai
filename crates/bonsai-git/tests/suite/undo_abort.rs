@@ -1078,3 +1078,112 @@ fn a_rename_of_case_alone() {
     stop(&root, &["merge", "cased"]);
     abort_and_back(&root, &repository);
 }
+
+/// What is there by then is the person's own, and ignored.
+/// `topic` stops tracking `d.txt` and ignores it, as for a local settings
+/// file. While the merge is stopped the person has their own `d.txt`.
+#[test]
+fn a_file_the_other_side_stopped_tracking() {
+    for command in ["merge", "cherry-pick"] {
+        let (_d, root, repository) = repo();
+        git(&root, &["switch", "-qc", "untrack"]);
+        git(&root, &["rm", "-q", "--cached", "d.txt"]);
+        commit(
+            &root,
+            &[(".gitignore", "d.txt\n"), ("a.txt", "untrack\n")],
+            "untrack d",
+        );
+        std::fs::remove_file(root.join("d.txt")).unwrap();
+        git(&root, &["switch", "-q", "main"]);
+        git(&root, &["reset", "-q", "--hard"]);
+        commit(&root, &[("a.txt", "main again\n")], "main again");
+        stop(&root, &[command, "untrack"]);
+        write(&root, "d.txt", "my own settings\n");
+        let before = look(&root, &repository);
+        let undo = abort(&repository);
+        repository.apply_undo(&undo).unwrap();
+        assert_eq!(look(&root, &repository), before, "{command}");
+    }
+}
+
+/// An ignored file that a later commit of the rebase has too.
+#[test]
+fn an_ignored_file_a_later_commit_adds() {
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-q", "topic"]);
+    commit(&root, &[("later.txt", "committed\n")], "topic three");
+    write(&root, ".git/info/exclude", "later.txt\n");
+    stop(&root, &["rebase", "main"]);
+    write(&root, "later.txt", "my own\n");
+    abort_and_back(&root, &repository);
+}
+
+#[test]
+fn announced_then_deleted() {
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-q", "topic"]);
+    stop(&root, &["rebase", "main"]);
+    write(&root, "ita.txt", "x\n");
+    git(&root, &["add", "-N", "ita.txt"]);
+    std::fs::remove_file(root.join("ita.txt")).unwrap();
+    let undo = abort(&repository);
+    repository.apply_undo(&undo).unwrap();
+    assert_eq!(repository.in_progress(), Some(InProgress::Rebase));
+    assert!(!root.join("ita.txt").exists());
+}
+
+/// A link made by hand over a folder the rebase's branch has.
+#[test]
+fn a_link_over_a_folder_of_the_branch() {
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-q", "topic"]);
+    commit(
+        &root,
+        &[("dir/f", "f\n"), ("a.txt", "three\n")],
+        "topic three",
+    );
+    git(&root, &["switch", "-q", "main"]);
+    commit(&root, &[("dir/f", "f\n")], "dir on main");
+    git(&root, &["switch", "-q", "topic"]);
+    stop(&root, &["rebase", "main"]);
+    std::fs::remove_dir_all(root.join("dir")).unwrap();
+    std::os::unix::fs::symlink("/somewhere/else", root.join("dir")).unwrap();
+    abort_and_back(&root, &repository);
+}
+
+/// `git rm --cached` of a file that a later commit of the rebase deletes.
+#[test]
+fn a_file_the_abort_leaves_behind() {
+    let (_d, root, repository) = repo();
+    git(&root, &["switch", "-q", "topic"]);
+    std::fs::remove_file(root.join("o.txt")).unwrap();
+    commit(&root, &[], "delete o");
+    stop(&root, &["rebase", "main"]);
+    git(&root, &["rm", "-q", "--cached", "o.txt"]);
+    abort_and_back(&root, &repository);
+}
+
+/// `git diff` doesn't show line endings it converts, or what a filter drops,
+/// as nbstripout does with a notebook's results.
+#[test]
+fn edits_git_doesnt_see() {
+    for (attribute, mine) in [
+        ("text=auto", "cell\r\n"),
+        ("filter=strip", "cell\nresult of an hour\n"),
+    ] {
+        let (_d, root, repository) = repo();
+        git(&root, &["config", "filter.strip.clean", "sed /^result/d"]);
+        git(&root, &["config", "filter.strip.smudge", "cat"]);
+        write(&root, ".git/info/attributes", format!("* {attribute}\n"));
+        git(&root, &["switch", "-qc", "cells", "main~1"]);
+        commit(&root, &[("c.txt", "cell\n")], "cell");
+        commit(&root, &[("a.txt", "cells\n")], "stops");
+        stop(&root, &["rebase", "main"]);
+        write(&root, "c.txt", mine);
+        // Whether status lists it depends on when Git last read it.
+        let undo = abort(&repository);
+        assert_eq!(read(&root, "c.txt"), "cell\n");
+        repository.apply_undo(&undo).unwrap();
+        assert_eq!(read(&root, "c.txt"), mine);
+    }
+}
