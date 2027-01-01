@@ -290,3 +290,149 @@ fn a_summary_counts_changes_and_reads_the_branch() {
     sh(root, &["checkout", "-q", "--detach"]);
     assert_eq!(repository.summary().unwrap().branch, None);
 }
+
+/// Each branch's name and how it compares with its upstream, as the
+/// snapshot has it, checked against what Git itself says now.
+fn tracking(repo: &Repository) -> Vec<(String, String)> {
+    let found: Vec<(String, String)> = repo
+        .snapshot()
+        .unwrap()
+        .branches
+        .iter()
+        .map(|branch| {
+            let upstream = branch.upstream.as_ref().unwrap();
+            let track = match (upstream.gone, upstream.ahead, upstream.behind) {
+                (true, ..) => "gone".to_owned(),
+                (_, 0, 0) => String::new(),
+                (_, ahead, 0) => format!("ahead {ahead}"),
+                (_, 0, behind) => format!("behind {behind}"),
+                (_, ahead, behind) => format!("ahead {ahead}, behind {behind}"),
+            };
+            (branch.name.clone(), track)
+        })
+        .collect();
+    let git: Vec<(String, String)> = sh(
+        repo.root(),
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)=%(upstream:track,nobracket)",
+            "refs/heads/",
+        ],
+    )
+    .lines()
+    .map(|line| {
+        let (name, track) = line.split_once('=').unwrap();
+        (name.to_owned(), track.to_owned())
+    })
+    .collect();
+    assert_eq!(found, git);
+    found
+}
+
+#[test]
+fn kept_tracking_counts_follow_every_move() {
+    let (_temp, repo) = repo();
+    let dir = repo.root();
+    for n in 0..5 {
+        commit(dir, "a.txt", &format!("{n}\n"), &format!("Commit {n}"));
+    }
+    sh(dir, &["config", "remote.origin.url", "/nowhere"]);
+    sh(
+        dir,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    let track = |name: &str, upstream: &str| {
+        sh(dir, &["config", &format!("branch.{name}.remote"), "origin"]);
+        sh(
+            dir,
+            &[
+                "config",
+                &format!("branch.{name}.merge"),
+                &format!("refs/heads/{upstream}"),
+            ],
+        );
+    };
+    let head = sh(dir, &["symbolic-ref", "--short", "HEAD"]);
+    let head = head.trim();
+    track(head, "trunk");
+    sh(dir, &["update-ref", "refs/remotes/origin/trunk", "HEAD~2"]);
+    let of = |found: &[(String, String)], name: &str| {
+        found.iter().find(|(n, _)| n == name).unwrap().1.clone()
+    };
+    assert_eq!(of(&tracking(&repo), head), "ahead 2");
+    // The same commits again, from what was kept.
+    assert_eq!(of(&tracking(&repo), head), "ahead 2");
+
+    // The branch moves, then its upstream does.
+    commit(dir, "a.txt", "more\n", "More");
+    assert_eq!(of(&tracking(&repo), head), "ahead 3");
+    sh(dir, &["branch", "side", "HEAD~3"]);
+    track("side", "trunk");
+    sh(dir, &["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+    let found = tracking(&repo);
+    assert_eq!(of(&found, head), "");
+    assert_eq!(of(&found, "side"), "behind 3");
+
+    // Its upstream goes, and comes back.
+    sh(dir, &["update-ref", "-d", "refs/remotes/origin/trunk"]);
+    assert_eq!(of(&tracking(&repo), "side"), "gone");
+    sh(dir, &["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+    assert_eq!(of(&tracking(&repo), "side"), "behind 3");
+
+    // The same two commits, with fewer between them.
+    sh(dir, &["replace", "--graft", "HEAD", "HEAD~3"]);
+    assert_eq!(of(&tracking(&repo), "side"), "behind 1");
+    sh(dir, &["replace", "-d", "HEAD"]);
+    assert_eq!(of(&tracking(&repo), "side"), "behind 3");
+    let cut = sh(dir, &["rev-parse", "HEAD~1"]);
+    std::fs::write(repo.git_dir().join("shallow"), cut).unwrap();
+    assert_eq!(of(&tracking(&repo), "side"), "ahead 3, behind 2");
+    std::fs::remove_file(repo.git_dir().join("shallow")).unwrap();
+    assert_eq!(of(&tracking(&repo), "side"), "behind 3");
+}
+
+#[test]
+fn counts_many_branches_against_their_upstreams() {
+    let (_temp, repo) = repo();
+    let dir = repo.root();
+    for n in 0..4 {
+        commit(dir, "a.txt", &format!("{n}\n"), &format!("Commit {n}"));
+    }
+    let head = sh(dir, &["symbolic-ref", "--short", "HEAD"]);
+    let head = head.trim();
+    let mut config = std::fs::read_to_string(repo.git_dir().join("config")).unwrap();
+    let mut refs = String::new();
+    let commits: Vec<String> = (0..4)
+        .map(|n| {
+            sh(dir, &["rev-parse", &format!("HEAD~{n}")])
+                .trim()
+                .to_owned()
+        })
+        .collect();
+    for n in 0..100 {
+        refs.push_str(&format!("create refs/heads/many/b{n} {}\n", commits[n % 4]));
+        config.push_str(&format!(
+            "[branch \"many/b{n}\"]\n\tremote = .\n\tmerge = refs/heads/{head}\n"
+        ));
+    }
+    config.push_str(&format!(
+        "[branch \"{head}\"]\n\tremote = .\n\tmerge = refs/heads/many/b2\n"
+    ));
+    std::fs::write(repo.git_dir().join("config"), config).unwrap();
+    let list = repo.git_dir().join("list");
+    std::fs::write(&list, refs).unwrap();
+    let status = std::process::Command::new("git")
+        .args(["update-ref", "--stdin"])
+        .current_dir(dir)
+        .stdin(std::fs::File::open(&list).unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let found = tracking(&repo);
+    assert_eq!(found.len(), 101);
+    assert_eq!(found, tracking(&repo));
+}

@@ -2,8 +2,11 @@
 
 mod refs;
 mod status;
+mod tracking;
 
 use std::{collections::BTreeMap, fmt, path::PathBuf, thread};
+
+pub(crate) use tracking::Tracked;
 
 use crate::{Error, Repository, Result};
 
@@ -401,6 +404,8 @@ impl Repository {
                                 "--porcelain=v2",
                                 "-z",
                                 "--branch",
+                                // The refs say how far ahead and behind.
+                                "--no-ahead-behind",
                                 "--untracked-files=all",
                             ])
                             .cwd(root),
@@ -410,8 +415,7 @@ impl Repository {
                 // The current branch's push counts need the refs, so they
                 // are read here, alongside status.
                 let refs = scope.spawn(|| -> Result<refs::Refs> {
-                    let output = git.run(&git.command(["for-each-ref", refs::FORMAT]).cwd(root))?;
-                    let mut refs = refs::parse(&output.stdout_lossy());
+                    let mut refs = self.refs_with_tracking()?;
                     self.track_push(&mut refs);
                     Ok(refs)
                 });

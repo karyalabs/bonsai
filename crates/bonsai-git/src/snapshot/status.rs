@@ -51,6 +51,10 @@ fn parse_header(status: &mut Status, entry: &[u8]) -> Result<()> {
         "branch.head" if value != "(detached)" => status.head = Some(value.to_owned()),
         "branch.upstream" => status.upstream = Some(value.to_owned()),
         "branch.ab" => {
+            // What `--no-ahead-behind` prints when they differ.
+            if value == "+? -?" {
+                return Ok(());
+            }
             let mut parts = value.split(' ');
             let ahead = parts.next().and_then(|p| p.strip_prefix('+')?.parse().ok());
             let behind = parts.next().and_then(|p| p.strip_prefix('-')?.parse().ok());
