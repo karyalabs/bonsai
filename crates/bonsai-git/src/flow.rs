@@ -167,14 +167,6 @@ fn parse_config(bytes: &[u8]) -> Option<FlowConfig> {
 }
 
 impl Repository {
-    fn flow_git<I, S>(&self, args: I) -> Result<crate::Output>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<std::ffi::OsString>,
-    {
-        self.git().run(&self.git().command(args).cwd(self.root()))
-    }
-
     fn flow_succeeds(&self, args: &[&str]) -> bool {
         self.git()
             .run_unchecked(&self.git().command(args.iter().copied()).cwd(self.root()))
@@ -222,7 +214,7 @@ impl Repository {
             ));
         }
         for (key, value) in config.entries() {
-            self.flow_git(["config", key, value])?;
+            self.run_git(["config", key, value])?;
         }
         if !self.has_branch(&config.develop) {
             self.create_branch(&config.develop, Some(&config.main), false)?;

@@ -456,7 +456,7 @@ impl ConflictView {
         let Some(path) = self.path.clone() else {
             return;
         };
-        let name = format!("Use {} for {}", short(&commit), path.display());
+        let name = format!("Use {} for {}", commit.short(), path.display());
         let note = NoteAfter::new(&name);
         cx.emit(note.clone());
         self.model.update(cx, |model, cx| {
@@ -1325,11 +1325,6 @@ impl ConflictView {
     }
 }
 
-/// A commit's first seven characters, as Git abbreviates them.
-fn short(oid: &bonsai_git::Oid) -> &str {
-    oid.as_str().get(..7).unwrap_or(oid.as_str())
-}
-
 impl ConflictView {
     /// For a submodule both sides moved: each side's commit and the
     /// submodule's commits that have both, each to settle on.
@@ -1448,7 +1443,7 @@ impl ConflictView {
                                             .flex_shrink_0()
                                             .font_family(mono.clone())
                                             .text_color(c.muted_foreground)
-                                            .child(short(&commit.oid).to_owned()),
+                                            .child(commit.oid.short().to_owned()),
                                     )
                                     .child(
                                         div()

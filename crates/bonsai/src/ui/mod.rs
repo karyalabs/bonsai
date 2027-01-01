@@ -96,6 +96,45 @@ pub fn inactive_outline<
         .when(outline, |this| this.border_color(c.border))
 }
 
+/// What a list with nothing in it shows: an icon, a title and a line under it.
+pub(crate) fn placeholder(
+    icon: gpui_icons::LucideIcon,
+    title: &str,
+    detail: &str,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    use gpui_kit::{IntoElement as _, ParentElement as _, Styled as _, div, px};
+    let c = &theme::UiTheme::read(cx).colors;
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(8.))
+        .px(px(24.))
+        .py(px(48.))
+        .child(
+            gpui_icons::lucide(icon)
+                .size(px(22.))
+                .text_color(c.muted_foreground),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .child(title.to_owned()),
+        )
+        .child(
+            div()
+                .max_w(px(320.))
+                .text_center()
+                .text_sm()
+                .text_color(c.muted_foreground)
+                .child(detail.to_owned()),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod code_text_tests {
     use gpui_kit::{Styled as _, div};

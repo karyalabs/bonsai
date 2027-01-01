@@ -69,6 +69,7 @@ pub mod templates;
 pub mod ui;
 pub mod updater;
 pub mod web;
+mod words;
 pub mod workspace;
 
 use gpui_kit::{

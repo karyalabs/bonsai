@@ -1,6 +1,7 @@
 //! SSH keys on this Mac (CONTEXT.md: SSH key): the public keys in `~/.ssh`,
 //! making a new one, and checking that a host accepts it.
 
+use crate::words::expand_home;
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -668,14 +669,6 @@ pub fn with_signer(existing: &str, email: &str, public: &str) -> String {
         text.push('\n');
     }
     format!("{text}{email} namespaces=\"git\" {}\n", key.join(" "))
-}
-
-/// `~/x` with the home folder written out.
-fn expand_home(path: &str) -> PathBuf {
-    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
-        _ => PathBuf::from(path),
-    }
 }
 
 /// What to call this Mac in a key's title: its name in Sharing settings,

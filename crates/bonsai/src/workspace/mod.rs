@@ -65,6 +65,7 @@ pub use run_alias::{RunAliasDialog, RunAliasEvent, alias_command};
 pub use test_commits::{RowState, TestCommitsDialog, TestCommitsEvent};
 pub use title_bar::BranchSummary;
 
+use crate::words::canonical;
 use crate::{
     accounts::Accounts,
     accounts_sheet::{AccountsEvent, AccountsSheet},
@@ -7777,10 +7778,6 @@ fn tab_title(root: &Path) -> SharedString {
 
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
-}
-
-fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 impl Focusable for Workspace {

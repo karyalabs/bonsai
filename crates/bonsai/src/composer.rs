@@ -1389,13 +1389,6 @@ impl CommitComposer {
         self.commit(cx);
     }
 
-    fn branch_name(&self, cx: &gpui_kit::App) -> Option<String> {
-        match &self.model.read(cx).snapshot()?.head {
-            Head::Branch { name, .. } => Some(name.clone()),
-            Head::Detached { .. } => None,
-        }
-    }
-
     pub(crate) fn set_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.amend = amend;
         if amend {
@@ -1557,7 +1550,9 @@ impl Render for CommitComposer {
         let blocker = self.blocker(cx);
         let staged = self.staged_count(cx);
         let target = self
-            .branch_name(cx)
+            .model
+            .read(cx)
+            .branch_name()
             // A long name would push the button's menu out of the pane; the
             // title bar shows the branch anyway.
             .filter(|name| name.chars().count() <= 16)

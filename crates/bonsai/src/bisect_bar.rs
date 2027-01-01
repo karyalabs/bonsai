@@ -49,10 +49,6 @@ pub struct BisectBar {
 
 impl EventEmitter<BisectEvent> for BisectBar {}
 
-fn short(oid: &Oid) -> String {
-    oid.as_str().chars().take(7).collect()
-}
-
 /// What Good and Bad are called while looking for `goal`.
 fn labels(goal: BisectGoal) -> (&'static str, &'static str) {
     match goal {
@@ -159,7 +155,7 @@ impl BisectBar {
         let (good, bad) = labels(goal);
         let name = format!(
             "Bisect: Mark {} {}",
-            short(&oid),
+            oid.short(),
             if verdict == BisectVerdict::Good {
                 good
             } else {
@@ -307,7 +303,7 @@ impl Render for BisectBar {
                         .flex_shrink_0()
                         .font_family(mono.clone())
                         .text_color(c.muted_foreground)
-                        .child(short(oid)),
+                        .child(oid.short().to_owned()),
                 )
                 .child(div().min_w_0().truncate().child(summary.to_owned()))
         };
@@ -398,7 +394,7 @@ impl Render for BisectBar {
             } else {
                 "skipped".to_owned()
             };
-            let tip: SharedString = format!("Forget that {} was {marked}", short(&mark.oid)).into();
+            let tip: SharedString = format!("Forget that {} was {marked}", mark.oid.short()).into();
             div()
                 .id("bisect.undo.tip")
                 .child(

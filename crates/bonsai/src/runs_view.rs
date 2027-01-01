@@ -22,6 +22,7 @@ use std::{
 };
 
 use crate::list_keys::{ListKeys, ListMove};
+use crate::ui::placeholder;
 use bonsai_git::{Head, Repository};
 use bonsai_providers::{
     AnnotationLevel, BITBUCKET_CUSTOM, Check, CheckState, CiAnnotation, CiArtifact, CiRun,
@@ -36,11 +37,11 @@ use gpui_kit::{
 };
 
 use crate::{
-    activity_panel::ago,
     hosted::{
-        HostedEnv, check_color, check_icon, parse_time, read_session,
+        HostedEnv, check_color, check_icon, read_session,
         rows::{Row, Rows},
         watch::{REFRESH_AFTER, Watch, epoch_now},
+        when,
     },
     job_log::JobLog,
     log_viewer::LogViewer,
@@ -1559,41 +1560,13 @@ impl RunsView {
         }));
     }
 
-    fn placeholder(icon: LucideIcon, title: &str, detail: &str, cx: &App) -> AnyElement {
-        let c = &UiTheme::read(cx).colors;
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(8.))
-            .px(px(24.))
-            .py(px(48.))
-            .child(lucide(icon).size(px(22.)).text_color(c.muted_foreground))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .child(title.to_owned()),
-            )
-            .child(
-                div()
-                    .max_w(px(320.))
-                    .text_center()
-                    .text_sm()
-                    .text_color(c.muted_foreground)
-                    .child(detail.to_owned()),
-            )
-            .into_any_element()
-    }
-
     /// The selected run, its jobs and what can be done with it. The pane
     /// is one list, so only the rows on screen are built and laid out:
     /// see [`DetailRow`].
     pub fn render_detail(view: &Entity<Self>, cx: &mut App) -> AnyElement {
         let this = view.read(cx);
         let Some(run) = this.selected() else {
-            return Self::placeholder(
+            return placeholder(
                 LucideIcon::Workflow,
                 "No run selected",
                 "Pick a run to see its jobs.",
@@ -2530,10 +2503,6 @@ fn workflow_file(repository: &Repository, branch: Option<&str>, path: &str) -> O
         })
 }
 
-fn when(text: &str) -> String {
-    parse_time(text).map_or_else(|| text.get(..10).unwrap_or(text).to_owned(), ago)
-}
-
 /// A run's status in words: for one waiting on an approval, which
 /// environments it waits for, once they're read.
 fn run_label(run: &CiRun, approvals: &[PendingApproval]) -> String {
@@ -2576,22 +2545,22 @@ impl Render for RunsView {
             .filter(|run| run.state == CheckState::Pending && !run.awaiting_approval)
             .count();
         let body = match &self.status {
-            Status::Loading if self.runs.is_empty() => Self::placeholder(
+            Status::Loading if self.runs.is_empty() => placeholder(
                 LucideIcon::Workflow,
                 "Reading CI runs…",
                 "The latest 30 runs show here.",
                 cx,
             ),
             Status::Unavailable(why) => {
-                Self::placeholder(LucideIcon::Workflow, "No CI runs here", why, cx)
+                placeholder(LucideIcon::Workflow, "No CI runs here", why, cx)
             }
-            Status::Failed(why) => Self::placeholder(
+            Status::Failed(why) => placeholder(
                 LucideIcon::TriangleExclamationPoint,
                 "Bonsai could not read CI runs",
                 why,
                 cx,
             ),
-            _ if self.runs.is_empty() => Self::placeholder(
+            _ if self.runs.is_empty() => placeholder(
                 LucideIcon::Workflow,
                 "No runs yet",
                 if self.only_branch {

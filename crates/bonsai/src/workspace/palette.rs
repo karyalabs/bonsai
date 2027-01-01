@@ -6,6 +6,7 @@ use bonsai_git::{ChangeKind, Head, Snapshot};
 use gpui_icons::LucideIcon;
 
 use super::tools_hub;
+use crate::words::plural;
 use crate::{commands::COMMANDS, ui::command::CommandItem};
 
 /// The prefix of a suggestion's palette value; the rest is the command's ID.
@@ -22,14 +23,6 @@ fn suggest(command: &'static str, label: impl Into<String>) -> Suggestion {
     Suggestion {
         command,
         label: label.into(),
-    }
-}
-
-fn plural(n: usize, one: &str, many: &str) -> String {
-    if n == 1 {
-        format!("1 {one}")
-    } else {
-        format!("{n} {many}")
     }
 }
 

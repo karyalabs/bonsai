@@ -673,10 +673,7 @@ impl RemoteBrowser {
         if pull.state == ItemState::Draft {
             meta.push("Draft".to_owned());
         }
-        meta.push(format!(
-            "updated {}",
-            crate::releases_view::when(&pull.updated_at)
-        ));
+        meta.push(format!("updated {}", crate::hosted::when(&pull.updated_at)));
         if let Some(comments) = pull.comments.filter(|n| *n > 0) {
             meta.push(match comments {
                 1 => "1 comment".to_owned(),

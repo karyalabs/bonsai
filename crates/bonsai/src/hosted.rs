@@ -68,7 +68,7 @@ pub use conversation::{Conversation, count_reaction};
 pub(crate) use conversation::{EntryAt, timeline_order_with};
 pub use detail::DetailSection;
 pub use display::{due_text, parse_time, pull_state_color, pull_state_icon, pull_state_label};
-pub(crate) use display::{label_color, not_updated, stale_note};
+pub(crate) use display::{label_color, not_updated, stale_note, when};
 pub use edit::{Editing, RepoLabels};
 pub use files::{Files, FilesShort};
 pub use lines::{SuggestedChange, line_numbers, line_text, range_target};

@@ -15,6 +15,7 @@ use gpui_kit::{
     SharedString, Styled, Task, Window, div, px,
 };
 
+use crate::words::plural;
 use crate::{
     repository::RepositoryModel,
     ui::{
@@ -58,14 +59,6 @@ impl EventEmitter<LearnResolutionsEvent> for LearnResolutionsDialog {}
 impl Drop for LearnResolutionsDialog {
     fn drop(&mut self) {
         self.cancel.cancel();
-    }
-}
-
-fn plural(count: usize, one: &str, many: &str) -> String {
-    if count == 1 {
-        format!("1 {one}")
-    } else {
-        format!("{count} {many}")
     }
 }
 

@@ -13,8 +13,8 @@ use std::{
 use std::path::PathBuf;
 
 use bonsai_git::{
-    CancelToken, CloneProgress, CommandRecord, Progress, RefState, Repository, ResetMode, Snapshot,
-    Undo, UndoStep, plan_undo,
+    CancelToken, CloneProgress, CommandRecord, Head, Progress, RefState, Repository, ResetMode,
+    Snapshot, Undo, UndoStep, plan_undo,
 };
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 
@@ -170,6 +170,30 @@ impl RepositoryModel {
     #[must_use]
     pub fn snapshot(&self) -> Option<&Snapshot> {
         self.snapshot.as_ref()
+    }
+
+    /// The current branch's name; `None` when HEAD is detached.
+    #[must_use]
+    pub fn branch_name(&self) -> Option<String> {
+        match &self.snapshot()?.head {
+            Head::Branch { name, .. } => Some(name.clone()),
+            Head::Detached { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn remote_names(&self) -> Vec<String> {
+        self.snapshot()
+            .map_or_default(|s| s.remotes.iter().map(|r| r.name.clone()).collect())
+    }
+
+    /// The name of the repository's folder, which a rewrite asks for.
+    #[must_use]
+    pub fn folder_name(&self) -> String {
+        self.repository
+            .root()
+            .file_name()
+            .map_or_default(|name| name.to_string_lossy().into_owned())
     }
 
     /// Why the latest snapshot read failed, if it did.

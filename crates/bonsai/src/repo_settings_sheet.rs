@@ -1067,7 +1067,7 @@ impl RepoSettingsSheet {
             )),
             LfsLocks::Ready(locks) => {
                 for (index, lock) in locks.iter().enumerate() {
-                    let caption = match (lock.owner.is_empty(), crate::releases_view::when(&lock.locked_at)) {
+                    let caption = match (lock.owner.is_empty(), crate::hosted::when(&lock.locked_at)) {
                         (true, when) => format!("Locked {when}"),
                         (false, when) => format!("Locked by {} {when}", lock.owner),
                     };

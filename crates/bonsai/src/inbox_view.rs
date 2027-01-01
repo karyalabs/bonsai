@@ -6,6 +6,7 @@
 use std::time::{Duration, Instant};
 
 use crate::list_keys::{ListKeys, ListMove};
+use crate::ui::placeholder;
 use bonsai_providers::{Notification, NotificationSubject};
 use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::{
@@ -17,9 +18,8 @@ use gpui_kit::{
 use crate::{
     global_inbox::GlobalInbox,
     global_inbox_view::GlobalInboxView,
-    hosted::{HostedEnv, read_account, read_session},
+    hosted::{HostedEnv, read_account, read_session, when},
     inbox_reads::InboxReads,
-    releases_view::when,
     repository::{RepositoryEvent, RepositoryModel},
     ui::{
         button::{Button, ButtonSize, ButtonVariant},
@@ -587,34 +587,6 @@ impl InboxView {
         cx.emit(event);
     }
 
-    fn placeholder(icon: LucideIcon, title: &str, detail: &str, cx: &App) -> AnyElement {
-        let c = &UiTheme::read(cx).colors;
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(8.))
-            .px(px(24.))
-            .py(px(48.))
-            .child(lucide(icon).size(px(22.)).text_color(c.muted_foreground))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .child(title.to_owned()),
-            )
-            .child(
-                div()
-                    .max_w(px(320.))
-                    .text_center()
-                    .text_sm()
-                    .text_color(c.muted_foreground)
-                    .child(detail.to_owned()),
-            )
-            .into_any_element()
-    }
-
     /// The selected notification, with what can be done with it.
     pub fn render_detail(view: &Entity<Self>, cx: &mut App) -> AnyElement {
         let everywhere = {
@@ -636,7 +608,7 @@ impl InboxView {
                     || "Pick a notification to see what it's about.".to_owned(),
                     |(_, text)| text.to_string(),
                 );
-                return Self::placeholder(LucideIcon::Inbox, "Nothing selected", &detail, cx);
+                return placeholder(LucideIcon::Inbox, "Nothing selected", &detail, cx);
             };
             let marking = this.marking.contains(&notification.id);
             let meta = |label: &'static str, value: String| {
@@ -803,22 +775,20 @@ impl Render for InboxView {
             _ if everywhere.is_some() => everywhere
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
-            Status::Loading if self.notifications.is_empty() => Self::placeholder(
+            Status::Loading if self.notifications.is_empty() => placeholder(
                 LucideIcon::Inbox,
                 "Reading your inbox…",
                 "Unread notifications for this repository show here.",
                 cx,
             ),
-            Status::Unavailable(why) => {
-                Self::placeholder(LucideIcon::Inbox, "No inbox here", why, cx)
-            }
-            Status::Failed(why) => Self::placeholder(
+            Status::Unavailable(why) => placeholder(LucideIcon::Inbox, "No inbox here", why, cx),
+            Status::Failed(why) => placeholder(
                 LucideIcon::TriangleExclamationPoint,
                 "Bonsai could not read your notifications",
                 why,
                 cx,
             ),
-            _ if self.notifications.is_empty() => Self::placeholder(
+            _ if self.notifications.is_empty() => placeholder(
                 LucideIcon::CheckCheck,
                 "All caught up",
                 "No unread notifications for this repository.",

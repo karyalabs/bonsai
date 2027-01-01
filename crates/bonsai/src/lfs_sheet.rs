@@ -163,15 +163,8 @@ impl LfsSheet {
         self.model.read(cx).repository().clone()
     }
 
-    fn repository_name(&self, cx: &gpui_kit::App) -> String {
-        self.repository(cx)
-            .root()
-            .file_name()
-            .map_or_default(|n| n.to_string_lossy().into_owned())
-    }
-
     fn confirmed(&self, cx: &gpui_kit::App) -> bool {
-        self.confirm.read(cx).value().trim() == self.repository_name(cx)
+        self.confirm.read(cx).value().trim() == self.model.read(cx).folder_name()
     }
 
     /// Reads which kinds of file take the most room in history.
@@ -356,13 +349,6 @@ impl LfsSheet {
         cx.notify();
     }
 
-    fn remote_names(&self, cx: &gpui_kit::App) -> Vec<String> {
-        self.model
-            .read(cx)
-            .snapshot()
-            .map_or_default(|s| s.remotes.iter().map(|r| r.name.clone()).collect())
-    }
-
     /// Force pushes one remote's rewritten branches, each with a lease on
     /// its commit before the rewrite. Git LFS's pre-push hook uploads the
     /// files.
@@ -370,7 +356,7 @@ impl LfsSheet {
         let Phase::Done(report) = &self.phase else {
             return;
         };
-        let remotes = self.remote_names(cx);
+        let remotes = self.model.read(cx).remote_names();
         let Some(branches) = rewritten_by_remote(&report.remote_updates, &remotes).remove(&remote)
         else {
             return;
@@ -696,13 +682,13 @@ impl LfsSheet {
     fn render_review(&self, scan: &LfsHistoryScan, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let name = self.repository_name(cx);
+        let name = self.model.read(cx).folder_name();
         let (versions, bytes) = self.picked_totals(scan);
         let mut warnings = vec![
             "Every branch and tag is rewritten, remote branches once you force push them, so commit hashes change and signatures on rewritten commits and tags are dropped. Stashes keep the old history.",
             "Bonsai saves a backup of every branch and tag first, adds the kinds to .gitattributes in every commit, and never pushes on its own.",
         ];
-        let remotes = !self.remote_names(cx).is_empty();
+        let remotes = !self.model.read(cx).remote_names().is_empty();
         if remotes {
             warnings.push(
                 "Branches already on a remote need a force push afterwards, and anyone who cloned should clone again. The remote must accept Git LFS uploads.",
@@ -853,7 +839,7 @@ impl LfsSheet {
     ) -> gpui_kit::AnyElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let remotes = self.remote_names(cx);
+        let remotes = self.model.read(cx).remote_names();
         let by_remote = rewritten_by_remote(&report.remote_updates, &remotes);
         let backup = report.backup.clone();
         let names: Vec<String> = report.refs.iter().map(|r| r.name.clone()).collect();

@@ -19,6 +19,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 
+use crate::words::{canonical, expand_home};
 use crate::{
     confirm::Confirm,
     repository::{RepositoryEvent, RepositoryModel, UndoHints},
@@ -6762,18 +6763,6 @@ fn submodule_folder(url: &str) -> String {
         .unwrap_or_default()
         .trim_end_matches(".git")
         .to_owned()
-}
-
-fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// `~/x` as a path in the home folder.
-fn expand_home(path: &str) -> PathBuf {
-    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
-        _ => PathBuf::from(path),
-    }
 }
 
 /// `../orchard-feature-login` for branch `feature/login` of `.../orchard`.

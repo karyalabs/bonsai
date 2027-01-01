@@ -449,14 +449,6 @@ impl InsightsView {
         cx.emit(InsightsEvent::Search(text));
     }
 
-    fn branch_name(&self, cx: &App) -> Option<String> {
-        if let bonsai_git::Head::Branch { name, .. } = &self.model.read(cx).snapshot()?.head {
-            Some(name.clone())
-        } else {
-            None
-        }
-    }
-
     fn render_message(
         icon: LucideIcon,
         title: String,
@@ -1082,7 +1074,7 @@ impl Render for InsightsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx).clone();
         let c = &theme.colors;
-        let branch = self.branch_name(cx);
+        let branch = self.model.read(cx).branch_name();
         let toolbar = div()
             .flex()
             .items_center()

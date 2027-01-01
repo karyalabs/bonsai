@@ -9,12 +9,14 @@
 
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     path::{Path, PathBuf},
     thread,
 };
 
-use crate::{Error, Oid, Repository, ResetMode, Result};
+use crate::{
+    Error, Oid, Repository, ResetMode, Result,
+    file_mode::{is_executable, set_mode_bit},
+};
 
 /// How an undo resets HEAD.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,29 +351,12 @@ impl UndoStep {
 }
 
 impl Repository {
-    fn undo_git<I, S>(&self, args: I) -> Result<crate::Output>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<OsString>,
-    {
-        self.git().run(&self.git().command(args).cwd(self.root()))
-    }
-
-    fn undo_git_unchecked<I, S>(&self, args: I) -> Result<crate::Output>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<OsString>,
-    {
-        self.git()
-            .run_unchecked(&self.git().command(args).cwd(self.root()))
-    }
-
     /// Reads HEAD, branches, tags and stashes.
     pub fn ref_state(&self) -> Result<RefState> {
         // Read at once: this runs before and after every operation.
         let (refs, symbolic, oid, stashes, reflog) = thread::scope(|scope| {
             let refs = scope.spawn(|| {
-                self.undo_git([
+                self.run_git([
                     "for-each-ref",
                     "--format=%(objectname) %(refname)",
                     "refs/heads",
@@ -379,7 +364,7 @@ impl Repository {
                 ])
             });
             let read =
-                |args: &'static [&'static str]| scope.spawn(move || self.undo_git_unchecked(args));
+                |args: &'static [&'static str]| scope.spawn(move || self.run_git_unchecked(args));
             let symbolic = read(&["symbolic-ref", "-q", "HEAD"]);
             let oid = read(&["rev-parse", "-q", "--verify", "HEAD"]);
             let stashes = read(&["stash", "list", "--format=%H%x00%gs"]);
@@ -617,14 +602,14 @@ impl Repository {
     fn apply_step(&self, step: &UndoStep) -> Result<Option<UndoStep>> {
         match step {
             UndoStep::Reset { target, mode, .. } => {
-                self.undo_git(["reset", "-q", mode.flag(), target.as_str()])?;
+                self.run_git(["reset", "-q", mode.flag(), target.as_str()])?;
             }
             UndoStep::Switch { target, .. } => match target {
                 HeadRef::Branch(name, _) => {
-                    self.undo_git(["checkout", "-q", name.as_str(), "--"])?;
+                    self.run_git(["checkout", "-q", name.as_str(), "--"])?;
                 }
                 HeadRef::Detached(oid) => {
-                    self.undo_git(["checkout", "-q", "--detach", oid.as_str(), "--"])?;
+                    self.run_git(["checkout", "-q", "--detach", oid.as_str(), "--"])?;
                 }
             },
             UndoStep::SetRef {
@@ -641,19 +626,19 @@ impl Repository {
                 let old = expect.as_ref().map_or(zero.as_str(), Oid::as_str);
                 match target {
                     Some(target) => {
-                        self.undo_git(["update-ref", name.as_str(), target.as_str(), old])?;
+                        self.run_git(["update-ref", name.as_str(), target.as_str(), old])?;
                     }
                     None => {
-                        self.undo_git(["update-ref", "-d", name.as_str(), old])?;
+                        self.run_git(["update-ref", "-d", name.as_str(), old])?;
                     }
                 }
             }
             UndoStep::Rename { expect, target } => {
-                self.undo_git(["branch", "-m", expect.as_str(), target.as_str()])?;
+                self.run_git(["branch", "-m", expect.as_str(), target.as_str()])?;
                 let _ = self.move_series(expect.as_str(), target.as_str());
             }
             UndoStep::RestoreStash { oid, message } => {
-                self.undo_git(["stash", "store", "-m", message.as_str(), oid.as_str()])?;
+                self.run_git(["stash", "store", "-m", message.as_str(), oid.as_str()])?;
             }
             UndoStep::DropStash { oid, .. } => {
                 let index = self
@@ -666,7 +651,7 @@ impl Repository {
             }
             UndoStep::PopStash { oid } => {
                 self.stash_ref(0, oid)?;
-                self.undo_git(["stash", "pop", "-q", "--index", "stash@{0}"])?;
+                self.run_git(["stash", "pop", "-q", "--index", "stash@{0}"])?;
             }
             UndoStep::RestoreFiles { files } => {
                 let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
@@ -775,7 +760,7 @@ impl Repository {
         };
         match &file.blob {
             Some(blob) => {
-                let bytes = self.undo_git(["cat-file", "blob", blob.as_str()])?.stdout;
+                let bytes = self.run_git(["cat-file", "blob", blob.as_str()])?.stdout;
                 if let Some(parent) = full.parent() {
                     std::fs::create_dir_all(parent).map_err(io)?;
                 }
@@ -784,7 +769,7 @@ impl Repository {
                     std::fs::remove_file(&full).map_err(io)?;
                 }
                 std::fs::write(&full, bytes).map_err(io)?;
-                set_executable(&full, file.executable).map_err(io)?;
+                set_mode_bit(&full, file.executable).map_err(io)?;
             }
             None if self.blocked_by(&file.path).is_some() => {}
             None => match std::fs::remove_file(&full) {
@@ -823,36 +808,6 @@ fn collect_files(root: &Path, path: &Path, out: &mut Vec<PathBuf>) {
         Ok(_) => {}
         Err(_) => out.push(path.to_path_buf()),
     }
-}
-
-#[cfg(unix)]
-fn is_executable(metadata: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    metadata.permissions().mode() & 0o111 != 0
-}
-
-#[cfg(not(unix))]
-fn is_executable(_: &std::fs::Metadata) -> bool {
-    false
-}
-
-#[cfg(unix)]
-fn set_executable(path: &Path, executable: bool) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut permissions = std::fs::metadata(path)?.permissions();
-    let mode = permissions.mode();
-    let mode = if executable {
-        mode | ((mode & 0o444) >> 2)
-    } else {
-        mode & !0o111
-    };
-    permissions.set_mode(mode);
-    std::fs::set_permissions(path, permissions)
-}
-
-#[cfg(not(unix))]
-fn set_executable(_: &Path, _: bool) -> std::io::Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]

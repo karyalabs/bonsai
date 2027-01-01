@@ -14,6 +14,7 @@ use gpui_kit::{
     Subscription, Window, div, px,
 };
 
+use crate::words::plural;
 use crate::{
     activity_panel::ago,
     repository::{RepositoryEvent, RepositoryModel},
@@ -57,14 +58,6 @@ impl Drop for OfflineDialog {
         if let Some(cancel) = self.read_cancel.take() {
             cancel.cancel();
         }
-    }
-}
-
-fn plural(count: usize, one: &str, many: &str) -> String {
-    if count == 1 {
-        format!("1 {one}")
-    } else {
-        format!("{count} {many}")
     }
 }
 

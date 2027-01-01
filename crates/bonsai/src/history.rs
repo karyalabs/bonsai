@@ -1829,13 +1829,6 @@ impl HistoryView {
         self.reveal(&oid, cx);
     }
 
-    fn current_branch(&self, cx: &gpui_kit::App) -> Option<String> {
-        match &self.model.read(cx).snapshot()?.head {
-            Head::Branch { name, .. } => Some(name.clone()),
-            Head::Detached { .. } => None,
-        }
-    }
-
     /// Whether the loaded commit `oid` is a merge.
     fn is_merge(&self, oid: &Oid) -> bool {
         self.commit(oid.as_str())
@@ -1858,7 +1851,7 @@ impl HistoryView {
         cx: &mut Context<Self>,
     ) {
         let what = match oids.as_slice() {
-            [oid] => short(oid),
+            [oid] => oid.short().to_owned(),
             _ => format!("{} commits", oids.len()),
         };
         let name = if options.no_commit {
@@ -1884,7 +1877,7 @@ impl HistoryView {
     /// Copies `oids` (newest first) onto `branch` without switching to it.
     fn pick_onto(&mut self, oids: Vec<Oid>, branch: String, cx: &mut Context<Self>) {
         let what = match oids.as_slice() {
-            [oid] => short(oid),
+            [oid] => oid.short().to_owned(),
             _ => format!("{} commits", oids.len()),
         };
         let name = format!("Cherry-pick {what} onto {branch}");
@@ -2120,7 +2113,7 @@ impl HistoryView {
                 move |_, cx| cx.emit(HistoryEvent::SavePatchSeries(oids.clone()))
             })),
         ]);
-        if let Some(current) = self.current_branch(cx) {
+        if let Some(current) = self.model.read(cx).branch_name() {
             items.extend([
                 MenuItem::separator(),
                 self.cherry_pick_menu(
@@ -2215,7 +2208,7 @@ impl HistoryView {
             };
             let _ = model.update(cx, |model, cx| {
                 model.run(
-                    format!("Save {} as a patch", short(&oid)),
+                    format!("Save {} as a patch", oid.short()),
                     move |repository| repository.save_patch(oid.as_str(), &path),
                     cx,
                 );
@@ -2227,7 +2220,7 @@ impl HistoryView {
     /// Adds a commit that undoes the commit. For a merge, that undoes the
     /// changes it merged in.
     pub fn revert(&mut self, oid: Oid, cx: &mut Context<Self>) {
-        let name = format!("Revert {}", short(&oid));
+        let name = format!("Revert {}", oid.short());
         let merge = self.is_merge(&oid);
         self.model.update(cx, |model, cx| {
             model.run(
@@ -2246,7 +2239,7 @@ impl HistoryView {
 
     /// Folds the staged changes into the commit, keeping its message.
     pub fn amend(&mut self, oid: Oid, cx: &mut Context<Self>) {
-        let name = format!("Amend {}", short(&oid));
+        let name = format!("Amend {}", oid.short());
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
@@ -2259,7 +2252,7 @@ impl HistoryView {
     /// Undoes the commit in the middle of a rebase, leaving its changes in
     /// the work tree to commit again in parts, and shows them.
     pub fn split(&mut self, oid: Oid, cx: &mut Context<Self>) {
-        let name = format!("Split {}", short(&oid));
+        let name = format!("Split {}", oid.short());
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
@@ -2273,7 +2266,7 @@ impl HistoryView {
     /// Commits the staged changes as a `fixup!` of the commit, to be
     /// folded in later by Edit Commits.
     pub fn fixup(&mut self, oid: Oid, cx: &mut Context<Self>) {
-        let name = format!("Commit fixup for {}", short(&oid));
+        let name = format!("Commit fixup for {}", oid.short());
         self.model.update(cx, |model, cx| {
             model.run(
                 name,
@@ -2323,7 +2316,7 @@ impl HistoryView {
             Some((branch, count)) => {
                 format!("Move {} from {branch} onto {label}", commit_count(count))
             }
-            None => format!("Move commits from {} onto {label}", short(&oid)),
+            None => format!("Move commits from {} onto {label}", oid.short()),
         };
         self.model.update(cx, |model, cx| {
             model.run(
@@ -2425,7 +2418,7 @@ impl HistoryView {
     pub fn sign_from(&mut self, oid: Oid, cx: &mut Context<Self>) {
         let name = match self.line_from(&oid, cx) {
             Some((branch, count)) => format!("Sign {} on {branch}", commit_count(count)),
-            None => format!("Sign commits from {}", short(&oid)),
+            None => format!("Sign commits from {}", oid.short()),
         };
         self.model.update(cx, |model, cx| {
             model.run(
@@ -2440,7 +2433,7 @@ impl HistoryView {
     pub fn sign_off_from(&mut self, oid: Oid, cx: &mut Context<Self>) {
         let name = match self.line_from(&oid, cx) {
             Some((branch, count)) => format!("Sign off {} on {branch}", commit_count(count)),
-            None => format!("Sign off commits from {}", short(&oid)),
+            None => format!("Sign off commits from {}", oid.short()),
         };
         self.model.update(cx, |model, cx| {
             model.run(
@@ -2803,7 +2796,7 @@ impl HistoryView {
                         let oid = oid.clone();
                         move |view, cx| {
                             let model = view.model.clone();
-                            export_files(&model, oid.as_str().to_owned(), &short(&oid), cx);
+                            export_files(&model, oid.as_str().to_owned(), oid.short(), cx);
                         }
                     })),
                 ],
@@ -2969,7 +2962,7 @@ impl HistoryView {
             )
             .icon(LucideIcon::Wrench),
         ));
-        if let Some(current) = self.current_branch(cx) {
+        if let Some(current) = self.model.read(cx).branch_name() {
             let merge = commit.parents.len() > 1;
             let reset = |id: &'static str, label: &'static str, mode: ResetMode| {
                 let hash = hash.clone();
@@ -3306,7 +3299,7 @@ impl HistoryView {
                     .font_family(theme.fonts.mono.clone())
                     .text_xs()
                     .text_color(c.muted_foreground.opacity(0.8))
-                    .child(short(&commit.oid)),
+                    .child(commit.oid.short().to_owned()),
             )
             .into_any_element()
     }
@@ -3319,10 +3312,6 @@ fn commit_count(count: usize) -> String {
     } else {
         format!("{count} commits")
     }
-}
-
-fn short(oid: &Oid) -> String {
-    oid.as_str().chars().take(7).collect()
 }
 
 impl HistoryView {
