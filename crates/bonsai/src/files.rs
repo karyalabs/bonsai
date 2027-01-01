@@ -197,6 +197,15 @@ pub enum Content {
     Failed(SharedString),
 }
 
+/// Whether the shown file is being read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reading {
+    Done,
+    Now,
+    /// A file was edited meanwhile, so read once more.
+    ThenAgain,
+}
+
 /// A commit, branch or tag whose files Files shows instead of the work tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Revision {
@@ -231,11 +240,7 @@ pub struct FilesView {
     results_scroll: UniformListScrollHandle,
     /// The line a search result points at, highlighted in the viewer.
     goto_line: Option<usize>,
-    /// Scroll to `goto_line` once the file is read.
-    goto_pending: bool,
-    reading: bool,
-    /// A file was edited while this one was being read.
-    read_again: bool,
+    reading: Reading,
     /// The file the viewer shows.
     selected: Option<PathBuf>,
     content: Option<Content>,
@@ -490,10 +495,10 @@ impl FilesView {
                 && this.status != ListStatus::Idle
                 && this.revision.is_none()
             {
-                if this.reading {
-                    this.read_again = true;
-                } else {
+                if this.reading == Reading::Done {
                     this.reload_content(cx);
+                } else {
+                    this.reading = Reading::ThenAgain;
                 }
             }
             if !matches!(event, RepositoryEvent::SnapshotChanged) {
@@ -524,9 +529,7 @@ impl FilesView {
             search_generation: 0,
             results_scroll: UniformListScrollHandle::new(),
             goto_line: None,
-            goto_pending: false,
-            reading: false,
-            read_again: false,
+            reading: Reading::Done,
             selected: None,
             content: None,
             syntax: None,
@@ -926,7 +929,6 @@ impl FilesView {
             // After revealing, which clears it; the line scrolls into view
             // once the file is read.
             self.goto_line = Some(line);
-            self.goto_pending = true;
         }
     }
 
@@ -963,7 +965,6 @@ impl FilesView {
         }
         self.selected = path;
         self.goto_line = None;
-        self.goto_pending = false;
         self.blame = None;
         self.scroll = UniformListScrollHandle::new();
         self.content = None;
@@ -1000,13 +1001,13 @@ impl FilesView {
     fn reload_content(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
-        self.read_again = false;
-        self.reading = self.selected.is_some();
+        self.reading = Reading::Done;
         let Some(path) = self.selected.clone() else {
             self.content = None;
             cx.notify();
             return;
         };
+        self.reading = Reading::Now;
         if self.content.is_none() {
             self.content = Some(Content::Loading);
         }
@@ -1032,14 +1033,15 @@ impl FilesView {
             let (content, syntax) = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation == generation {
-                    this.reading = false;
-                    this.content = Some(content);
+                    let reading = std::mem::replace(&mut this.reading, Reading::Done);
+                    let before = this.content.replace(content);
                     this.syntax = syntax;
-                    if std::mem::take(&mut this.goto_pending) {
+                    // Once: a later edit leaves the reader's place.
+                    if matches!(before, Some(Content::Loading)) {
                         this.scroll_to_goto_line();
                     }
                     cx.notify();
-                    if this.read_again {
+                    if reading == Reading::ThenAgain {
                         this.reload_content(cx);
                     }
                 }
@@ -2665,8 +2667,16 @@ mod tests {
                 assert_eq!(view.tree().selected(), [SharedString::from("src/a.rs")]);
                 assert_eq!(view.goto_line, Some(1));
                 assert_eq!(view.tree_filter.as_deref(), Some(""));
-                // Scrolled to once: a later edit leaves the reader's place.
-                assert!(!view.goto_pending && !view.reading);
+                assert_eq!(view.reading, Reading::Done);
+            });
+            // Scrolled to once: an edit leaves the reader's place.
+            view.update(cx, |view, cx| {
+                view.scroll = UniformListScrollHandle::new();
+                view.reload_content(cx);
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                assert!(view.scroll.0.borrow().deferred_scroll_to_item.is_none());
             });
         }
     }
