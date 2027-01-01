@@ -124,7 +124,7 @@ pub enum ItemState {
 impl ItemState {
     #[must_use]
     pub fn is_open(self) -> bool {
-        matches!(self, Self::Open)
+        matches!(self, Self::Open | Self::Draft)
     }
 }
 
