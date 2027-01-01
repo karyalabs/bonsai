@@ -1426,13 +1426,6 @@ impl HostedView {
             HostedKind::Issues => ItemKind::Issue,
         }
     }
-
-    /// Whether the view has nothing to list until an account is added, so
-    /// it can take the whole window for that.
-    #[must_use]
-    pub fn needs_account(&self) -> bool {
-        matches!(self.availability, Availability::NoAccount(_))
-    }
 }
 
 /// A hosting service's name for its host, such as GitHub for github.com.

@@ -216,20 +216,23 @@ impl Repository {
     /// (`auto`).
     #[must_use]
     pub fn comment_prefix(&self) -> String {
-        ["core.commentString", "core.commentChar"]
+        let git = self.git();
+        let values = git
+            .run_unchecked(
+                &git.command([
+                    "config",
+                    "-z",
+                    "--get-regexp",
+                    "^core\\.comment(string|char)$",
+                ])
+                .cwd(self.root()),
+            )
+            .map_or_default(|output| output.stdout_lossy());
+        ["core.commentstring\n", "core.commentchar\n"]
             .iter()
             .find_map(|key| {
-                let output = self
-                    .git()
-                    .run_unchecked(
-                        &self
-                            .git()
-                            .command(["config", "--get", key])
-                            .cwd(self.root()),
-                    )
-                    .ok()?;
-                let value = output.stdout_lossy().trim_end_matches('\n').to_owned();
-                (output.status.success() && !value.is_empty()).then_some(value)
+                let value = values.split('\0').rev().find_map(|v| v.strip_prefix(key))?;
+                (!value.is_empty()).then(|| value.to_owned())
             })
             .filter(|value| value != "auto")
             .unwrap_or_else(|| "#".to_owned())

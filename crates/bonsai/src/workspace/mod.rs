@@ -6049,11 +6049,6 @@ impl Workspace {
         .detach();
     }
 
-    #[must_use]
-    pub fn fetching_all(&self) -> bool {
-        self.fetch_all.is_some()
-    }
-
     fn on_fetch(&mut self, _: &commands::Fetch, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(sync) = self.active_sync() {
             sync.update(cx, SyncBar::fetch);

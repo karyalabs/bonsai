@@ -459,11 +459,6 @@ impl BlameView {
         self.load(cx);
     }
 
-    #[must_use]
-    pub fn ignores_whitespace(&self) -> bool {
-        self.ignore_whitespace
-    }
-
     /// Names the header button that closes Blame, "Show Diff" by default.
     #[must_use]
     pub fn close_label(mut self, label: &'static str) -> Self {

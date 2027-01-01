@@ -107,11 +107,6 @@ impl OfflineDialog {
         self.plan
     }
 
-    pub fn set_plan(&mut self, plan: OfflinePlan, cx: &mut Context<Self>) {
-        self.plan = plan;
-        cx.notify();
-    }
-
     /// Whether the download is running or waiting its turn.
     fn running(&self, cx: &Context<Self>) -> bool {
         self.model.read(cx).is_pending(PREPARE_OFFLINE)

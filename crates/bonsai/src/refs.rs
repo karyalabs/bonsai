@@ -6865,11 +6865,6 @@ impl RefsPanel {
         }
         cx.notify();
     }
-
-    #[must_use]
-    pub fn is_section_collapsed(&self, key: &str) -> bool {
-        self.collapsed_sections.contains(key)
-    }
 }
 
 impl Render for RefsPanel {
