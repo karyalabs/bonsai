@@ -659,13 +659,13 @@ impl Repository {
             .filter_map(|file| Some((file, file.blob.as_ref()?)))
             .collect();
         for files in files.chunks(50) {
-            let names: String = files.iter().map(|(_, blob)| format!("{blob}\n")).collect();
+            let names: Vec<&str> = files.iter().map(|(_, blob)| blob.as_str()).collect();
             let output = self.git().run(
                 &self
                     .git()
                     .command(["cat-file", "--batch"])
                     .cwd(self.root())
-                    .stdin(names),
+                    .stdin(names.join("\n") + "\n"),
             )?;
             // `<object> blob <size>`, then that many bytes and a line end.
             let mut rest = output.stdout.as_slice();
