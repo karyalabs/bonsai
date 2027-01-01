@@ -26,6 +26,32 @@ needless_pass_by_value = "allow"
 [profile.dev]
 debug = 1
 
+# Drawing windows with unoptimized code took most of the app tests' time.
+# Optimizing what lays out, shapes and paints them makes the slow tests over
+# twice as fast. Debug assertions and overflow checks stay on. Optimizing
+# every dependency ("*") gains a little more, but building from nothing then
+# took 15 minutes in CI.
+[profile.dev.package]
+cosmic-text.opt-level = 1
+fontdb.opt-level = 1
+gpui-base.opt-level = 1
+gpui-component.opt-level = 1
+gpui-kit.opt-level = 1
+gpui-pre.opt-level = 1
+gpui-pre-refineable.opt-level = 1
+gpui-pre-scheduler.opt-level = 1
+gpui-pre-shared-string.opt-level = 1
+gpui-pre-sum-tree.opt-level = 1
+gpui-pre-util.opt-level = 1
+harfrust.opt-level = 1
+hashbrown.opt-level = 1
+read-fonts.opt-level = 1
+skrifa.opt-level = 1
+slotmap.opt-level = 1
+smallvec.opt-level = 1
+swash.opt-level = 1
+taffy.opt-level = 1
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
