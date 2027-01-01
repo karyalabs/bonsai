@@ -17,7 +17,9 @@ use crate::{Error, GitVersion, Result, redact::redact};
 
 /// How much of stdout a [`CommandRecord`] keeps for the activity log.
 const RECORDED_STDOUT_LIMIT: usize = 16 * 1024;
+/// The longest and shortest wait between looking whether a command ended.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const FIRST_POLL: Duration = Duration::from_micros(100);
 
 /// Set for the askpass program, so Bonsai's binary answers the prompt.
 pub const ASKPASS_MODE_ENV: &str = "BONSAI_ASKPASS";
@@ -361,7 +363,9 @@ impl Git {
                 kill_group(child.id());
                 break status;
             }
-            thread::sleep(POLL_INTERVAL);
+            // In step with how long it has run, so waiting adds at most
+            // about a tenth: most reads take a millisecond or two.
+            thread::sleep((started.elapsed() / 10).clamp(FIRST_POLL, POLL_INTERVAL));
         };
 
         if let Some(writer) = stdin_writer {
