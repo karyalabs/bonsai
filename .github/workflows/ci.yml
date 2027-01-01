@@ -25,7 +25,7 @@ env:
 jobs:
   macos:
     runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.KARYA_MACOS_RUNNER || '"macos-15"') }}
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,12 +57,12 @@ jobs:
         run: script/ci/install_git_lfs.sh
       # --no-fail-fast: one failing crate doesn't hide the others' failures.
       - if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos-tests')
-        run: script/ci/tmp_measure.sh "-p bonsai --features bonsai/runtime_shaders" "-p bonsai-git -p bonsai-providers"
+        run: cargo test --workspace --locked --no-fail-fast --features bonsai/runtime_shaders
 
   app:
     # Bonsai's own tests (GPUI's test context, no window) on Linux.
     runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.KARYA_LINUX_RUNNER || '"ubuntu-latest"') }}
-    timeout-minutes: 50
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -83,7 +83,7 @@ jobs:
       # each test sets the identity it needs.
       - run: git --version
       - run: script/ci/install_git_lfs.sh
-      - run: script/ci/tmp_measure.sh "-p bonsai --features bonsai/runtime_shaders"
+      - run: cargo test --locked --no-fail-fast -p bonsai --features bonsai/runtime_shaders
         env:
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_NOSYSTEM: "1"
@@ -91,7 +91,7 @@ jobs:
   core:
     # The GPUI-free crates also build and test on Linux, which is quicker.
     runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.KARYA_LINUX_RUNNER || '"ubuntu-latest"') }}
-    timeout-minutes: 50
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -111,4 +111,4 @@ jobs:
       # so a version bump can't merge without them.
       - run: ./script/release_notes.sh --check
       - run: script/ci/install_git_lfs.sh
-      - run: script/ci/tmp_measure.sh "-p bonsai-git -p bonsai-providers"
+      - run: cargo test --locked --no-fail-fast -p bonsai-git -p bonsai-graph -p bonsai-providers -p bonsai-keychain
