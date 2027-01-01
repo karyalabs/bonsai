@@ -156,9 +156,15 @@ impl Workspace {
         let Some(changes) = self.show_active_changes(cx) else {
             return;
         };
-        let staged = self
-            .active_snapshot(cx)
-            .is_some_and(|s| s.changes.iter().any(bonsai_git::Change::is_staged));
+        let snapshot = self.active_snapshot(cx);
+        // What a merge staged is part of it: the commit would leave it out.
+        if snapshot.as_ref().is_some_and(|s| s.operation.is_some()) {
+            return self.say_nothing_to_do(
+                "Finish the operation in progress before unstaging everything",
+                cx,
+            );
+        }
+        let staged = snapshot.is_some_and(|s| s.changes.iter().any(bonsai_git::Change::is_staged));
         if staged {
             changes.update(cx, ChangesView::unstage_all);
         } else {

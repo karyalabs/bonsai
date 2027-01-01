@@ -1126,8 +1126,7 @@ impl ChangesView {
                 name,
                 UndoHints {
                     backup: paths.clone(),
-                    reset: None,
-                    irreversible: false,
+                    ..UndoHints::default()
                 },
                 move |repository| repository.resolve_again(&paths),
                 cx,
@@ -1151,8 +1150,7 @@ impl ChangesView {
                 name,
                 UndoHints {
                     backup: paths,
-                    reset: None,
-                    irreversible: false,
+                    ..UndoHints::default()
                 },
                 move |repository| repository.discard_all(&unstaged, &untracked),
                 cx,
@@ -1511,8 +1509,7 @@ impl ChangesView {
                 name,
                 UndoHints {
                     backup: vec![path.clone(), PathBuf::from(".gitattributes")],
-                    reset: None,
-                    irreversible: false,
+                    ..UndoHints::default()
                 },
                 move |repository| repository.set_merge_rule(&path, rule),
                 cx,
@@ -1533,8 +1530,12 @@ impl ChangesView {
         let slot = note.slot.clone();
         cx.emit(ChangesEvent::NoteAfter(note));
         self.model.update(cx, |model, cx| {
-            model.run(
+            model.run_with(
                 name,
+                UndoHints {
+                    backup: paths.clone(),
+                    ..UndoHints::default()
+                },
                 move |repository| {
                     let notes = repository.resolve_with_notes(&paths, side)?;
                     if !notes.is_empty()

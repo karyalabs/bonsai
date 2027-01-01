@@ -13,8 +13,8 @@ use std::{
 use std::path::PathBuf;
 
 use bonsai_git::{
-    CancelToken, CloneProgress, CommandRecord, Head, Progress, RefState, Repository, ResetMode,
-    Snapshot, Undo, UndoStep, plan_undo,
+    CancelToken, CloneProgress, CommandRecord, FileBackup, Head, Progress, RefState, Repository,
+    ResetMode, Snapshot, Undo, UndoStep, plan_undo,
 };
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 
@@ -50,13 +50,18 @@ pub struct UndoHints {
     pub backup: Vec<PathBuf>,
     /// The mode, when it's a reset, so undo restores the index the same way.
     pub reset: Option<ResetMode>,
+    /// A hard reset to this revision: what it would overwrite is worked out
+    /// and saved as it runs, since the lists on screen can be behind.
+    pub hard_reset_to: Option<String>,
     /// It deletes the objects undo would need, as a history rewrite with
     /// `git gc` does: record no undo. Its own backup is the way back.
     pub irreversible: bool,
 }
 
-/// The refs before and after an operation, and the files saved before it.
-type Recorded = ((RefState, RefState), Option<Vec<bonsai_git::FileBackup>>);
+/// The refs before and after an operation, and the files it changed, as
+/// saved before it and as it left them.
+type Recorded = ((RefState, RefState), SavedFiles);
+type SavedFiles = Option<(Vec<FileBackup>, Vec<FileBackup>)>;
 
 /// How an operation relates to the undo history.
 enum UndoRole {
@@ -297,6 +302,8 @@ impl RepositoryModel {
         // An operation refreshes when it finishes; reading mid-operation would
         // show a half-done state.
         if self.running.is_some() {
+            // It may have read its last before what's asked about changed.
+            self.refresh_again = true;
             return;
         }
         // One that hangs, as on a lost network volume, isn't waited for.
@@ -453,11 +460,20 @@ impl RepositoryModel {
         self.queue.push_back(PendingOperation {
             name: name.into(),
             run: Box::new(move |repository| {
-                let reverse = repository.apply_undo(&steps)?;
+                let mut done = 0;
+                let reverse = repository.apply_undo_noting(&steps, &mut done);
                 if let Ok(mut slot) = result.lock() {
-                    *slot = reverse;
+                    *slot = match &reverse {
+                        Ok(reverse) => reverse.clone(),
+                        // What's left, to try again: the steps that ran
+                        // would refuse to run twice.
+                        Err(_) => Some(Undo {
+                            name: steps.name.clone(),
+                            steps: steps.steps[done..].to_vec(),
+                        }),
+                    };
                 }
-                Ok(())
+                reverse.map(|_| ())
             }),
             network: None,
             quiet: false,
@@ -572,7 +588,12 @@ impl RepositoryModel {
             && !operation.quiet
             && !operation.hints.irreversible;
         let irreversible = operation.hints.irreversible;
-        let UndoHints { backup, reset, .. } = operation.hints;
+        let UndoHints {
+            mut backup,
+            reset,
+            hard_reset_to,
+            ..
+        } = operation.hints;
         let run = operation.run;
         let work = cx.background_spawn(async move {
             let before = if record {
@@ -580,6 +601,12 @@ impl RepositoryModel {
             } else {
                 None
             };
+            if let Some(target) = hard_reset_to {
+                match repository.files_lost_by_hard_reset(&target) {
+                    Ok(files) => backup.extend(files),
+                    Err(error) => return (Err(error), repository.snapshot(), None),
+                }
+            }
             let files = if backup.is_empty() {
                 None
             } else {
@@ -593,11 +620,11 @@ impl RepositoryModel {
             // Files it left as they were need no restoring, and an undo of
             // nothing but them would be an empty step.
             let files = files.map(|files| {
-                if result.is_ok() && repository.back_up_files(&backup).ok().as_ref() == Some(&files)
-                {
-                    Vec::new()
+                let left = repository.back_up_files(&backup).unwrap_or_default();
+                if result.is_ok() && left == files {
+                    (Vec::new(), Vec::new())
                 } else {
-                    files
+                    (files, left)
                 }
             });
             // Both only read what the operation left, so they go at once.
@@ -643,6 +670,9 @@ impl RepositoryModel {
                     undo,
                 });
                 this.pump(cx);
+                if this.running.is_none() && std::mem::take(&mut this.refresh_again) {
+                    this.refresh(cx);
+                }
             });
         }));
     }
@@ -665,7 +695,7 @@ impl RepositoryModel {
                 // Refs first: a reset back refuses over changed files, which
                 // are written back once it's done.
                 let mut steps = plan_undo(&before, &after, worktree_changed, reset);
-                if let Some(files) = files.filter(|files| !files.is_empty()) {
+                if let Some((files, expect)) = files.filter(|(files, _)| !files.is_empty()) {
                     // The saved files bring back what a new stash took, as
                     // Stash Lines does; popping it as well would apply it
                     // twice, so the stash is just dropped.
@@ -680,7 +710,7 @@ impl RepositoryModel {
                             };
                         }
                     }
-                    steps.push(UndoStep::RestoreFiles { files });
+                    steps.push(UndoStep::RestoreFiles { files, expect });
                 }
                 if steps.is_empty() {
                     return UndoNote::None;
@@ -709,12 +739,13 @@ impl RepositoryModel {
         }
     }
 
-    /// Puts an undo or redo that failed back, so it can be tried again.
+    /// Puts the steps of an undo or redo that failed back, so they can be
+    /// tried again.
     fn restore_history(&mut self, history: UndoRole) {
         match history {
             UndoRole::Record | UndoRole::ReadOnly => {}
-            UndoRole::Undo(undo, _) => self.undo.push(undo),
-            UndoRole::Redo(redo, _) => self.redo.push(redo),
+            UndoRole::Undo(undo, left) => self.undo.push(steps_left(&left).unwrap_or(undo)),
+            UndoRole::Redo(redo, left) => self.redo.push(steps_left(&left).unwrap_or(redo)),
         }
     }
 
@@ -756,6 +787,11 @@ impl RepositoryModel {
         self.activity.push(record);
         cx.notify();
     }
+}
+
+/// What an undo that failed left to do.
+fn steps_left(slot: &Mutex<Option<Undo>>) -> Option<Undo> {
+    slot.lock().ok()?.take()
 }
 
 #[cfg(test)]

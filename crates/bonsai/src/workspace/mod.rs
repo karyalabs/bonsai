@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-mod branch_picker;
+pub(crate) mod branch_picker;
 mod branch_versions;
 mod check;
 mod clean_up;
@@ -850,7 +850,7 @@ impl Workspace {
             let sync = cx.new(|cx| SyncBar::new(model.clone(), cx));
             let bisect = cx.new(|cx| BisectBar::new(model.clone(), cx));
             let diff_target = diff.downgrade();
-            let conflict = cx.new(|_| ConflictView::new(model.clone()));
+            let conflict = cx.new(|cx| ConflictView::new(model.clone(), cx));
             let conflict_target = conflict.downgrade();
             let stash_target = refs.downgrade();
             let model_id = model.entity_id();

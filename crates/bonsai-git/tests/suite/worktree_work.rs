@@ -199,7 +199,10 @@ fn an_undo_that_meets_a_link_writes_nothing() {
     std::os::unix::fs::symlink("../else", root.join("notes")).unwrap();
     let res = r.apply_undo(&Undo {
         name: "Discard".into(),
-        steps: vec![UndoStep::RestoreFiles { files }],
+        steps: vec![UndoStep::RestoreFiles {
+            files,
+            expect: Vec::new(),
+        }],
     });
     assert!(res.is_err());
     assert_eq!(read(&root, "z.txt"), "base\n");
@@ -372,7 +375,10 @@ fn an_undo_that_meets_a_folder_or_file_writes_nothing() {
                     expect: None,
                     target: Some(Oid::new(run(&root, &["rev-parse", "HEAD"]))),
                 },
-                UndoStep::RestoreFiles { files },
+                UndoStep::RestoreFiles {
+                    files,
+                    expect: Vec::new(),
+                },
             ],
         };
         assert!(r.apply_undo(&undo).is_err());

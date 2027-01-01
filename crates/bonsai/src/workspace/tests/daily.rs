@@ -1,7 +1,7 @@
 //! The daily loop's commands, run the way a person does: by key, and from
 //! the palette's actions.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bonsai_git::{Head, InProgress};
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
@@ -25,7 +25,7 @@ fn git(root: &Path, args: &[&str]) -> String {
 
 /// A repository on `main` with two commits, and `topic` with one of its
 /// own, both changing `a.txt` when `clash`.
-fn branches(dir: &Path, clash: bool) -> std::path::PathBuf {
+fn branches(dir: &Path, clash: bool) -> PathBuf {
     let root = repository(dir, "alpha");
     for (key, value) in [
         ("user.name", "Ada"),
@@ -632,4 +632,302 @@ fn undoing_a_commit_ends_amending_it(cx: &mut TestAppContext) {
         assert!(!composer.read(cx).is_amending());
         assert_eq!(composer.read(cx).message(cx), "edit it");
     });
+}
+
+fn conflict_view(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Entity<crate::conflict_view::ConflictView> {
+    workspace.read_with(cx, |w, _| w.tabs[w.active].conflict.clone())
+}
+
+fn composer(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Entity<crate::composer::CommitComposer> {
+    workspace.read_with(cx, |w, cx| {
+        w.tabs[w.active]
+            .changes
+            .read(cx)
+            .composer()
+            .cloned()
+            .unwrap()
+    })
+}
+
+/// Starts `args`, which stops on a conflict.
+fn stop_on_conflict(root: &Path, args: &[&str]) {
+    let program = bonsai_git::Git::locate(None).unwrap();
+    let _ = program.run(&program.command(args.iter().copied()).cwd(root));
+}
+
+fn by_hand(text: &str) -> bonsai_git::Resolution {
+    bonsai_git::Resolution::Custom(vec![text.into()])
+}
+
+/// Two commits on main that each conflict with topic, stopped on the first.
+fn rebase_with_two_stops(dir: &Path) -> PathBuf {
+    let root = branches(dir, true);
+    std::fs::write(root.join("a.txt"), "main 2\n").unwrap();
+    git(&root, &["commit", "-qam", "main 2"]);
+    stop_on_conflict(&root, &["rebase", "topic"]);
+    root
+}
+
+#[gpui_kit::test]
+fn the_next_commits_conflict_starts_without_the_last_ones_choice(cx: &mut TestAppContext) {
+    for action in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = rebase_with_two_stops(dir.path());
+        let (workspace, cx) = open(cx, &root);
+        let conflict = conflict_view(&workspace, cx);
+        conflict.update(cx, |c, cx| {
+            c.resolve(0, Some(by_hand("for the first\n")), cx);
+        });
+        if action == 0 {
+            cx.dispatch_action(commands::SkipOperation);
+        } else {
+            conflict.update(cx, crate::conflict_view::ConflictView::save);
+            settle(cx);
+            cx.dispatch_action(commands::ContinueOperation);
+        }
+        settle(cx);
+        // What's shown is what the file holds now, with nothing chosen.
+        conflict.read_with(cx, |c, _| {
+            assert!(c.is_shown());
+            assert_eq!(c.resolutions(), [None]);
+            let crate::conflict_view::Status::Ready(segments) = c.status() else {
+                panic!("{:?}", c.status());
+            };
+            let on_disk = std::fs::read_to_string(root.join("a.txt")).unwrap();
+            assert_eq!(*segments, bonsai_git::parse_conflicts(&on_disk));
+        });
+        conflict.update(cx, |c, cx| {
+            c.resolve(0, Some(bonsai_git::Resolution::Theirs), cx);
+            c.save(cx);
+        });
+        settle(cx);
+        cx.dispatch_action(commands::ContinueOperation);
+        settle(cx);
+        assert_eq!(git(&root, &["show", "HEAD:a.txt"]).trim(), "main 2");
+    }
+}
+
+#[gpui_kit::test]
+fn saving_a_resolution_keeps_edits_made_elsewhere_and_can_be_undone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), true);
+    stop_on_conflict(&root, &["merge", "topic"]);
+    let (workspace, cx) = open(cx, &root);
+    let conflict = conflict_view(&workspace, cx);
+    let before = std::fs::read_to_string(root.join("a.txt")).unwrap();
+    conflict.update(cx, |c, cx| c.resolve(0, Some(by_hand("mine\n")), cx));
+    // Saved in an editor, with the app not told yet.
+    let edited = format!("{before}an hour of work\n");
+    std::fs::write(root.join("a.txt"), &edited).unwrap();
+    conflict.update(cx, crate::conflict_view::ConflictView::save);
+    settle(cx);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        edited,
+        "nothing was written over it"
+    );
+    // The view caught up and the choice is still there to save.
+    conflict.read_with(cx, |c, _| {
+        assert_eq!(c.resolutions(), [Some(by_hand("mine\n"))]);
+    });
+    conflict.update(cx, crate::conflict_view::ConflictView::save);
+    settle(cx);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "mine\nan hour of work\n"
+    );
+    assert!(git(&root, &["status", "--porcelain"]).starts_with("M "));
+    // Undo brings the conflict back, in the middle of the merge.
+    cx.dispatch_action(commands::Undo);
+    settle(cx);
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), edited);
+    assert!(
+        git(&root, &["status", "--porcelain"]).starts_with("UU"),
+        "it's a conflict again"
+    );
+    cx.dispatch_action(commands::Redo);
+    settle(cx);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "mine\nan hour of work\n"
+    );
+    assert!(git(&root, &["status", "--porcelain"]).starts_with("M "));
+}
+
+#[gpui_kit::test]
+fn taking_a_side_over_a_hand_merge_can_be_undone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), true);
+    stop_on_conflict(&root, &["merge", "topic"]);
+    std::fs::write(root.join("a.txt"), "merged by hand\n").unwrap();
+    let (workspace, cx) = open(cx, &root);
+    let conflict = conflict_view(&workspace, cx);
+    conflict.update(cx, |c, cx| c.take_side(bonsai_git::Side::Ours, cx));
+    settle(cx);
+    assert_ne!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "merged by hand\n"
+    );
+    cx.dispatch_action(commands::Undo);
+    settle(cx);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "merged by hand\n"
+    );
+}
+
+#[gpui_kit::test]
+fn choices_in_one_conflicted_file_wait_while_another_is_open(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), true);
+    for (branch, text) in [("topic", "T\n"), ("main", "M\n")] {
+        git(&root, &["switch", "-q", branch]);
+        std::fs::write(root.join("b.txt"), text).unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "b"]);
+    }
+    stop_on_conflict(&root, &["merge", "topic"]);
+    let (workspace, cx) = open(cx, &root);
+    let conflict = conflict_view(&workspace, cx);
+    let kind = bonsai_git::ConflictKind::BothModified;
+    let show = |path: &str, cx: &mut VisualTestContext| {
+        conflict.update(cx, |c, cx| c.show(path.into(), kind, cx));
+        settle(cx);
+    };
+    show("a.txt", cx);
+    conflict.update(cx, |c, cx| c.resolve(0, Some(by_hand("typed\n")), cx));
+    show("b.txt", cx);
+    conflict.read_with(cx, |c, _| assert_eq!(c.resolutions(), [None]));
+    show("a.txt", cx);
+    conflict.read_with(cx, |c, _| {
+        assert_eq!(c.resolutions(), [Some(by_hand("typed\n"))]);
+    });
+}
+
+#[gpui_kit::test]
+fn unstage_all_waits_for_a_merge_to_end(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), true);
+    git(&root, &["switch", "-q", "topic"]);
+    std::fs::write(root.join("b.txt"), "topic's other file\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "b"]);
+    git(&root, &["switch", "-q", "main"]);
+    stop_on_conflict(&root, &["merge", "topic"]);
+    let (workspace, cx) = open(cx, &root);
+    let before = git(&root, &["status", "--porcelain"]);
+    cx.dispatch_action(commands::UnstageAll);
+    settle(cx);
+    assert_eq!(git(&root, &["status", "--porcelain"]), before);
+    assert!(said(&workspace, cx));
+}
+
+#[gpui_kit::test]
+fn amend_pressed_while_a_commit_is_checked_leaves_it_a_new_commit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    let before = git(&root, &["rev-list", "--count", "HEAD"]);
+    std::fs::write(root.join("a.txt"), "edited\n").unwrap();
+    let (workspace, cx) = open(cx, &root);
+    composer(&workspace, cx).update_in(cx, |c, window, cx| {
+        c.set_message("a new commit", window, cx);
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        window.dispatch_action(Box::new(commands::Commit), cx);
+        window.dispatch_action(Box::new(commands::AmendLastCommit), cx);
+    });
+    settle(cx);
+    let count = |text: &str| text.trim().parse::<usize>().unwrap();
+    assert_eq!(
+        count(&git(&root, &["rev-list", "--count", "HEAD"])),
+        count(&before) + 1
+    );
+    assert_eq!(
+        git(&root, &["log", "-1", "--format=%s"]).trim(),
+        "a new commit"
+    );
+}
+
+#[gpui_kit::test]
+fn amend_never_moves_to_another_commit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    let topic = git(&root, &["rev-parse", "topic"]);
+    let (workspace, cx) = open(cx, &root);
+    cx.dispatch_action(commands::AmendLastCommit);
+    settle(cx);
+    let composer = composer(&workspace, cx);
+    composer.update_in(cx, |c, window, cx| {
+        c.set_message("main, reworded", window, cx);
+    });
+    // A terminal switches branches, and the commit is asked for before the
+    // app has noticed.
+    git(&root, &["switch", "-q", "topic"]);
+    cx.dispatch_action(commands::Commit);
+    settle(cx);
+    assert_eq!(git(&root, &["rev-parse", "topic"]), topic);
+    // Once it has, Amend is off and the message is still there.
+    cx.dispatch_action(commands::Refresh);
+    settle(cx);
+    composer.read_with(cx, |c, cx| {
+        assert!(!c.is_amending());
+        assert_eq!(c.message(cx), "main, reworded");
+    });
+}
+
+#[gpui_kit::test]
+fn undoing_a_commit_turns_amend_off_and_keeps_an_edited_message(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    std::fs::write(root.join("a.txt"), "edited\n").unwrap();
+    let (workspace, cx) = open(cx, &root);
+    let composer = composer(&workspace, cx);
+    composer.update_in(cx, |c, window, cx| {
+        c.set_message("edit it", window, cx);
+        c.commit(cx);
+    });
+    settle(cx);
+    cx.dispatch_action(commands::AmendLastCommit);
+    settle(cx);
+    composer.update_in(cx, |c, window, cx| {
+        c.set_message("edit it better", window, cx);
+    });
+    cx.dispatch_action(commands::Undo);
+    settle(cx);
+    composer.read_with(cx, |c, cx| {
+        assert!(!c.is_amending());
+        assert_eq!(c.message(cx), "edit it better");
+    });
+}
+
+#[gpui_kit::test]
+fn merging_a_branch_takes_it_and_not_a_tag_of_its_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = branches(dir.path(), false);
+    git(&root, &["tag", "topic", "main"]);
+    let (workspace, cx) = open(cx, &root);
+    cx.dispatch_action(commands::MergeBranch);
+    settle(cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    let refs = workspace.read_with(cx, |w, _| w.active_refs().unwrap());
+    let revision = refs.read_with(cx, |refs, _| match refs.dialog() {
+        Some(RefDialog::Integrate { revision }) => revision.clone(),
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(revision, "refs/heads/topic");
+    refs.update(cx, |refs, cx| refs.merge(revision, cx));
+    settle(cx);
+    assert!(root.join("t.txt").exists());
+    assert_eq!(
+        git(&root, &["log", "-1", "--format=%s"]).trim(),
+        "Merge branch 'topic'"
+    );
 }

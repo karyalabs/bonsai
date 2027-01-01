@@ -1628,6 +1628,15 @@ impl RefsPanel {
 
     /// The branch a drop of `dragged` onto `target` brings into the current
     /// branch, if the drop means anything.
+    /// What to call the branch `name` (`origin/main` for a remote one) in a
+    /// Git command: Git takes a tag of the same name first.
+    pub(crate) fn branch_revision(&self, name: &str, cx: &gpui_kit::App) -> String {
+        self.model.read(cx).snapshot().map_or_else(
+            || name.to_owned(),
+            |s| crate::workspace::branch_picker::branch_revision(s, name),
+        )
+    }
+
     fn integrate_target(&self, dragged: &str, target: &str, cx: &gpui_kit::App) -> Option<String> {
         let current = self.current_branch(cx)?;
         let other = if target == current {
@@ -1637,7 +1646,7 @@ impl RefsPanel {
         } else {
             return None;
         };
-        (other != current).then(|| other.to_owned())
+        (other != current).then(|| self.branch_revision(other, cx))
     }
 
     pub fn set_integrate_mode(&mut self, mode: IntegrateMode, cx: &mut Context<Self>) {
@@ -2588,22 +2597,11 @@ impl RefsPanel {
 
     pub fn reset(&mut self, target: String, mode: ResetMode, cx: &mut Context<Self>) {
         let name = format!("Reset to {target}");
-        // A hard reset throws away uncommitted changes; save them for undo.
-        let backup = if mode == ResetMode::Hard {
-            self.model.read(cx).snapshot().map_or_default(|s| {
-                s.changes
-                    .iter()
-                    .filter(|c| c.kind != bonsai_git::ChangeKind::Untracked)
-                    .map(|c| c.path.clone())
-                    .collect()
-            })
-        } else {
-            Vec::new()
-        };
         let hints = UndoHints {
-            backup,
             reset: Some(mode),
-            irreversible: false,
+            // It throws away uncommitted changes; save them for undo.
+            hard_reset_to: (mode == ResetMode::Hard).then(|| target.clone()),
+            ..UndoHints::default()
         };
         self.model.update(cx, |model, cx| {
             model.run_with(
@@ -2616,13 +2614,8 @@ impl RefsPanel {
     }
 
     /// Merge, rebase and reset items for a revision other than HEAD.
-    /// `local_branch` when `revision` names a local branch, from its menu.
-    fn integrate_items(
-        &self,
-        revision: &str,
-        local_branch: bool,
-        cx: &Context<Self>,
-    ) -> Vec<MenuItem> {
+    /// `branch` when `revision` names a branch, here or on a remote.
+    fn integrate_items(&self, revision: &str, branch: bool, cx: &Context<Self>) -> Vec<MenuItem> {
         let Some(current) = self.current_branch(cx) else {
             return Vec::new();
         };
@@ -2630,7 +2623,12 @@ impl RefsPanel {
             return Vec::new();
         }
         let this = cx.entity().downgrade();
-        let rev = revision.to_owned();
+        let shown = revision.to_owned();
+        let rev = if branch {
+            self.branch_revision(revision, cx)
+        } else {
+            shown.clone()
+        };
         let reset = vec![
             MenuItem::new("refs.reset.soft", "Soft: keep changes staged").on_click(with(&this, {
                 let rev = rev.clone();
@@ -2668,7 +2666,7 @@ impl RefsPanel {
                     }
                 }),
             outlook_badge(
-                MenuItem::new("refs.merge", format!("Merge {rev} into {current}"))
+                MenuItem::new("refs.merge", format!("Merge {shown} into {current}"))
                     .icon(LucideIcon::GitMerge),
                 this.clone(),
                 rev.clone(),
@@ -2681,7 +2679,7 @@ impl RefsPanel {
             outlook_badge(
                 MenuItem::new(
                     "refs.squash-merge",
-                    format!("Squash Merge {rev} into {current}"),
+                    format!("Squash Merge {shown} into {current}"),
                 )
                 .icon(LucideIcon::Combine),
                 this.clone(),
@@ -2710,7 +2708,7 @@ impl RefsPanel {
                 move |view, _, cx| view.merge_several(Some(rev.clone()), cx)
             })),
             rebase_badge(
-                MenuItem::new("refs.rebase", format!("Rebase {current} onto {rev}"))
+                MenuItem::new("refs.rebase", format!("Rebase {current} onto {shown}"))
                     .icon(LucideIcon::GitPullRequestArrow),
                 this.clone(),
                 rev.clone(),
@@ -2721,13 +2719,13 @@ impl RefsPanel {
             })),
         ];
         // The other way round, for a local branch: no checkout needed.
-        if local_branch && self.lookups.local_branches.contains(&rev) {
+        if branch && self.lookups.local_branches.contains(&shown) {
             let old_git =
                 self.model.read(cx).repository().git().version() < bonsai_git::PICK_ONTO_SINCE;
             items.push(
                 MenuItem::new(
                     "refs.rebase-elsewhere",
-                    format!("Rebase {rev} onto {current}"),
+                    format!("Rebase {shown} onto {current}"),
                 )
                 .icon(LucideIcon::GitBranch)
                 .description(if old_git {
@@ -2737,13 +2735,13 @@ impl RefsPanel {
                 })
                 .disabled(old_git)
                 .on_click(with(&this, {
-                    let (rev, current) = (rev.clone(), current.clone());
+                    let (rev, current) = (shown.clone(), current.clone());
                     move |view, _, cx| view.rebase_elsewhere(rev.clone(), current.clone(), cx)
                 })),
             );
         }
         items.push(
-            MenuItem::submenu("refs.reset", format!("Reset {current} to {rev}"), reset)
+            MenuItem::submenu("refs.reset", format!("Reset {current} to {shown}"), reset)
                 .icon(LucideIcon::RotateCcw),
         );
         items
@@ -3462,11 +3460,14 @@ impl RefsPanel {
                 if let Ok(mut slot) = self.open_after.lock() {
                     *slot = Some(folder.clone());
                 }
-                self.run(
-                    format!("Create worktree for {value}"),
-                    move |repository| repository.add_worktree(&folder, &what),
-                    cx,
-                );
+                // No undo: the new branch is checked out in the new folder.
+                self.model.update(cx, |model, cx| {
+                    model.run_read_only(
+                        format!("Create worktree for {value}"),
+                        move |repository| repository.add_worktree(&folder, &what),
+                        cx,
+                    );
+                });
             }
             RefDialog::RemoveWorktree { path, dirty } => self.remove_worktree(path, dirty, cx),
             RefDialog::AddSubmodule => {
@@ -4061,7 +4062,7 @@ impl RefsPanel {
         let this = cx.entity().downgrade();
         let full = format!("{remote}/{branch}");
         let target = self.remote_checkout(remote, branch);
-        let integrate = self.integrate_items(&full, false, cx);
+        let integrate = self.integrate_items(&full, true, cx);
         let oid = self.snapshot(cx).and_then(|s| {
             s.remote_branches
                 .iter()

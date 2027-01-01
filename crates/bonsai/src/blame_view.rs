@@ -1068,8 +1068,7 @@ pub(crate) fn skip_in_blame(model: &Entity<RepositoryModel>, oid: Oid, cx: &mut 
             .map_or_default(|path| vec![path]);
         let hints = UndoHints {
             backup,
-            reset: None,
-            irreversible: false,
+            ..UndoHints::default()
         };
         model.run_with(
             format!("Skip {}{SKIP_IN_BLAME}", oid.short()),

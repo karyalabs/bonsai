@@ -150,7 +150,10 @@ fn undoes_a_discard_where_a_file_had_replaced_a_folder() {
     let redo = repository
         .apply_undo(&Undo {
             name: "Discard".into(),
-            steps: vec![UndoStep::RestoreFiles { files }],
+            steps: vec![UndoStep::RestoreFiles {
+                files,
+                expect: Vec::new(),
+            }],
         })
         .unwrap();
     assert!(redo.is_some());

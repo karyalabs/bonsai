@@ -275,13 +275,20 @@ impl Repository {
     /// when every one is.
     ///
     /// # Errors
-    /// When the file can't be written or staged.
+    /// When the file no longer holds `segments`, as after an edit elsewhere
+    /// or the next commit of a rebase, and when it can't be written or staged.
     pub fn write_resolution(
         &self,
         path: &Path,
         segments: &[Segment],
         resolutions: &[Option<Resolution>],
     ) -> Result<()> {
+        if self.read_conflicts(path)? != segments {
+            return Err(Error::Refused(format!(
+                "{} changed since Bonsai read it, so nothing was saved. Check the conflicts again, then save.",
+                path.display()
+            )));
+        }
         let text = resolve_conflicts(segments, resolutions);
         std::fs::write(self.root().join(path), text)
             .map_err(|e| Error::Refused(format!("Couldn't write {}: {e}", path.display())))?;

@@ -225,6 +225,30 @@ impl Repository {
         self.merge_with(revisions, mode, unrelated, MergeOptions::default())
     }
 
+    /// The message Git writes for merging a branch, when `revision` is its
+    /// full name: Git would put that in the message as it is.
+    fn merge_message(&self, revision: &str) -> Result<Option<String>> {
+        let branch = if let Some(name) = revision.strip_prefix("refs/heads/") {
+            format!("branch '{name}'")
+        } else if let Some(name) = revision.strip_prefix("refs/remotes/") {
+            format!("remote-tracking branch '{name}'")
+        } else {
+            return Ok(None);
+        };
+        let commit = self.run_git(["rev-parse", "--verify", &format!("{revision}^{{commit}}")])?;
+        let output = self.git().run(
+            &self
+                .git()
+                .command(["fmt-merge-msg", "--no-log"])
+                .cwd(self.root())
+                .stdin(format!(
+                    "{}\t\t{branch} of .\n",
+                    commit.stdout_lossy().trim()
+                )),
+        )?;
+        Ok(Some(output.stdout_lossy().trim().to_owned()))
+    }
+
     /// [`Self::merge_all`] with `options` on how to settle clashing lines
     /// and whether to commit.
     ///
@@ -291,6 +315,12 @@ impl Repository {
         }
         if options.ignore_space {
             args.extend(["-X".into(), "ignore-space-change".into()]);
+        }
+        if let [revision] = revisions
+            && mode != MergeMode::Squash
+            && let Some(message) = self.merge_message(revision)?
+        {
+            args.extend(["-m".into(), message.into()]);
         }
         if unrelated {
             args.push("--allow-unrelated-histories".into());

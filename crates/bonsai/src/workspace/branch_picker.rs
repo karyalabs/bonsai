@@ -150,7 +150,7 @@ pub fn branch_items(snapshot: &Snapshot, recent: &[String]) -> Vec<CommandItem> 
 #[must_use]
 pub fn revision_items(snapshot: &Snapshot) -> Vec<CommandItem> {
     let local = snapshot.branches.iter().filter(|b| !b.is_head).map(|b| {
-        CommandItem::new(b.name.clone(), b.name.clone())
+        CommandItem::new(branch_revision(snapshot, &b.name), b.name.clone())
             .icon(LucideIcon::GitBranch)
             .group("Branches")
     });
@@ -160,7 +160,7 @@ pub fn revision_items(snapshot: &Snapshot) -> Vec<CommandItem> {
         .filter(|b| b.name != "HEAD")
         .map(|b| {
             let full = format!("{}/{}", b.remote, b.name);
-            CommandItem::new(full.clone(), full)
+            CommandItem::new(branch_revision(snapshot, &full), full)
                 .icon(LucideIcon::Cloud)
                 .group("Remote Branches")
         });
@@ -182,6 +182,20 @@ pub fn parse_choice(value: &str) -> Option<BranchChoice> {
         branch: branch.to_owned(),
         local: branch.to_owned(),
     }))
+}
+
+/// What to call the branch `name` in a Git command. Git takes a tag of the
+/// same name first, so then it's the branch's full name.
+#[must_use]
+pub fn branch_revision(snapshot: &Snapshot, name: &str) -> String {
+    if !snapshot.tags.iter().any(|tag| tag.name == name) {
+        return name.to_owned();
+    }
+    if snapshot.branches.iter().any(|b| b.name == name) {
+        format!("refs/heads/{name}")
+    } else {
+        format!("refs/remotes/{name}")
+    }
 }
 
 impl Workspace {

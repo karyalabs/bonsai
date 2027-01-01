@@ -40,6 +40,7 @@ mod ignored;
 mod insights;
 mod integrate;
 mod join;
+mod kept_work;
 mod last_change;
 mod lfs;
 mod lfs_history;

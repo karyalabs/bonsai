@@ -301,8 +301,7 @@ fn undoes_and_redoes_a_commit_and_a_discard(cx: &mut TestAppContext) {
             "Discard a.txt",
             super::UndoHints {
                 backup: vec!["a.txt".into()],
-                reset: None,
-                irreversible: false,
+                ..super::UndoHints::default()
             },
             |r| r.discard(&["a.txt".into()]),
             cx,

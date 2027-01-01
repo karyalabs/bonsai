@@ -2693,6 +2693,9 @@ impl DiffPane {
             cx.notify();
             return;
         };
+        if self.refuse_unreadable(&partial, cx) {
+            return;
+        }
         self.error = None;
         if intent.action.as_ref() == "remove" {
             if let Some(DiffTarget::Commit(oid)) = self.target.clone() {
@@ -2748,6 +2751,20 @@ impl DiffPane {
         partial_patch(self.patch.as_deref()?, range.path(), from, to, mode)
     }
 
+    /// Text the diff couldn't read as UTF-8 shows as replacement characters,
+    /// and a patch of them would write those into the file.
+    fn refuse_unreadable(&mut self, partial: &str, cx: &mut Context<Self>) -> bool {
+        let unreadable = partial.contains(char::REPLACEMENT_CHARACTER);
+        if unreadable {
+            self.error = Some(
+                "Some of these lines aren't UTF-8 text, so Bonsai can't take only them. Stage or discard the whole file instead."
+                    .into(),
+            );
+            cx.notify();
+        }
+        unreadable
+    }
+
     fn apply(&mut self, partial: String, mode: ApplyMode, cx: &mut Context<Self>) {
         let name = match mode {
             ApplyMode::Stage => "Stage lines",
@@ -2762,8 +2779,7 @@ impl DiffPane {
         };
         let hints = UndoHints {
             backup,
-            reset: None,
-            irreversible: false,
+            ..UndoHints::default()
         };
         self.model.update(cx, |model, cx| {
             model.run_with(
@@ -2798,6 +2814,9 @@ impl DiffPane {
             cx.notify();
             return;
         };
+        if self.refuse_unreadable(&stage, cx) {
+            return;
+        }
         self.error = None;
         let path = PathBuf::from(range.path().as_ref());
         let file = path.file_name().map_or_else(
@@ -2809,8 +2828,7 @@ impl DiffPane {
         // Git won't pop a stash into a file with other changes.
         let hints = UndoHints {
             backup: vec![path],
-            reset: None,
-            irreversible: false,
+            ..UndoHints::default()
         };
         self.model.update(cx, |model, cx| {
             model.run_with(
@@ -2867,8 +2885,7 @@ impl DiffPane {
     fn revert(&mut self, partial: String, mode: ApplyMode, path: PathBuf, cx: &mut Context<Self>) {
         let hints = UndoHints {
             backup: vec![path],
-            reset: None,
-            irreversible: false,
+            ..UndoHints::default()
         };
         let (name, conflict) = if mode == ApplyMode::Apply {
             ("Apply lines", APPLY_CONFLICT)
@@ -5830,6 +5847,64 @@ index 0000000..2222222
         pane.read_with(cx, |pane, _| {
             assert_eq!(pane.status(), &PaneStatus::Nothing);
         });
+    }
+
+    #[gpui_kit::test]
+    fn lines_that_are_not_utf8_are_never_written_by_part(cx: &mut TestAppContext) {
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::locate(None).unwrap();
+        let repository = Repository::init(&git, dir.path(), Some("main")).unwrap();
+        let run = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+            full.extend_from_slice(args);
+            git.run(&git.command(full).cwd(dir.path()))
+                .unwrap()
+                .stdout_lossy()
+        };
+        let path = dir.path().join("latin1.txt");
+        std::fs::write(&path, b"one\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "Start"]);
+        let text = b"one\ncaf\xe9\n";
+        std::fs::write(&path, text).unwrap();
+        let model = cx.new(|cx| RepositoryModel::new(repository, false, cx));
+        let pane = cx.new(|cx| DiffPane::new(model.clone(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.show(
+                Some(DiffTarget::Unstaged(vec!["latin1.txt".into()])),
+                "latin1.txt".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let cx = cx.add_empty_window();
+        for action in ["stage", "stash"] {
+            cx.update(|window, cx| {
+                pane.update(cx, |pane, cx| {
+                    let range = DiffLineRange::new("latin1.txt", DiffSide::Modified, 2, 2);
+                    pane.error = None;
+                    pane.act(
+                        &DiffIntent {
+                            action: action.into(),
+                            path: "latin1.txt".into(),
+                            range: Some(range),
+                        },
+                        window,
+                        cx,
+                    );
+                    assert!(
+                        pane.error.as_ref().is_some_and(|e| e.contains("UTF-8")),
+                        "{action}: {:?}",
+                        pane.error
+                    );
+                });
+            });
+            cx.run_until_parked();
+            assert_eq!(std::fs::read(&path).unwrap(), text);
+            assert_eq!(run(&["diff", "--cached", "--name-only"]), "");
+            assert_eq!(run(&["stash", "list"]), "");
+        }
     }
 
     #[gpui_kit::test]

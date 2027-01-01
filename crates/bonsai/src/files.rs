@@ -1421,8 +1421,7 @@ impl FilesView {
         let name = format!("Restore {}", path.to_string_lossy());
         let hints = UndoHints {
             backup: vec![path.clone()],
-            reset: None,
-            irreversible: false,
+            ..UndoHints::default()
         };
         self.model.update(cx, |model, cx| {
             model.run_with(

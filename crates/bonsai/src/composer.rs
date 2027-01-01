@@ -269,6 +269,8 @@ pub struct CommitComposer {
     amend: bool,
     /// The message filled in for Amend, and its reading.
     amended: Option<String>,
+    /// The commit Amend was turned on for; only it is replaced.
+    amend_head: Option<Oid>,
     amend_task: Option<Task<()>>,
     signing: Option<Signing>,
     recent: Vec<String>,
@@ -406,7 +408,10 @@ impl CommitComposer {
                                 window.dispatch_action(Box::new(crate::commands::Push), cx);
                             }
                         }
-                        Some(error) => this.error = Some(error.clone()),
+                        Some(error) => {
+                            this.follow_head(window, cx);
+                            this.error = Some(error.clone());
+                        }
                     }
                     cx.notify();
                 }
@@ -414,15 +419,17 @@ impl CommitComposer {
                 // again; the reset leaves the undone commit in ORIG_HEAD.
                 RepositoryEvent::OperationFinished {
                     name, error: None, ..
-                } if name.as_ref() == "Undo Commit"
-                    && (this.is_untouched(cx) || this.amend && this.is_amended_message(cx)) =>
-                {
+                } if name.as_ref() == "Undo Commit" => {
                     // What was undone is to be committed again, not added to
-                    // the commit before it.
+                    // the commit before it. A message the user wrote stays.
                     if this.amend {
-                        this.set_amend(false, window, cx);
+                        this.switch_amend(false, window, cx);
                     }
-                    this.restore_undone_message(window, cx);
+                    if this.is_untouched(cx) {
+                        this.restore_undone_message(window, cx);
+                    }
+                    this.follow_head(window, cx);
+                    cx.notify();
                 }
                 // A merge, squash merge or cherry-pick (stopped on conflicts
                 // or not, started here or in a terminal) leaves a message
@@ -453,6 +460,7 @@ impl CommitComposer {
             body,
             amend: false,
             amended: None,
+            amend_head: None,
             amend_task: None,
             signing: None,
             recent: Vec::new(),
@@ -631,7 +639,7 @@ impl CommitComposer {
             return;
         };
         self.empty_head = Some(snapshot.head.clone());
-        self.set_amend(false, window, cx);
+        self.switch_amend(false, window, cx);
         self.empty = true;
         self.error = None;
         self.focus_summary_soon(window);
@@ -771,13 +779,26 @@ impl CommitComposer {
     /// and the one being amended unless it was edited.
     fn follow_head(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let head = self.head(cx);
+        // Amending itself moves HEAD.
+        if self.amend && self.pending.is_none() && head != self.amend_head {
+            if self.is_untouched(cx) || self.is_amended_message(cx) {
+                self.amend_head.clone_from(&head);
+                self.fill_amended(window, cx);
+            } else {
+                // The message was written for another commit than the one
+                // that would be replaced now.
+                self.switch_amend(false, window, cx);
+                self.error = Some(
+                    "Another commit was checked out, so Amend was turned off. Your message is still here."
+                        .into(),
+                );
+                cx.notify();
+            }
+        }
         if head == self.recent_head {
             return;
         }
         self.recent_head = head;
-        if self.amend {
-            self.fill_amended(window, cx);
-        }
         let repository = self.model.read(cx).repository().clone();
         let task = cx.background_spawn(async move {
             repository
@@ -806,9 +827,13 @@ impl CommitComposer {
             return;
         }
         let repository = self.model.read(cx).repository().clone();
-        let task = cx.background_spawn(async move { repository.commit_message("HEAD") });
+        let task = cx.background_spawn(async move {
+            let head = repository.head_commit()?;
+            let message = repository.commit_message(head.as_str())?;
+            Ok::<_, bonsai_git::Error>((head, message))
+        });
         self.amend_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let Ok(message) = task.await else {
+            let Ok((head, message)) = task.await else {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
@@ -816,6 +841,7 @@ impl CommitComposer {
                     this.set_message(&message, window, cx);
                     // As the box holds it, to tell whether it was edited.
                     this.amended = Some(this.message(cx));
+                    this.amend_head = Some(head);
                 }
             });
         }));
@@ -1454,6 +1480,7 @@ impl CommitComposer {
             allow_empty: self.empty && !self.amend,
         };
         let amend = self.amend;
+        let replaces = self.amend_head.clone().filter(|_| amend);
         let stage = self.commits_all(cx);
         let name: SharedString = if amend {
             "Amend commit"
@@ -1469,6 +1496,14 @@ impl CommitComposer {
             model.run(
                 name,
                 move |repository| {
+                    if let Some(replaces) = &replaces
+                        && repository.head_commit()? != *replaces
+                    {
+                        return Err(bonsai_git::Error::Refused(
+                            "Another commit was checked out since you turned on Amend, so nothing was amended."
+                                .into(),
+                        ));
+                    }
                     if stage {
                         repository.stage_tracked()?;
                     }
@@ -1491,10 +1526,19 @@ impl CommitComposer {
         self.commit(cx);
     }
 
+    /// Turns Amend on or off, unless a commit is on its way: that one is
+    /// what it was when it was started.
     pub(crate) fn set_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.is_none() && self.checking.is_none() {
+            self.switch_amend(amend, window, cx);
+        }
+    }
+
+    fn switch_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.amend = amend;
         if amend {
             self.empty = false;
+            self.amend_head = self.head(cx);
             // Prefill the last message unless the user already wrote one.
             self.fill_amended(window, cx);
         } else {
@@ -1775,6 +1819,7 @@ impl Render for CommitComposer {
                             .child(
                                 Switch::new("composer.amend")
                                     .checked(self.amend)
+                                    .disabled(self.pending.is_some() || self.checking.is_some())
                                     .aria_label("Amend the last commit")
                                     .on_change(cx.listener(|this, checked: &bool, window, cx| {
                                         this.set_amend(*checked, window, cx);
