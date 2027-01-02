@@ -89,12 +89,16 @@ pub struct Settings {
     /// A system notification when CI passes on a branch pushed from this
     /// Mac.
     pub notify_ci_passed: bool,
+    /// Git, and the hooks it runs, get the `PATH` of the person's login
+    /// shell rather than the shorter one a Mac app starts with.
+    pub git_uses_shell_path: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             git_path: None,
+            git_uses_shell_path: false,
             editor: None,
             terminal: None,
             merge_tool: None,
